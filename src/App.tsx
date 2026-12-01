@@ -1,0 +1,2030 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { MessageCircle } from 'lucide-react';
+import {
+  type NovaMode,
+  STAR_PACKAGES,
+  type StarPackage,
+  type StarPackageId,
+  canActivateMicrophone,
+  resolveNovaMode,
+} from './shared/billing';
+import {
+  getEmotionSpec,
+  inferEmotionFromText,
+  selectEditorialThinkingEmotion,
+  selectPostSpeechListeningEmotion,
+} from './shared/emotions';
+import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
+import { resolveMessagePlaybackLanguage } from './shared/languageLock';
+import {
+  DEFAULT_PERSONALITY_TRAITS,
+  type PersonalityArchetypeId,
+  type PersonalityTraits,
+  getPersonalityArchetypeSpec,
+  normalizePersonalityArchetype,
+} from './shared/personality';
+import {
+  buildEmotionTimeline,
+  resolveVoiceProsody,
+  type EmotionTimelineCue,
+  type VoiceProsodyProfile,
+} from './shared/voiceProsody';
+import {
+  HistoryDrawer,
+  HistoryMessage,
+  MemoryFact,
+} from './components/HistoryDrawer';
+import { MicController, NovaVoiceStatus } from './components/MicController';
+import { NovaVideoStage } from './components/NovaVideoStage';
+import { TapRippleOverlay } from './components/TapRippleOverlay';
+import { TelegramStarsModal } from './components/TelegramStarsModal';
+import { TextFallbackDock } from './components/TextFallbackDock';
+import { TopTimerBar } from './components/TopTimerBar';
+import {
+  PcmAudioPlayer,
+  computeRmsLevel,
+  createAudioContext,
+  downsampleTo16k,
+  float32ToPcm16Base64,
+} from './utils/audio';
+import {
+  getClientIdentity,
+  getTelegramWebApp,
+  rotateWebIdentity,
+  setStoredSessionToken,
+} from './utils/clientIdentity';
+import { SpeechSyncController } from './utils/speechSync';
+import {
+  type AudioNodesBundle,
+  type VoiceInitPhase,
+  disposeAudioNodes,
+  evaluateAudioGraphHealth,
+  formatConnectedAudioNodes,
+} from './utils/voicePipeline';
+import { getSafeViteGeminiApiKey } from './utils/clientEnv';
+
+interface BalanceState {
+  freeSecondsRemaining: number;
+  paidSecondsRemaining: number;
+  totalSecondsRemaining: number;
+}
+
+export default function App() {
+  const identityRef = useRef(getClientIdentity());
+
+  const [balance, setBalance] = useState<BalanceState>({
+    freeSecondsRemaining: 1800,
+    paidSecondsRemaining: 0,
+    totalSecondsRemaining: 1800,
+  });
+  const balanceRef = useRef<BalanceState>(balance);
+  const [starPackages, setStarPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
+  const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
+  const [history, setHistory] = useState<HistoryMessage[]>([]);
+  const historyRef = useRef<HistoryMessage[]>([]);
+  const [memories, setMemories] = useState<MemoryFact[]>([]);
+  const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
+  const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
+  const lockedLanguageRef = useRef<string | null>(null);
+  const [personalityArchetype, setPersonalityArchetype] =
+    useState<PersonalityArchetypeId>('adaptive');
+  const personalityArchetypeRef = useRef<PersonalityArchetypeId>('adaptive');
+  const [personalityTraits, setPersonalityTraits] = useState<PersonalityTraits>({
+    ...DEFAULT_PERSONALITY_TRAITS,
+  });
+  const personalityTraitsRef = useRef<PersonalityTraits>(personalityTraits);
+
+  const [status, setStatus] = useState<NovaVoiceStatus>('idle');
+  const [voiceInitPhase, setVoiceInitPhase] = useState<VoiceInitPhase>('idle');
+  const [audioNodesStatus, setAudioNodesStatus] = useState<string>('none');
+  const [emotionId, setEmotionId] = useState<string>('friendlysmile');
+  const [activeProsody, setActiveProsody] = useState<VoiceProsodyProfile>(() =>
+    resolveVoiceProsody({ emotionId: 'friendlysmile' })
+  );
+  const [preloadEmotions, setPreloadEmotions] = useState<string[]>([]);
+  const [userMood, setUserMood] = useState<string>('neutral');
+  const [adaptedStyle, setAdaptedStyle] = useState<string>('Natural Blend');
+  const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [subtitleText, setSubtitleText] = useState<string>('');
+  const [errorBanner, setErrorBanner] = useState<string>('');
+
+  const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
+  const [autoCheckoutPackageId, setAutoCheckoutPackageId] = useState<StarPackageId | null>(null);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(false);
+  const [chatInitialSettingsOpen, setChatInitialSettingsOpen] = useState<boolean>(false);
+  const [sendingText, setSendingText] = useState<boolean>(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
+  const speakingMessageIdRef = useRef<number | null>(null);
+
+  // Refs for real-time audio, speech recognition/synthesis sync & WebSocket lifecycle
+  const wsRef = useRef<WebSocket | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const mediaSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const zeroGainRef = useRef<GainNode | null>(null);
+  const audioWatchdogTimerRef = useRef<number | null>(null);
+  const trackEndedCleanupRef = useRef<(() => void) | null>(null);
+  const playerRef = useRef<PcmAudioPlayer | null>(null);
+  const speechSyncRef = useRef<SpeechSyncController>(
+    new SpeechSyncController(
+      typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US'
+    )
+  );
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const fallbackChunksRef = useRef<Blob[]>([]);
+  const fallbackTimerRef = useRef<number | null>(null);
+  const usingFallbackRef = useRef<boolean>(false);
+  const inFlightFallbackTurnRef = useRef<boolean>(false);
+  const voiceSessionSeqRef = useRef<number>(0);
+  const statusRef = useRef<NovaVoiceStatus>('idle');
+  const isActiveRef = useRef<boolean>(false);
+  const hasGreetedRef = useRef<boolean>(false);
+  const currentEmotionRef = useRef<string>('friendlysmile');
+  const secondaryEmotionTimerRef = useRef<number | null>(null);
+  const liveReadyTimeoutRef = useRef<number | null>(null);
+  const sessionReadyPromiseRef = useRef<Promise<void> | null>(null);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    balanceRef.current = balance;
+  }, [balance]);
+
+  useEffect(() => {
+    currentEmotionRef.current = emotionId;
+  }, [emotionId]);
+
+  useEffect(() => {
+    personalityArchetypeRef.current = personalityArchetype;
+  }, [personalityArchetype]);
+
+  useEffect(() => {
+    personalityTraitsRef.current = personalityTraits;
+  }, [personalityTraits]);
+
+  useEffect(() => {
+    lockedLanguageRef.current = lockedLanguage;
+  }, [lockedLanguage]);
+
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+
+  const applyEmotionState = useCallback(
+    (nextEmotionId: string, overrideProsody?: VoiceProsodyProfile) => {
+      const resolvedId = getEmotionSpec(nextEmotionId).id;
+      currentEmotionRef.current = resolvedId;
+      setEmotionId(resolvedId);
+      setActiveProsody(
+        overrideProsody ??
+          resolveVoiceProsody({
+            emotionId: resolvedId,
+            archetypeId: personalityArchetypeRef.current,
+            traits: personalityTraitsRef.current,
+          })
+      );
+    },
+    []
+  );
+
+  const releaseAudioNodes = useCallback(() => {
+    if (audioWatchdogTimerRef.current !== null) {
+      window.clearTimeout(audioWatchdogTimerRef.current);
+      audioWatchdogTimerRef.current = null;
+    }
+    const bundle: AudioNodesBundle = {
+      source: mediaSourceRef.current,
+      analyser: analyserRef.current,
+      processor: processorRef.current,
+      zeroGain: zeroGainRef.current,
+    };
+    disposeAudioNodes(bundle);
+    mediaSourceRef.current = null;
+    analyserRef.current = null;
+    processorRef.current = null;
+    zeroGainRef.current = null;
+    setAudioNodesStatus('none');
+  }, []);
+
+  const stopAllAudioPipeline = useCallback(() => {
+    setVoiceInitPhase('stopping');
+    isActiveRef.current = false;
+    statusRef.current = 'paused';
+    voiceSessionSeqRef.current += 1;
+
+    if (liveReadyTimeoutRef.current !== null) {
+      window.clearTimeout(liveReadyTimeoutRef.current);
+      liveReadyTimeoutRef.current = null;
+    }
+
+    if (secondaryEmotionTimerRef.current !== null) {
+      window.clearTimeout(secondaryEmotionTimerRef.current);
+      secondaryEmotionTimerRef.current = null;
+    }
+
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    fallbackChunksRef.current = [];
+
+    releaseAudioNodes();
+
+    if (inputAudioCtxRef.current) {
+      inputAudioCtxRef.current.onstatechange = null;
+      if (inputAudioCtxRef.current.state !== 'closed') {
+        void inputAudioCtxRef.current.close();
+      }
+      inputAudioCtxRef.current = null;
+    }
+
+    if (trackEndedCleanupRef.current) {
+      trackEndedCleanupRef.current();
+      trackEndedCleanupRef.current = null;
+    }
+
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+
+    if (wsRef.current) {
+      const oldWs = wsRef.current;
+      wsRef.current = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      try {
+        oldWs.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    speechSyncRef.current.stopRecognition();
+    speechSyncRef.current.cancelSynthesis();
+    playerRef.current?.stop();
+    speakingMessageIdRef.current = null;
+    setSpeakingMessageId(null);
+    inFlightFallbackTurnRef.current = false;
+    setAudioLevel(0);
+    setStatus('paused');
+    setVoiceInitPhase('idle');
+    applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+  }, [applyEmotionState, releaseAudioNodes]);
+
+  const syncStatus = useCallback(
+    (next: NovaVoiceStatus | ((prev: NovaVoiceStatus) => NovaVoiceStatus)) => {
+      if (typeof next === 'function') {
+        setStatus((prev) => {
+          const resolved = next(prev);
+          statusRef.current = resolved;
+          return resolved;
+        });
+      } else {
+        statusRef.current = next;
+        setStatus(next);
+      }
+    },
+    []
+  );
+
+  // Initialize Telegram WebApp + persistent server session
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    try {
+      tg?.ready?.();
+      tg?.expand?.();
+    } catch {
+      // ignore outside Telegram
+    }
+
+    const player = new PcmAudioPlayer({
+      onLevelChange: (lvl) => {
+        if (statusRef.current === 'speaking') {
+          setAudioLevel(lvl);
+        }
+      },
+      onPlaybackStateChange: (playing) => {
+        if (playing) {
+          syncStatus('speaking');
+        } else if (statusRef.current === 'speaking') {
+          if (isActiveRef.current) {
+            syncStatus('listening');
+            applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
+          } else {
+            syncStatus('idle');
+          }
+        }
+      },
+    });
+    playerRef.current = player;
+
+    const initSession = async () => {
+      const attempt = async (idState: typeof identityRef.current) => {
+        const res = await fetch('/api/session', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idState.sessionToken ? { 'x-nova-session': idState.sessionToken } : {}),
+          },
+          body: JSON.stringify({
+            userId: idState.userId,
+            tgInitData: idState.tgInitData,
+            tzOffsetMinutes: idState.tzOffsetMinutes,
+          }),
+        });
+        return res;
+      };
+
+      let res = await attempt(identityRef.current);
+      if (res.status === 401 && !identityRef.current.isTelegramMiniApp) {
+        identityRef.current = rotateWebIdentity();
+        res = await attempt(identityRef.current);
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        const hasPublicKey = Boolean(getSafeViteGeminiApiKey());
+        throw new Error(
+          hasPublicKey
+            ? 'Backend /api/session is unavailable on this static host.'
+            : 'Failed to initialize NOVA session.'
+        );
+      }
+      const data = await res.json();
+      if (data.userId) identityRef.current.userId = data.userId;
+      if (data.sessionToken && data.userId) {
+        identityRef.current.sessionToken = data.sessionToken;
+        setStoredSessionToken(data.userId, data.sessionToken);
+      }
+      if (data.balance) setBalance(data.balance);
+      if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
+        setStarPackages(data.starPackages);
+      }
+      if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
+        setTelegramBotUsername(data.telegramBotUsername);
+      }
+      if (Array.isArray(data.history)) setHistory(data.history);
+      if (Array.isArray(data.memories)) setMemories(data.memories);
+      if (data.settings) {
+        setMemoryEnabled(Boolean(data.settings.memoryEnabled));
+        setSubtitlesEnabled(Boolean(data.settings.subtitlesEnabled));
+        if (data.settings.lockedLanguage) {
+          lockedLanguageRef.current = data.settings.lockedLanguage;
+          setLockedLanguage(data.settings.lockedLanguage);
+          speechSyncRef.current.setLanguage(data.settings.lockedLanguage);
+        }
+        if (data.settings.personalityArchetype) {
+          const normalized = normalizePersonalityArchetype(data.settings.personalityArchetype);
+          personalityArchetypeRef.current = normalized;
+          setPersonalityArchetype(normalized);
+          const spec = getPersonalityArchetypeSpec(normalized);
+          setAdaptedStyle(spec.label);
+          if (!isActiveRef.current) {
+            setEmotionId(spec.idleEmotion);
+          }
+        }
+        if (data.settings.personalityTraits) {
+          personalityTraitsRef.current = data.settings.personalityTraits;
+          setPersonalityTraits(data.settings.personalityTraits);
+        }
+        if (data.settings.personalityArchetype && !isActiveRef.current) {
+          const spec = getPersonalityArchetypeSpec(
+            normalizePersonalityArchetype(data.settings.personalityArchetype)
+          );
+          applyEmotionState(spec.idleEmotion);
+        }
+      }
+    };
+
+    const sessionPromise = initSession().catch(() => {
+      setErrorBanner('Unable to reach NOVA server. Please check your internet connection.');
+    });
+    sessionReadyPromiseRef.current = sessionPromise;
+
+    return () => {
+      stopAllAudioPipeline();
+      player.dispose();
+    };
+  }, [applyEmotionState, stopAllAudioPipeline, syncStatus]);
+
+  // Pause conversation automatically if app goes to background, closes, or hides
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden && isActiveRef.current) {
+        stopAllAudioPipeline();
+      }
+    };
+    const onPageHide = () => {
+      if (isActiveRef.current) {
+        stopAllAudioPipeline();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [stopAllAudioPipeline]);
+
+  // Local 1-second smooth countdown ONLY while microphone voice session is actively running
+  const isMicActive =
+    isActiveRef.current &&
+    (status === 'connecting' ||
+      status === 'listening' ||
+      status === 'thinking' ||
+      status === 'speaking');
+
+  useEffect(() => {
+    if (!isMicActive) return;
+
+    const tick = window.setInterval(() => {
+      setBalance((prev) => {
+        if (prev.totalSecondsRemaining <= 1) {
+          return {
+            freeSecondsRemaining: 0,
+            paidSecondsRemaining: 0,
+            totalSecondsRemaining: 0,
+          };
+        }
+        const nextTotal = prev.totalSecondsRemaining - 1;
+        const nextFree =
+          prev.freeSecondsRemaining > 0 ? prev.freeSecondsRemaining - 1 : 0;
+        const nextPaid =
+          prev.freeSecondsRemaining > 0
+            ? prev.paidSecondsRemaining
+            : Math.max(0, prev.paidSecondsRemaining - 1);
+        return {
+          freeSecondsRemaining: nextFree,
+          paidSecondsRemaining: nextPaid,
+          totalSecondsRemaining: nextTotal,
+        };
+      });
+    }, 1000);
+
+    return () => window.clearInterval(tick);
+  }, [isMicActive]);
+
+  useEffect(() => {
+    if (balance.totalSecondsRemaining > 0) return;
+    if (!isActiveRef.current) return;
+
+    stopAllAudioPipeline();
+    const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+    void fetch('/api/usage/tick', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+      },
+      body: JSON.stringify({
+        userId,
+        tgInitData,
+        elapsedSeconds: 5,
+        tzOffsetMinutes,
+      }),
+    }).catch(() => {});
+    setAutoCheckoutPackageId(null);
+    setStarsModalOpen(true);
+  }, [balance.totalSecondsRemaining, stopAllAudioPipeline]);
+
+  // Server heartbeat in turn-based fallback mode (Live WS ticks on server directly)
+  useEffect(() => {
+    if (!isMicActive || !usingFallbackRef.current) return;
+
+    const syncInterval = window.setInterval(() => {
+      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+      fetch('/api/usage/tick', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({
+          userId,
+          tgInitData,
+          elapsedSeconds: 5,
+          tzOffsetMinutes,
+        }),
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (data.balance) {
+            setBalance(data.balance);
+            if (data.balance.totalSecondsRemaining <= 0) {
+              stopAllAudioPipeline();
+            }
+          }
+        })
+        .catch(() => {
+          // ignore transient tick error
+        });
+    }, 5000);
+
+    return () => window.clearInterval(syncInterval);
+  }, [isMicActive, stopAllAudioPipeline]);
+
+  const refreshHistoryFromServer = useCallback(async () => {
+    try {
+      const { userId, tgInitData, sessionToken } = identityRef.current;
+      const res = await fetch(
+        `/api/history?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
+          tgInitData
+        )}`,
+        {
+          headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
+        }
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.history)) setHistory(data.history);
+      if (Array.isArray(data.memories)) setMemories(data.memories);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = String(reader.result || '');
+        const idx = result.indexOf(',');
+        resolve(idx >= 0 ? result.slice(idx + 1) : result);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+
+  const runTurnRequest = useCallback(
+    async (payload: {
+      textInput?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      elapsedSeconds?: number;
+      fromVoiceSession?: boolean;
+      awaitPlayback?: boolean;
+    }) => {
+      if (secondaryEmotionTimerRef.current !== null) {
+        window.clearTimeout(secondaryEmotionTimerRef.current);
+        secondaryEmotionTimerRef.current = null;
+      }
+
+      playerRef.current?.stop();
+      speechSyncRef.current.cancelSynthesis();
+      speakingMessageIdRef.current = null;
+      setSpeakingMessageId(null);
+
+      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+      if (payload.fromVoiceSession) {
+        syncStatus('thinking');
+      }
+      const thinkingEmotion = payload.textInput
+        ? selectEditorialThinkingEmotion(payload.textInput).id
+        : 'readingthoughtfully';
+      applyEmotionState(thinkingEmotion);
+
+      const hintLanguage =
+        typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
+      const allowPaidVoice =
+        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
+
+      let res: Response;
+      try {
+        res = await fetch('/api/chat/turn', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          signal: AbortSignal.timeout(55000),
+          body: JSON.stringify({
+            userId,
+            tgInitData,
+            tzOffsetMinutes,
+            hintLanguage,
+            lockedLanguage: lockedLanguageRef.current,
+            personalityArchetype: personalityArchetypeRef.current,
+            personalityTraits: personalityTraitsRef.current,
+            clientHistory: historyRef.current.slice(-20),
+            generateVoice: allowPaidVoice,
+            textInput: payload.textInput,
+            audioBase64: payload.audioBase64,
+            audioMimeType: payload.audioMimeType,
+            elapsedSeconds: payload.elapsedSeconds,
+          }),
+        });
+      } catch (err) {
+        if (isActiveRef.current) {
+          syncStatus('listening');
+        } else {
+          syncStatus('idle');
+        }
+        applyEmotionState('friendlysmile');
+        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new Error('NOVA is taking longer than expected. Please try again.');
+        }
+        throw err;
+      }
+
+      const data = await res.json();
+      if (res.status === 402 || data.code === 'TIME_EXHAUSTED') {
+        if (data.balance) setBalance(data.balance);
+        stopAllAudioPipeline();
+        return;
+      }
+
+      if (!res.ok) {
+        if (isActiveRef.current) {
+          syncStatus('listening');
+        } else {
+          syncStatus('idle');
+        }
+        applyEmotionState('friendlysmile');
+        throw new Error(data.error || 'Failed to get response from NOVA');
+      }
+
+      if (data.ignored) {
+        if (isActiveRef.current) {
+          syncStatus('listening');
+          applyEmotionState('activelistening');
+        } else {
+          syncStatus('idle');
+          applyEmotionState('friendlysmile');
+        }
+        return;
+      }
+
+      if (data.balance) setBalance(data.balance);
+      if (Array.isArray(data.history)) setHistory(data.history);
+      if (Array.isArray(data.memories)) setMemories(data.memories);
+      if (data.lockedLanguage) {
+        lockedLanguageRef.current = data.lockedLanguage;
+        setLockedLanguage(data.lockedLanguage);
+        speechSyncRef.current.setLanguage(data.lockedLanguage);
+        hasGreetedRef.current = true;
+      }
+      if (data.userMood) setUserMood(data.userMood);
+      if (data.adaptedStyle) setAdaptedStyle(data.adaptedStyle);
+      if (data.personalityArchetype) {
+        const normalized = normalizePersonalityArchetype(data.personalityArchetype);
+        personalityArchetypeRef.current = normalized;
+        setPersonalityArchetype(normalized);
+      }
+      if (data.personalityTraits) {
+        setPersonalityTraits(data.personalityTraits);
+      }
+
+      let resolvedPrimaryId = 'friendlysmile';
+      if (data.emotionId) {
+        resolvedPrimaryId = getEmotionSpec(data.emotionId).id;
+        setEmotionId(resolvedPrimaryId);
+      } else if (data.reply) {
+        resolvedPrimaryId = inferEmotionFromText(data.reply, 'assistant').id;
+        setEmotionId(resolvedPrimaryId);
+      }
+
+      const resolvedArchetype = normalizePersonalityArchetype(
+        data.personalityArchetype ?? personalityArchetypeRef.current
+      );
+      const turnProsody: VoiceProsodyProfile =
+        data.voiceProsody ??
+        resolveVoiceProsody({
+          emotionId: resolvedPrimaryId,
+          archetypeId: resolvedArchetype,
+          traits: data.personalityTraits,
+        });
+      setActiveProsody(turnProsody);
+
+      const timeline: EmotionTimelineCue[] =
+        Array.isArray(data.emotionTimeline) && data.emotionTimeline.length > 0
+          ? data.emotionTimeline
+          : buildEmotionTimeline({
+              replyText: data.reply || '',
+              primaryEmotionId: resolvedPrimaryId,
+              secondaryEmotionId: data.secondaryEmotionId,
+              archetypeId: resolvedArchetype,
+            });
+
+      setPreloadEmotions(timeline.map((c) => c.emotionId));
+
+      let lastCueIdx = 0;
+      const onPlaybackProgress = (progress: number) => {
+        for (let i = lastCueIdx + 1; i < timeline.length; i++) {
+          if (progress >= timeline[i].atProgress) {
+            lastCueIdx = i;
+            setEmotionId(timeline[i].emotionId);
+            setActiveProsody(timeline[i].prosody);
+          }
+        }
+      };
+
+      if (data.reply) {
+        setSubtitleText(data.reply);
+      }
+
+      const shouldAwaitPlayback = payload.awaitPlayback !== false;
+      const shouldSpeakOutLoud = Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
+
+      if (data.audioBase64 && playerRef.current) {
+        syncStatus('speaking');
+        const playPromise = playerRef.current
+          .playWavBase64(data.audioBase64, {
+            playbackRate: turnProsody.wavPlaybackRate,
+            onProgress: (progress) => onPlaybackProgress(progress),
+          })
+          .catch(() => {
+            if (isActiveRef.current) {
+              syncStatus('listening');
+            } else {
+              syncStatus('idle');
+            }
+          });
+        if (shouldAwaitPlayback) {
+          await playPromise;
+        }
+      } else if (data.reply && shouldSpeakOutLoud) {
+        // Synchronized browser speechSynthesis fallback with matching utterance.lang, dynamic rate/pitch & video timeline cues
+        syncStatus('speaking');
+        const synthPromise = speechSyncRef.current
+          .speakWithSynthesis(
+            data.reply,
+            data.lockedLanguage || data.detectedLanguage,
+            {
+              rate: turnProsody.speakingRate,
+              pitch: turnProsody.pitchShift,
+              onProgress: (progress) => onPlaybackProgress(progress),
+            }
+          )
+          .finally(() => {
+            if (isActiveRef.current) {
+              syncStatus('listening');
+              const listenSpec = selectPostSpeechListeningEmotion(currentEmotionRef.current);
+              applyEmotionState(listenSpec.id);
+            } else if (statusRef.current === 'speaking') {
+              syncStatus('idle');
+            }
+          });
+        if (shouldAwaitPlayback) {
+          await synthPromise;
+        }
+      } else {
+        // Silent text reply: keep voice status idle until user clicks Listen or Mic, while expressing the reply's visual emotion shift
+        if (!isActiveRef.current) {
+          syncStatus('idle');
+        }
+        const nextCue = timeline[1];
+        if (nextCue && nextCue.emotionId !== resolvedPrimaryId) {
+          secondaryEmotionTimerRef.current = window.setTimeout(() => {
+            secondaryEmotionTimerRef.current = null;
+            applyEmotionState(nextCue.emotionId, nextCue.prosody);
+          }, 2200);
+        }
+      }
+
+      if (shouldAwaitPlayback && shouldSpeakOutLoud) {
+        if (isActiveRef.current) {
+          syncStatus('listening');
+          applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
+        } else {
+          syncStatus('idle');
+        }
+      }
+    },
+    [applyEmotionState, stopAllAudioPipeline, syncStatus]
+  );
+
+  // Fallback VAD + MediaRecorder loop when WebSocket Live API isn't used
+  const startFallbackVoiceLoop = useCallback(
+    async (stream: MediaStream, sessionSeq: number) => {
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+      usingFallbackRef.current = true;
+      setVoiceInitPhase('fallback_active');
+      syncStatus('listening');
+      if (!hasGreetedRef.current && Boolean(lockedLanguageRef.current)) {
+        applyEmotionState('warmwelcome');
+        hasGreetedRef.current = true;
+        try {
+          await runTurnRequest({ fromVoiceSession: true });
+        } catch (err) {
+          setErrorBanner(
+            err instanceof Error ? err.message : 'NOVA could not start greeting'
+          );
+        }
+      } else {
+        applyEmotionState('activelistening');
+      }
+
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+
+      if (typeof MediaRecorder === 'undefined') {
+        stopAllAudioPipeline();
+        setErrorBanner(
+          'Voice recording is not supported in this browser. You can type in History & Memory.'
+        );
+        return;
+      }
+
+      const preferredMimeType =
+        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : MediaRecorder.isTypeSupported('audio/webm')
+              ? 'audio/webm'
+              : '';
+
+      const ctx =
+        inputAudioCtxRef.current && inputAudioCtxRef.current.state !== 'closed'
+          ? inputAudioCtxRef.current
+          : createAudioContext();
+      inputAudioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume();
+        } catch {
+          // ignore resume errors
+        }
+      }
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+
+      releaseAudioNodes();
+
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      const zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0;
+
+      source.connect(analyser);
+      analyser.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+
+      mediaSourceRef.current = source;
+      analyserRef.current = analyser;
+      zeroGainRef.current = zeroGain;
+      setAudioNodesStatus(
+        formatConnectedAudioNodes({
+          source,
+          analyser,
+          processor: null,
+          zeroGain,
+        })
+      );
+
+      const dataArr = new Float32Array(analyser.fftSize);
+      let isRecordingSpeech = false;
+      let speechStartedAt = 0;
+      let silenceStartedAt = 0;
+
+      const recordNextUtterance = () => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+        let recorder: MediaRecorder;
+        try {
+          recorder = preferredMimeType
+            ? new MediaRecorder(stream, { mimeType: preferredMimeType })
+            : new MediaRecorder(stream);
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
+        const effectiveMimeType = (recorder.mimeType || preferredMimeType || 'audio/webm').split(
+          ';'
+        )[0];
+
+        mediaRecorderRef.current = recorder;
+        fallbackChunksRef.current = [];
+        isRecordingSpeech = false;
+        speechStartedAt = 0;
+        silenceStartedAt = 0;
+        let discardSilentRoll = false;
+        let listeningStartedAt = Date.now();
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) fallbackChunksRef.current.push(ev.data);
+        };
+
+        recorder.onstop = async () => {
+          if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
+            fallbackChunksRef.current = [];
+            return;
+          }
+          if (fallbackChunksRef.current.length === 0) {
+            fallbackTimerRef.current = window.setTimeout(() => {
+              fallbackTimerRef.current = null;
+              if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+                recordNextUtterance();
+              }
+            }, 120);
+            return;
+          }
+          if (discardSilentRoll) {
+            fallbackChunksRef.current = [];
+            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+              recordNextUtterance();
+            }
+            return;
+          }
+          const resolvedMimeType = (recorder.mimeType || effectiveMimeType || 'audio/webm').split(
+            ';'
+          )[0];
+          const blob = new Blob(fallbackChunksRef.current, { type: resolvedMimeType });
+          fallbackChunksRef.current = [];
+          if (blob.size < 1200 || inFlightFallbackTurnRef.current) {
+            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+              recordNextUtterance();
+            }
+            return;
+          }
+          inFlightFallbackTurnRef.current = true;
+          try {
+            const b64 = await blobToBase64(blob);
+            await runTurnRequest({
+              audioBase64: b64,
+              audioMimeType: resolvedMimeType,
+              fromVoiceSession: true,
+            });
+          } catch (err) {
+            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+              const msg = err instanceof Error ? err.message : '';
+              if (msg && !/abort|cancel/i.test(msg)) {
+                setErrorBanner(msg);
+              }
+            }
+          } finally {
+            inFlightFallbackTurnRef.current = false;
+          }
+          if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+            recordNextUtterance();
+          }
+        };
+
+        recorder.onerror = () => {
+          if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+          fallbackChunksRef.current = [];
+          if (fallbackTimerRef.current !== null) {
+            window.clearTimeout(fallbackTimerRef.current);
+            fallbackTimerRef.current = null;
+          }
+          fallbackTimerRef.current = window.setTimeout(() => {
+            fallbackTimerRef.current = null;
+            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+              recordNextUtterance();
+            }
+          }, 300);
+        };
+
+        try {
+          recorder.start(250);
+        } catch {
+          try {
+            recorder.start();
+          } catch {
+            stopAllAudioPipeline();
+            setErrorBanner('Unable to start microphone recording on this device.');
+            return;
+          }
+        }
+
+        const pollVad = () => {
+          if (
+            !isActiveRef.current ||
+            voiceSessionSeqRef.current !== sessionSeq ||
+            recorder.state !== 'recording'
+          ) {
+            return;
+          }
+
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+
+          // Do not record NOVA's own speaker output while she is speaking or thinking
+          if (statusRef.current !== 'listening') {
+            isRecordingSpeech = false;
+            silenceStartedAt = 0;
+            listeningStartedAt = Date.now();
+            fallbackTimerRef.current = window.setTimeout(pollVad, 120);
+            return;
+          }
+
+          analyser.getFloatTimeDomainData(dataArr);
+          const rms = computeRmsLevel(dataArr);
+          setAudioLevel(rms);
+
+          const now = Date.now();
+          if (rms > 0.022) {
+            if (!isRecordingSpeech) {
+              isRecordingSpeech = true;
+              speechStartedAt = now;
+            }
+            silenceStartedAt = 0;
+            if (now - speechStartedAt > 14000) {
+              isRecordingSpeech = false;
+              silenceStartedAt = 0;
+              recorder.stop();
+              return;
+            }
+          } else if (isRecordingSpeech) {
+            if (silenceStartedAt === 0) {
+              silenceStartedAt = now;
+            } else if (now - silenceStartedAt > 1250) {
+              isRecordingSpeech = false;
+              silenceStartedAt = 0;
+              recorder.stop();
+              return;
+            }
+          } else if (now - listeningStartedAt > 12000) {
+            discardSilentRoll = true;
+            recorder.stop();
+            return;
+          }
+          fallbackTimerRef.current = window.setTimeout(pollVad, 120);
+        };
+
+        pollVad();
+      };
+
+      recordNextUtterance();
+    },
+    [applyEmotionState, releaseAudioNodes, runTurnRequest, stopAllAudioPipeline, syncStatus]
+  );
+
+  const startVoiceConversation = useCallback(async () => {
+    if (!canActivateMicrophone(balanceRef.current)) {
+      stopAllAudioPipeline();
+      syncStatus('idle');
+      setErrorBanner('Your 30 free minutes have ended. Complete a Stars payment to unlock the microphone.');
+      setAutoCheckoutPackageId(null);
+      setStarsModalOpen(true);
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      setErrorBanner(
+        'Microphone capture requires a secure HTTPS context or supported browser.'
+      );
+      return;
+    }
+
+    // Cleanly dispose any residual session/nodes/tracks before starting a fresh session to eliminate ghost sessions
+    if (
+      wsRef.current ||
+      mediaStreamRef.current ||
+      mediaSourceRef.current ||
+      analyserRef.current ||
+      processorRef.current ||
+      zeroGainRef.current ||
+      mediaRecorderRef.current
+    ) {
+      stopAllAudioPipeline();
+    }
+
+    const mySeq = ++voiceSessionSeqRef.current;
+    isActiveRef.current = true;
+    usingFallbackRef.current = false;
+    setErrorBanner('');
+    syncStatus('connecting');
+    setVoiceInitPhase('requesting_mic');
+    applyEmotionState('warmwelcome');
+
+    // Unlock audio output & input contexts synchronously within the user tap gesture
+    playerRef.current?.unlock();
+    if (!inputAudioCtxRef.current || inputAudioCtxRef.current.state === 'closed') {
+      try {
+        inputAudioCtxRef.current = createAudioContext();
+      } catch {
+        inputAudioCtxRef.current = null;
+      }
+    }
+    if (inputAudioCtxRef.current) {
+      try {
+        if (inputAudioCtxRef.current.state !== 'running') {
+          void inputAudioCtxRef.current.resume();
+        }
+        const silentBuf = inputAudioCtxRef.current.createBuffer(
+          1,
+          1,
+          inputAudioCtxRef.current.sampleRate || 16000
+        );
+        const silentSrc = inputAudioCtxRef.current.createBufferSource();
+        silentSrc.buffer = silentBuf;
+        silentSrc.connect(inputAudioCtxRef.current.destination);
+        silentSrc.start(0);
+      } catch {
+        // ignore audio unlock edge cases
+      }
+    }
+
+    let stream: MediaStream;
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (constraintErr) {
+        const cName = constraintErr instanceof DOMException ? constraintErr.name : '';
+        if (cName === 'OverconstrainedError' || cName === 'ConstraintNotSatisfiedError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw constraintErr;
+        }
+      }
+    } catch (err) {
+      if (voiceSessionSeqRef.current !== mySeq) return;
+      isActiveRef.current = false;
+      syncStatus('idle');
+      setVoiceInitPhase('idle');
+      const errName = err instanceof DOMException ? err.name : '';
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setErrorBanner(
+          'No microphone device was found. Connect a microphone or open History & Memory.'
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setErrorBanner(
+          'Microphone is currently busy in another app. Close other audio apps and tap Mic again.'
+        );
+      } else {
+        setErrorBanner(
+          'Microphone permission was denied. Please allow microphone access in your browser.'
+        );
+      }
+      return;
+    }
+
+    // Abort cleanly if user tapped Stop while browser permission prompt was open
+    if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      setVoiceInitPhase('idle');
+      return;
+    }
+
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      isActiveRef.current = false;
+      syncStatus('idle');
+      setVoiceInitPhase('idle');
+      setErrorBanner('No audio input track was captured from the microphone.');
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+
+    const handleTrackEnded = () => {
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+      stopAllAudioPipeline();
+      setErrorBanner('Microphone was disconnected. Tap Mic to reconnect.');
+    };
+    for (const track of audioTracks) {
+      track.addEventListener('ended', handleTrackEnded);
+    }
+    trackEndedCleanupRef.current = () => {
+      for (const track of audioTracks) {
+        track.removeEventListener('ended', handleTrackEnded);
+      }
+    };
+
+    // Ensure initial /api/session handshake completed if user tapped Mic immediately on load
+    if (!identityRef.current.sessionToken && !identityRef.current.tgInitData && sessionReadyPromiseRef.current) {
+      setVoiceInitPhase('authenticating');
+      await sessionReadyPromiseRef.current;
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+    }
+
+    setVoiceInitPhase('connecting_ws');
+
+    const { tzOffsetMinutes, sessionToken, tgInitData } = identityRef.current;
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const autoGreetParam =
+      !hasGreetedRef.current && Boolean(lockedLanguageRef.current) ? '1' : '0';
+    const hintLang = encodeURIComponent(
+      typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US'
+    );
+    const wsUrl = `${wsProtocol}//${window.location.host}/ws/live?token=${encodeURIComponent(
+      sessionToken
+    )}&tgInitData=${encodeURIComponent(
+      tgInitData
+    )}&tzOffset=${tzOffsetMinutes}&autoGreet=${autoGreetParam}&hintLang=${hintLang}`;
+
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    let fellBack = false;
+    const triggerFallback = () => {
+      if (liveReadyTimeoutRef.current !== null) {
+        window.clearTimeout(liveReadyTimeoutRef.current);
+        liveReadyTimeoutRef.current = null;
+      }
+      if (
+        fellBack ||
+        !isActiveRef.current ||
+        voiceSessionSeqRef.current !== mySeq
+      ) {
+        return;
+      }
+      fellBack = true;
+      if (wsRef.current) {
+        const oldWs = wsRef.current;
+        wsRef.current = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        try {
+          oldWs.close();
+        } catch {
+          // ignore
+        }
+      }
+      releaseAudioNodes();
+      void startFallbackVoiceLoop(stream, mySeq);
+    };
+
+    liveReadyTimeoutRef.current = window.setTimeout(() => {
+      liveReadyTimeoutRef.current = null;
+      if (
+        isActiveRef.current &&
+        voiceSessionSeqRef.current === mySeq &&
+        !fellBack &&
+        !usingFallbackRef.current
+      ) {
+        triggerFallback();
+      }
+    }, 8500);
+
+    const startMicPcmStreaming = async () => {
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+      setVoiceInitPhase('starting_audio_nodes');
+      const inputCtx =
+        inputAudioCtxRef.current && inputAudioCtxRef.current.state !== 'closed'
+          ? inputAudioCtxRef.current
+          : createAudioContext();
+      inputAudioCtxRef.current = inputCtx;
+      if (inputCtx.state !== 'running') {
+        try {
+          await inputCtx.resume();
+        } catch {
+          // ignore resume failure
+        }
+      }
+      inputCtx.onstatechange = () => {
+        if (
+          isActiveRef.current &&
+          voiceSessionSeqRef.current === mySeq &&
+          inputCtx.state !== 'running' &&
+          inputCtx.state !== 'closed'
+        ) {
+          void inputCtx.resume().catch(() => {});
+        }
+      };
+      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+
+      // Cleanly dispose any stale nodes before building full AudioNode graph
+      releaseAudioNodes();
+
+      const source = inputCtx.createMediaStreamSource(stream);
+      const analyser = inputCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const zeroGain = inputCtx.createGain();
+      zeroGain.gain.value = 0;
+
+      mediaSourceRef.current = source;
+      analyserRef.current = analyser;
+      processorRef.current = processor;
+      zeroGainRef.current = zeroGain;
+
+      // Connect complete verified chain: MediaStreamSource -> Analyser -> ScriptProcessor -> ZeroGain -> Destination
+      source.connect(analyser);
+      analyser.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(inputCtx.destination);
+
+      const nodeSummary = formatConnectedAudioNodes({
+        source,
+        analyser,
+        processor,
+        zeroGain,
+      });
+      setAudioNodesStatus(nodeSummary);
+
+      const startedAt = Date.now();
+      let processedFrameCount = 0;
+
+      processor.onaudioprocess = (event) => {
+        if (
+          !isActiveRef.current ||
+          voiceSessionSeqRef.current !== mySeq ||
+          ws.readyState !== WebSocket.OPEN
+        ) {
+          return;
+        }
+        processedFrameCount += 1;
+        if (processedFrameCount === 1) {
+          setVoiceInitPhase('streaming');
+          syncStatus((prev) => (prev === 'connecting' ? 'listening' : prev));
+        }
+        const raw = event.inputBuffer.getChannelData(0);
+        const rms = computeRmsLevel(raw);
+        if (statusRef.current === 'listening') {
+          setAudioLevel(rms);
+        }
+        if (ws.bufferedAmount > 512 * 1024) return;
+        const pcm16k = downsampleTo16k(raw, inputCtx.sampleRate);
+        if (pcm16k.length === 0) return;
+        const base64 = float32ToPcm16Base64(pcm16k);
+        ws.send(JSON.stringify({ audio: base64, micActive: true }));
+      };
+
+      // Audio-graph watchdog: eliminates silent failures if context stalls suspended or zero frames arrive
+      audioWatchdogTimerRef.current = window.setTimeout(() => {
+        audioWatchdogTimerRef.current = null;
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        const health = evaluateAudioGraphHealth({
+          contextState: inputCtx.state,
+          nodes: {
+            source: mediaSourceRef.current,
+            analyser: analyserRef.current,
+            processor: processorRef.current,
+            zeroGain: zeroGainRef.current,
+          },
+          requireProcessor: true,
+          elapsedSinceStartMs: Date.now() - startedAt,
+          frameCount: processedFrameCount,
+          stallTimeoutMs: 3200,
+        });
+        if (!health.ok) {
+          triggerFallback();
+        } else {
+          setVoiceInitPhase('streaming');
+          syncStatus((prev) => (prev === 'connecting' ? 'listening' : prev));
+        }
+      }, 3400);
+    };
+
+    ws.onmessage = (event) => {
+      if (voiceSessionSeqRef.current !== mySeq) return;
+      try {
+        const msg = JSON.parse(event.data as string) as {
+          type: string;
+          audio?: string;
+          text?: string;
+          language?: string;
+          lockedLanguage?: string;
+          userMood?: string;
+          adaptedStyle?: string;
+          emotion?: { id: string };
+          voiceProsody?: VoiceProsodyProfile;
+          balance?: BalanceState;
+          personalityArchetype?: string;
+          personalityTraits?: PersonalityTraits;
+          fallbackRecommended?: boolean;
+          message?: string;
+        };
+
+        if (msg.type === 'ready') {
+          if (liveReadyTimeoutRef.current !== null) {
+            window.clearTimeout(liveReadyTimeoutRef.current);
+            liveReadyTimeoutRef.current = null;
+          }
+          if (msg.lockedLanguage || lockedLanguageRef.current) {
+            hasGreetedRef.current = true;
+          }
+          if (msg.balance) setBalance(msg.balance);
+          if (msg.emotion?.id) applyEmotionState(msg.emotion.id, msg.voiceProsody);
+          if (msg.lockedLanguage) {
+            lockedLanguageRef.current = msg.lockedLanguage;
+            setLockedLanguage(msg.lockedLanguage);
+            speechSyncRef.current.setLanguage(msg.lockedLanguage);
+          }
+          if (msg.personalityArchetype) {
+            const normalized = normalizePersonalityArchetype(msg.personalityArchetype);
+            personalityArchetypeRef.current = normalized;
+            setPersonalityArchetype(normalized);
+          }
+          if (msg.personalityTraits) {
+            setPersonalityTraits(msg.personalityTraits);
+          }
+          void startMicPcmStreaming().catch(() => {
+            triggerFallback();
+          });
+        } else if (msg.type === 'language_locked' && msg.language) {
+          lockedLanguageRef.current = msg.language;
+          setLockedLanguage(msg.language);
+          speechSyncRef.current.setLanguage(msg.language);
+          hasGreetedRef.current = true;
+        } else if (msg.type === 'audio' && msg.audio) {
+          syncStatus('speaking');
+          playerRef.current?.enqueuePcm24k(msg.audio);
+        } else if (msg.type === 'emotion' && msg.emotion?.id) {
+          applyEmotionState(msg.emotion.id, msg.voiceProsody);
+        } else if (msg.type === 'user_transcript' && msg.text) {
+          const { valid, cleanText } = sanitizeUserMessage(msg.text);
+          if (valid) {
+            setSubtitleText(cleanText);
+          }
+        } else if (msg.type === 'assistant_transcript' && msg.text) {
+          setSubtitleText(msg.text);
+        } else if (msg.type === 'interrupted') {
+          playerRef.current?.stop();
+          if (isActiveRef.current) {
+            syncStatus('listening');
+            applyEmotionState('activelistening');
+          }
+        } else if (msg.type === 'turn_complete') {
+          if (msg.lockedLanguage) {
+            lockedLanguageRef.current = msg.lockedLanguage;
+            setLockedLanguage(msg.lockedLanguage);
+            speechSyncRef.current.setLanguage(msg.lockedLanguage);
+            hasGreetedRef.current = true;
+          }
+          if (msg.userMood) setUserMood(msg.userMood);
+          if (msg.adaptedStyle) setAdaptedStyle(msg.adaptedStyle);
+          if (msg.personalityArchetype) {
+            const normalized = normalizePersonalityArchetype(msg.personalityArchetype);
+            personalityArchetypeRef.current = normalized;
+            setPersonalityArchetype(normalized);
+          }
+          if (msg.personalityTraits) {
+            setPersonalityTraits(msg.personalityTraits);
+          }
+          void refreshHistoryFromServer();
+        } else if (msg.type === 'balance' && msg.balance) {
+          setBalance(msg.balance);
+        } else if (msg.type === 'time_exhausted') {
+          if (msg.balance) setBalance(msg.balance);
+          stopAllAudioPipeline();
+        } else if (msg.type === 'live_closed') {
+          triggerFallback();
+        } else if (msg.type === 'error') {
+          if (msg.fallbackRecommended) {
+            triggerFallback();
+          } else if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
+            setErrorBanner(msg.message || 'Voice connection hiccup. Please tap Mic to retry.');
+          }
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    };
+
+    ws.onerror = () => {
+      triggerFallback();
+    };
+
+    ws.onclose = (closeEvent) => {
+      if (closeEvent.code === 4401) {
+        stopAllAudioPipeline();
+        setErrorBanner('Voice session authentication expired. Please tap Mic to reconnect.');
+        return;
+      }
+      if (
+        isActiveRef.current &&
+        voiceSessionSeqRef.current === mySeq &&
+        !fellBack &&
+        !usingFallbackRef.current
+      ) {
+        triggerFallback();
+      }
+    };
+  }, [
+    refreshHistoryFromServer,
+    releaseAudioNodes,
+    startFallbackVoiceLoop,
+    stopAllAudioPipeline,
+    syncStatus,
+  ]);
+
+  const handleToggleMic = useCallback(() => {
+    if (isMicActive) {
+      stopAllAudioPipeline();
+    } else if (!canActivateMicrophone(balanceRef.current)) {
+      stopAllAudioPipeline();
+      syncStatus('idle');
+      setErrorBanner('Your 30 free minutes have ended. Complete a Stars payment to unlock the microphone.');
+      setAutoCheckoutPackageId(null);
+      setStarsModalOpen(true);
+    } else if (
+      speakingMessageIdRef.current !== null ||
+      statusRef.current === 'speaking'
+    ) {
+      speechSyncRef.current.cancelSynthesis();
+      playerRef.current?.stop();
+      speakingMessageIdRef.current = null;
+      setSpeakingMessageId(null);
+      setAudioLevel(0);
+      syncStatus('idle');
+      applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+    } else {
+      void startVoiceConversation();
+    }
+  }, [applyEmotionState, isMicActive, startVoiceConversation, stopAllAudioPipeline, syncStatus]);
+
+  const handleToggleMemory = async (enabled: boolean) => {
+    const previous = memoryEnabled;
+    setMemoryEnabled(enabled);
+    const { userId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({ userId, tgInitData, memoryEnabled: enabled }),
+      });
+      if (!res.ok) throw new Error('Failed to save setting');
+    } catch {
+      setMemoryEnabled(previous);
+      setErrorBanner('Unable to update memory setting. Please try again.');
+    }
+  };
+
+  const handleToggleSubtitles = async (enabled: boolean) => {
+    const previous = subtitlesEnabled;
+    setSubtitlesEnabled(enabled);
+    const { userId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({ userId, tgInitData, subtitlesEnabled: enabled }),
+      });
+      if (!res.ok) throw new Error('Failed to save setting');
+    } catch {
+      setSubtitlesEnabled(previous);
+      setErrorBanner('Unable to update live captions setting. Please try again.');
+    }
+  };
+
+  const handleSelectArchetype = async (archetypeId: PersonalityArchetypeId) => {
+    const previous = personalityArchetype;
+    const spec = getPersonalityArchetypeSpec(archetypeId);
+    personalityArchetypeRef.current = archetypeId;
+    setPersonalityArchetype(archetypeId);
+    setAdaptedStyle(spec.label);
+    if (statusRef.current === 'idle' || statusRef.current === 'paused') {
+      applyEmotionState(spec.idleEmotion);
+    }
+
+    const { userId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({ userId, tgInitData, personalityArchetype: archetypeId }),
+      });
+      if (!res.ok) throw new Error('Failed to save personality style');
+      const data = await res.json();
+      if (data.settings?.personalityArchetype) {
+        const normalized = normalizePersonalityArchetype(data.settings.personalityArchetype);
+        personalityArchetypeRef.current = normalized;
+        setPersonalityArchetype(normalized);
+      }
+      if (data.settings?.personalityTraits) {
+        setPersonalityTraits(data.settings.personalityTraits);
+      }
+    } catch {
+      personalityArchetypeRef.current = previous;
+      setPersonalityArchetype(previous);
+      setErrorBanner('Unable to update NOVA style. Please try again.');
+    }
+  };
+
+  const handleResetPersonality = async () => {
+    const previousTraits = personalityTraits;
+    setPersonalityTraits({ ...DEFAULT_PERSONALITY_TRAITS });
+    const { userId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({ userId, tgInitData, resetPersonalityTraits: true }),
+      });
+      if (!res.ok) throw new Error('Failed to reset personality traits');
+      const data = await res.json();
+      if (data.settings?.personalityTraits) {
+        setPersonalityTraits(data.settings.personalityTraits);
+      }
+    } catch {
+      setPersonalityTraits(previousTraits);
+      setErrorBanner('Unable to reset learned style. Please try again.');
+    }
+  };
+
+  const handleDeleteHistory = async () => {
+    const { userId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/history', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({ userId, tgInitData }),
+      });
+      if (!res.ok) {
+        throw new Error('Unable to delete history');
+      }
+      hasGreetedRef.current = false;
+      speechSyncRef.current.cancelSynthesis();
+      speakingMessageIdRef.current = null;
+      setSpeakingMessageId(null);
+      setHistory([]);
+      setMemories([]);
+      setSubtitleText('');
+      lockedLanguageRef.current = null;
+      setLockedLanguage(null);
+      setUserMood('neutral');
+      setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
+      const defaultLang =
+        typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
+      speechSyncRef.current.setLanguage(defaultLang);
+    } catch {
+      setErrorBanner('Unable to delete history. Please try again.');
+    }
+  };
+
+  const handleSendTextMessage = async (text: string) => {
+    let acceptedText = '';
+    const ok = handleUserMessage(text, (clean) => {
+      acceptedText = clean;
+    });
+    if (!ok) return;
+
+    setSendingText(true);
+    setErrorBanner('');
+    playerRef.current?.unlock();
+    try {
+      await runTurnRequest({
+        textInput: acceptedText,
+        elapsedSeconds: 0,
+        awaitPlayback: false,
+      });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to send message to NOVA'
+      );
+    } finally {
+      setSendingText(false);
+    }
+  };
+
+  const handleListenMessage = useCallback(
+    async (msg: HistoryMessage) => {
+      if (speakingMessageIdRef.current === msg.id) {
+        speechSyncRef.current.cancelSynthesis();
+        playerRef.current?.stop();
+        speakingMessageIdRef.current = null;
+        setSpeakingMessageId(null);
+        if (!isActiveRef.current) {
+          syncStatus('idle');
+          applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+        }
+        return;
+      }
+
+      if (secondaryEmotionTimerRef.current !== null) {
+        window.clearTimeout(secondaryEmotionTimerRef.current);
+        secondaryEmotionTimerRef.current = null;
+      }
+
+      playerRef.current?.unlock();
+      playerRef.current?.stop();
+      speechSyncRef.current.cancelSynthesis();
+
+      const targetLang = resolveMessagePlaybackLanguage(
+        msg.content,
+        msg.language,
+        lockedLanguage
+      );
+      speechSyncRef.current.setLanguage(targetLang);
+
+      const messageEmotion = msg.emotion
+        ? getEmotionSpec(msg.emotion).id
+        : inferEmotionFromText(msg.content, 'assistant').id;
+      setEmotionId(messageEmotion);
+
+      let listenProsody = resolveVoiceProsody({
+        emotionId: messageEmotion,
+        archetypeId: personalityArchetypeRef.current,
+        traits: personalityTraits,
+      });
+      setActiveProsody(listenProsody);
+
+      let listenTimeline = buildEmotionTimeline({
+        replyText: msg.content,
+        primaryEmotionId: messageEmotion,
+        archetypeId: personalityArchetypeRef.current,
+      });
+      setPreloadEmotions(listenTimeline.map((c) => c.emotionId));
+
+      speakingMessageIdRef.current = msg.id;
+      setSpeakingMessageId(msg.id);
+      syncStatus('speaking');
+
+      const { userId, tgInitData, sessionToken } = identityRef.current;
+
+      let lastCueIdx = 0;
+      const applyListenCueProgress = (progress: number) => {
+        if (speakingMessageIdRef.current !== msg.id) return;
+        for (let i = lastCueIdx + 1; i < listenTimeline.length; i++) {
+          if (progress >= listenTimeline[i].atProgress) {
+            lastCueIdx = i;
+            setEmotionId(listenTimeline[i].emotionId);
+            setActiveProsody(listenTimeline[i].prosody);
+          }
+        }
+      };
+
+      try {
+        let playedNativeTts = false;
+        try {
+          const res = await fetch('/api/tts', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+            },
+            signal: AbortSignal.timeout(20000),
+            body: JSON.stringify({
+              userId,
+              tgInitData,
+              text: msg.content,
+              language: targetLang,
+              emotion: messageEmotion,
+            }),
+          });
+          if (res.ok && speakingMessageIdRef.current === msg.id) {
+            const data = (await res.json()) as {
+              audioBase64?: string;
+              language?: string;
+              voiceProsody?: VoiceProsodyProfile;
+              emotionTimeline?: EmotionTimelineCue[];
+            };
+            if (data.voiceProsody) {
+              listenProsody = data.voiceProsody;
+              setActiveProsody(data.voiceProsody);
+            }
+            if (Array.isArray(data.emotionTimeline) && data.emotionTimeline.length > 0) {
+              listenTimeline = data.emotionTimeline;
+              setPreloadEmotions(data.emotionTimeline.map((c) => c.emotionId));
+            }
+            if (data.audioBase64 && playerRef.current && speakingMessageIdRef.current === msg.id) {
+              await playerRef.current.playWavBase64(data.audioBase64, {
+                playbackRate: listenProsody.wavPlaybackRate,
+                onProgress: (progress) => applyListenCueProgress(progress),
+              });
+              playedNativeTts = true;
+            }
+          }
+        } catch {
+          // Fall back to compatible browser synthesis if server TTS is unreachable
+        }
+
+        if (
+          !playedNativeTts &&
+          speakingMessageIdRef.current === msg.id &&
+          typeof window !== 'undefined' &&
+          'speechSynthesis' in window
+        ) {
+          await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
+            rate: listenProsody.speakingRate,
+            pitch: listenProsody.pitchShift,
+            onProgress: (progress) => applyListenCueProgress(progress),
+          });
+        }
+      } finally {
+        if (speakingMessageIdRef.current === msg.id) {
+          speakingMessageIdRef.current = null;
+          setSpeakingMessageId(null);
+          syncStatus(isActiveRef.current ? 'listening' : 'idle');
+          if (!isActiveRef.current) {
+            const idleId = getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion;
+            setEmotionId(idleId);
+            setActiveProsody(
+              resolveVoiceProsody({
+                emotionId: idleId,
+                archetypeId: personalityArchetypeRef.current,
+              })
+            );
+          }
+        }
+      }
+    },
+    [lockedLanguage, personalityTraits, syncStatus]
+  );
+
+  const mode: NovaMode = resolveNovaMode(balance);
+  const timeExhausted = mode === 'TEXT_ONLY';
+
+  const handlePaymentConfirmed = useCallback((nextBalance: BalanceState) => {
+    setBalance(nextBalance);
+    setStarsModalOpen(false);
+    setAutoCheckoutPackageId(null);
+  }, []);
+
+  return (
+    <main
+      className="relative w-full h-[100dvh] overflow-hidden bg-[#05070a]"
+      data-mode={mode}
+      data-mic-locked={String(timeExhausted)}
+      data-voice-status={status}
+      data-voice-init-phase={voiceInitPhase}
+      data-audio-nodes={audioNodesStatus}
+      data-locked-language={lockedLanguage ?? ''}
+      data-speech-lang={lockedLanguage ?? speechSyncRef.current.getLanguage()}
+      data-emotion-id={emotionId}
+      data-voice-rate={activeProsody.speakingRate}
+      data-voice-pitch={activeProsody.pitchShift}
+      data-voice-intonation={activeProsody.intonationArc}
+      data-user-mood={userMood}
+      data-adapted-style={adaptedStyle}
+      data-personality-archetype={personalityArchetype}
+      data-personality-interactions={personalityTraits.interactionsCount}
+    >
+      {/* Full-screen NOVA emotion video background */}
+      <NovaVideoStage
+        emotionId={emotionId}
+        isSpeaking={status === 'speaking'}
+        isListening={status === 'listening'}
+        transitionMs={activeProsody.videoTransitionMs}
+        playbackRate={activeProsody.videoPlaybackRate}
+        preloadEmotions={preloadEmotions}
+      />
+
+      {/* Top-left large bright green timer + top-right Buy Minutes button */}
+      <TopTimerBar
+        totalSecondsRemaining={balance.totalSecondsRemaining}
+        isMicActive={isMicActive}
+        onOpenBuyModal={() => {
+          setAutoCheckoutPackageId(null);
+          setStarsModalOpen(true);
+        }}
+        onOpenHistoryDrawer={() => {
+          setChatInitialSettingsOpen(true);
+          setHistoryDrawerOpen(true);
+        }}
+      />
+
+      {/* Transient error notification */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="fixed top-20 inset-x-4 z-[60] mx-auto max-w-md rounded-2xl bg-rose-950/90 border border-rose-400/35 px-4 py-3 text-xs sm:text-sm text-rose-100 backdrop-blur-xl shadow-xl flex items-center justify-between gap-3"
+        >
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner('')}
+            aria-label="Dismiss error message"
+            className="text-rose-200 hover:text-white font-semibold shrink-0 cursor-pointer px-2 py-1"
+          >
+            OK
+          </button>
+        </div>
+      )}
+
+      {/* Voice Mode: Bottom center large glowing microphone button (only while minutes remain) */}
+      {!timeExhausted && (
+        <MicController
+          status={status}
+          voiceInitPhase={voiceInitPhase}
+          audioLevel={audioLevel}
+          subtitleText={subtitleText}
+          showSubtitles={subtitlesEnabled}
+          disabled={false}
+          onToggleMic={handleToggleMic}
+        />
+      )}
+
+      {/* Bottom-Right Corner: Neat English Chat Button opening Telegram-style Chat (NO AI avatar on button) */}
+      {!historyDrawerOpen && !starsModalOpen && (
+        <button
+          type="button"
+          onClick={() => {
+            setChatInitialSettingsOpen(false);
+            setHistoryDrawerOpen(true);
+          }}
+          aria-label="Open Chat"
+          data-testid="bottom-right-chat-button"
+          className={`fixed right-4 sm:right-6 z-20 ${
+            timeExhausted
+              ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
+              : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
+          } min-h-[46px] px-4 py-2.5 rounded-full bg-[#17212b]/90 hover:bg-[#22303f] active:scale-[0.97] backdrop-blur-xl border border-[#64b5f6]/45 text-white text-sm font-semibold flex items-center gap-2 shadow-[0_8px_28px_rgba(0,0,0,0.6)] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#64b5f6]`}
+        >
+          <MessageCircle className="w-4 h-4 text-[#64b5f6] shrink-0" aria-hidden="true" />
+          <span>Chat</span>
+          {history.length > 0 && (
+            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#2b5278] text-[#bfe3ff] text-[11px] font-bold inline-flex items-center justify-center tabular-nums">
+              {history.length}
+            </span>
+          )}
+        </button>
+      )}
+
+      {/* TEXT_ONLY Post-30m Voice Lock Bar: locked Mic trigger + Stars packages */}
+      <TextFallbackDock
+        visible={timeExhausted && !starsModalOpen && !historyDrawerOpen}
+        packages={starPackages}
+        onSelectPackage={(pkgId) => {
+          setAutoCheckoutPackageId(pkgId);
+          setStarsModalOpen(true);
+        }}
+        onUnlockMic={() => {
+          setAutoCheckoutPackageId(null);
+          setStarsModalOpen(true);
+        }}
+      />
+
+      {/* Real Telegram Stars checkout modal */}
+      <TelegramStarsModal
+        open={starsModalOpen}
+        userId={identityRef.current.userId}
+        tgInitData={identityRef.current.tgInitData}
+        sessionToken={identityRef.current.sessionToken}
+        tzOffsetMinutes={identityRef.current.tzOffsetMinutes}
+        packages={starPackages}
+        telegramBotUsername={telegramBotUsername}
+        autoCheckoutPackageId={autoCheckoutPackageId}
+        onClose={() => {
+          setStarsModalOpen(false);
+          setAutoCheckoutPackageId(null);
+        }}
+        onPaymentConfirmed={handlePaymentConfirmed}
+      />
+
+      {/* Slide-over Telegram-Style Chat, Personality & Settings Drawer */}
+      <HistoryDrawer
+        open={historyDrawerOpen}
+        initialSettingsOpen={chatInitialSettingsOpen}
+        history={history}
+        memories={memories}
+        memoryEnabled={memoryEnabled}
+        subtitlesEnabled={subtitlesEnabled}
+        lockedLanguage={lockedLanguage}
+        personalityArchetype={personalityArchetype}
+        personalityTraits={personalityTraits}
+        micLocked={timeExhausted}
+        sendingText={sendingText}
+        speakingMessageId={speakingMessageId}
+        onClose={() => setHistoryDrawerOpen(false)}
+        onToggleMemory={(val) => void handleToggleMemory(val)}
+        onToggleSubtitles={(val) => void handleToggleSubtitles(val)}
+        onSelectArchetype={(id) => void handleSelectArchetype(id)}
+        onResetPersonality={() => void handleResetPersonality()}
+        onDeleteHistory={handleDeleteHistory}
+        onSendTextMessage={handleSendTextMessage}
+        onListenMessage={(msg) => void handleListenMessage(msg)}
+      />
+
+      {/* Global tactile ripple animation on tap */}
+      <TapRippleOverlay />
+    </main>
+  );
+}

@@ -1,0 +1,154 @@
+import { Mic, Square } from 'lucide-react';
+import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
+
+export type NovaVoiceStatus =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'paused'
+  | 'error';
+
+interface MicControllerProps {
+  status: NovaVoiceStatus;
+  voiceInitPhase: VoiceInitPhase;
+  audioLevel: number;
+  subtitleText: string;
+  showSubtitles: boolean;
+  disabled: boolean;
+  onToggleMic: () => void;
+}
+
+export function MicController({
+  status,
+  voiceInitPhase,
+  audioLevel,
+  subtitleText,
+  showSubtitles,
+  disabled,
+  onToggleMic,
+}: MicControllerProps) {
+  const isActive =
+    status === 'connecting' ||
+    status === 'listening' ||
+    status === 'thinking' ||
+    status === 'speaking';
+
+  const initMeta = getVoiceInitPhaseMeta(voiceInitPhase);
+  const haloScale = 1 + Math.min(0.45, audioLevel * 0.45);
+  const buttonLabel = isActive ? 'Stop Mic' : 'Mic';
+
+  return (
+    <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] pointer-events-none">
+      {/* Subtle floating live transcript only when enabled and active */}
+      {showSubtitles && subtitleText.trim().length > 0 && (
+        <div className="pointer-events-auto mb-5 max-w-md w-full text-center px-4 py-2.5 rounded-2xl bg-black/55 backdrop-blur-xl border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
+          <p className="text-sm sm:text-base text-white/95 leading-snug line-clamp-3">
+            {subtitleText}
+          </p>
+        </div>
+      )}
+
+      {/* Explicit visual state indicator strictly during Microphone-to-WebSocket initialization */}
+      {initMeta.isInitializing && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-init-indicator"
+          data-init-phase={voiceInitPhase}
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/70 backdrop-blur-xl border border-emerald-400/30 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-emerald-100"
+        >
+          <span
+            aria-hidden="true"
+            className="w-3.5 h-3.5 rounded-full border-2 border-emerald-300/30 border-t-[#24ff82] animate-spin shrink-0"
+          />
+          <span className="font-semibold tracking-wide text-[#24ff82]">
+            {initMeta.label}
+          </span>
+          <span className="text-white/75">{initMeta.detail}</span>
+        </div>
+      )}
+
+      {/* Single large primary microphone button */}
+      <div className="pointer-events-auto relative flex items-center justify-center">
+        {/* Expanding luminous ring while active */}
+        {isActive && (
+          <span
+            aria-hidden="true"
+            className="animate-nova-ring absolute inset-0 rounded-full border border-[#24ff82]/60"
+          />
+        )}
+
+        {/* Audio-reactive ambient aura */}
+        <span
+          aria-hidden="true"
+          className="absolute inset-0 rounded-full transition-transform duration-150 ease-out pointer-events-none"
+          style={{
+            transform: `scale(${isActive ? haloScale : 1})`,
+            background:
+              status === 'speaking'
+                ? 'radial-gradient(circle, rgba(36,255,130,0.42) 0%, rgba(16,185,129,0) 72%)'
+                : status === 'listening'
+                  ? 'radial-gradient(circle, rgba(52,211,153,0.38) 0%, rgba(16,185,129,0) 72%)'
+                  : status === 'thinking' || initMeta.isInitializing
+                    ? 'radial-gradient(circle, rgba(251,191,36,0.34) 0%, rgba(251,191,36,0) 72%)'
+                    : 'radial-gradient(circle, rgba(36,255,130,0.18) 0%, rgba(36,255,130,0) 70%)',
+          }}
+        />
+
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onToggleMic}
+          aria-label={buttonLabel}
+          aria-pressed={isActive}
+          data-testid="mic-button"
+          className={`relative z-10 w-20 h-20 sm:w-22 sm:h-22 rounded-full flex flex-col items-center justify-center gap-0.5 transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#24ff82]/60 active:scale-95 ${
+            disabled
+              ? 'bg-white/10 border border-white/15 text-white/40 cursor-not-allowed'
+              : isActive
+                ? 'bg-gradient-to-b from-[#24ff82] to-[#059669] text-[#03120b] border border-emerald-200/70 shadow-[0_0_34px_rgba(36,255,130,0.58),0_12px_28px_rgba(0,0,0,0.65)]'
+                : 'bg-black/60 hover:bg-black/75 backdrop-blur-xl text-[#24ff82] border border-[#24ff82]/40 hover:border-[#24ff82]/75 shadow-[0_0_26px_rgba(36,255,130,0.22),0_12px_32px_rgba(0,0,0,0.7)]'
+          }`}
+        >
+          {initMeta.isInitializing ? (
+            <>
+              <span
+                className="w-5 h-5 rounded-full border-2 border-[#03120b]/30 border-t-[#03120b] animate-spin"
+                aria-hidden="true"
+              />
+              <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">
+                Stop
+              </span>
+            </>
+          ) : status === 'thinking' ? (
+            <>
+              <span
+                className="w-5 h-5 rounded-full border-2 border-[#03120b]/30 border-t-[#03120b] animate-spin"
+                aria-hidden="true"
+              />
+              <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">
+                Stop
+              </span>
+            </>
+          ) : isActive ? (
+            <>
+              <Square className="w-5 h-5 fill-current stroke-[2]" aria-hidden="true" />
+              <span className="text-[10px] font-bold tracking-wider uppercase leading-none">
+                Stop
+              </span>
+            </>
+          ) : (
+            <>
+              <Mic className="w-7 h-7 stroke-[2.1]" aria-hidden="true" />
+              <span className="text-[10px] font-bold tracking-wider uppercase leading-none">
+                Mic
+              </span>
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}

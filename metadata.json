@@ -1,0 +1,6 @@
+{
+  "name": "NOVA AI",
+  "description": "Full-screen AI companion with real-time multilingual voice, expressive emotion videos, memory, and Telegram Stars minutes.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

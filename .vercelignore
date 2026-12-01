@@ -1,0 +1,7 @@
+node_modules
+data
+dist
+server.js
+.playwright-cli
+.aistudio
+public/assets/aistudio/Screenrecording_*
