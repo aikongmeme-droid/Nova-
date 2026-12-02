@@ -18,6 +18,7 @@ import {
   type PersonalityArchetypeId,
   type PersonalityTraits,
 } from '../shared/personality';
+import type { MinuteLedgerItem, PaymentHistoryItem } from '../shared/userStateTypes';
 
 const NOVA_AVATAR_URL =
   '/assets/aistudio/file_0000000042408246b32d4c2715a7b0d9_131fd149.png';
@@ -42,6 +43,13 @@ interface HistoryDrawerProps {
   initialSettingsOpen?: boolean;
   history: HistoryMessage[];
   memories: MemoryFact[];
+  balance?: {
+    freeSecondsRemaining: number;
+    paidSecondsRemaining: number;
+    totalSecondsRemaining: number;
+  };
+  payments?: PaymentHistoryItem[];
+  minuteLedger?: MinuteLedgerItem[];
   memoryEnabled: boolean;
   subtitlesEnabled: boolean;
   lockedLanguage: string | null;
@@ -110,6 +118,9 @@ export function HistoryDrawer({
   initialSettingsOpen = false,
   history,
   memories,
+  balance,
+  payments = [],
+  minuteLedger = [],
   memoryEnabled,
   subtitlesEnabled,
   lockedLanguage,
@@ -382,6 +393,84 @@ export function HistoryDrawer({
                     </li>
                   ))}
                 </ul>
+              </div>
+            )}
+
+            {(balance || payments.length > 0 || minuteLedger.length > 0) && (
+              <div
+                className="pt-2 border-t border-white/10 space-y-2"
+                data-testid="minutes-stars-history"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-amber-300">
+                    Minutes & Stars History
+                  </span>
+                  {balance && (
+                    <span className="text-[11px] text-white/75 tabular-nums">
+                      Free {Math.floor(balance.freeSecondsRemaining / 60)}m · Paid{' '}
+                      {Math.floor(balance.paidSecondsRemaining / 60)}m
+                    </span>
+                  )}
+                </div>
+
+                {payments.length > 0 && (
+                  <div className="space-y-1 max-h-24 overflow-y-auto">
+                    {payments.slice(0, 12).map((p) => (
+                      <div
+                        key={p.orderId}
+                        className="flex items-center justify-between gap-2 text-[11px] bg-white/[0.04] rounded-lg px-2 py-1 border border-white/5"
+                      >
+                        <span className="text-white/85 truncate">
+                          +{p.minutes}m · {p.starsAmount}★
+                        </span>
+                        <span
+                          className={`text-[10px] font-medium shrink-0 ${
+                            p.status === 'paid'
+                              ? 'text-[#24ff82]'
+                              : p.status === 'failed'
+                                ? 'text-rose-300'
+                                : 'text-amber-300'
+                          }`}
+                        >
+                          {p.status === 'paid'
+                            ? 'Paid'
+                            : p.status === 'failed'
+                              ? 'Failed'
+                              : 'Pending'}{' '}
+                          · {formatMsgTime(p.paidAt || p.createdAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {minuteLedger.length > 0 && (
+                  <ul className="space-y-1 max-h-28 overflow-y-auto text-[11px]">
+                    {minuteLedger.slice(0, 20).map((entry) => {
+                      const isPositive = entry.deltaSeconds >= 0;
+                      const mins = Math.round(Math.abs(entry.deltaSeconds) / 60);
+                      const deltaLabel =
+                        Math.abs(entry.deltaSeconds) < 60
+                          ? `${isPositive ? '+' : '-'}${Math.abs(entry.deltaSeconds)}s`
+                          : `${isPositive ? '+' : '-'}${Math.max(1, mins)}m`;
+                      return (
+                        <li
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 text-white/75"
+                        >
+                          <span className="truncate">{entry.note}</span>
+                          <span
+                            className={`tabular-nums shrink-0 font-medium ${
+                              isPositive ? 'text-[#24ff82]' : 'text-white/60'
+                            }`}
+                          >
+                            {deltaLabel} · {formatMsgTime(entry.createdAt)}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
             )}
 

@@ -62,6 +62,8 @@ import {
   formatConnectedAudioNodes,
 } from './utils/voicePipeline';
 import { getSafeViteGeminiApiKey } from './utils/clientEnv';
+import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
+import { loadLocalUserState, saveLocalUserState } from './utils/userStateStorage';
 
 interface BalanceState {
   freeSecondsRemaining: number;
@@ -83,6 +85,14 @@ export default function App() {
   const [history, setHistory] = useState<HistoryMessage[]>([]);
   const historyRef = useRef<HistoryMessage[]>([]);
   const [memories, setMemories] = useState<MemoryFact[]>([]);
+  const memoriesRef = useRef<MemoryFact[]>([]);
+  const [payments, setPayments] = useState<PaymentHistoryItem[]>([]);
+  const paymentsRef = useRef<PaymentHistoryItem[]>([]);
+  const [minuteLedger, setMinuteLedger] = useState<MinuteLedgerItem[]>([]);
+  const minuteLedgerRef = useRef<MinuteLedgerItem[]>([]);
+  const kvBoundRef = useRef<boolean>(false);
+  const stateHydratedRef = useRef<boolean>(false);
+  const unsyncedOfflineSecondsRef = useRef<number>(0);
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
   const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
@@ -174,6 +184,55 @@ export default function App() {
   useEffect(() => {
     historyRef.current = history;
   }, [history]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  useEffect(() => {
+    paymentsRef.current = payments;
+  }, [payments]);
+
+  useEffect(() => {
+    minuteLedgerRef.current = minuteLedger;
+  }, [minuteLedger]);
+
+  const persistLocalSnapshot = useCallback(() => {
+    if (!stateHydratedRef.current) return;
+    saveLocalUserState({
+      userId: identityRef.current.userId,
+      telegram_user_id: null,
+      balance: balanceRef.current,
+      history: historyRef.current,
+      memories: memoriesRef.current,
+      payments: paymentsRef.current,
+      minuteLedger: minuteLedgerRef.current,
+      settings: {
+        memoryEnabled,
+        subtitlesEnabled,
+        lockedLanguage: lockedLanguageRef.current,
+        personalityArchetype: personalityArchetypeRef.current,
+        personalityTraits: personalityTraitsRef.current,
+      },
+      updatedAt: Date.now(),
+    });
+  }, [memoryEnabled, subtitlesEnabled]);
+
+  useEffect(() => {
+    persistLocalSnapshot();
+  }, [
+    balance,
+    history,
+    memories,
+    payments,
+    minuteLedger,
+    memoryEnabled,
+    subtitlesEnabled,
+    lockedLanguage,
+    personalityArchetype,
+    personalityTraits,
+    persistLocalSnapshot,
+  ]);
 
   const applyEmotionState = useCallback(
     (nextEmotionId: string, overrideProsody?: VoiceProsodyProfile) => {
@@ -288,6 +347,33 @@ export default function App() {
     setStatus('paused');
     setVoiceInitPhase('idle');
     applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+    const id = identityRef.current;
+    if (id.sessionToken || id.tgInitData) {
+      const pendingSec = unsyncedOfflineSecondsRef.current;
+      unsyncedOfflineSecondsRef.current = 0;
+      void fetch('/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+        },
+        body: JSON.stringify({
+          userId: id.userId,
+          tgInitData: id.tgInitData,
+          tzOffsetMinutes: id.tzOffsetMinutes,
+          elapsedSeconds: pendingSec,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.balance) setBalance(data.balance);
+          if (Array.isArray(data?.payments)) setPayments(data.payments);
+          if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+        })
+        .catch(() => {
+          unsyncedOfflineSecondsRef.current += pendingSec;
+        });
+    }
   }, [applyEmotionState, releaseAudioNodes]);
 
   const syncStatus = useCallback(
@@ -337,6 +423,80 @@ export default function App() {
     });
     playerRef.current = player;
 
+    const applyServerStatePayload = (data: Record<string, unknown>) => {
+      if (typeof data.kvBound === 'boolean') {
+        kvBoundRef.current = data.kvBound;
+      }
+      if (data.balance && typeof data.balance === 'object') {
+        setBalance(data.balance as BalanceState);
+      }
+      if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
+        setStarPackages(data.starPackages as readonly StarPackage[]);
+      }
+      if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
+        setTelegramBotUsername(data.telegramBotUsername);
+      }
+      if (Array.isArray(data.history)) setHistory(data.history as HistoryMessage[]);
+      if (Array.isArray(data.memories)) setMemories(data.memories as MemoryFact[]);
+      if (Array.isArray(data.payments)) setPayments(data.payments as PaymentHistoryItem[]);
+      if (Array.isArray(data.minuteLedger)) {
+        setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
+      }
+      if (data.settings && typeof data.settings === 'object') {
+        const s = data.settings as Record<string, unknown>;
+        setMemoryEnabled(Boolean(s.memoryEnabled));
+        setSubtitlesEnabled(Boolean(s.subtitlesEnabled));
+        if (typeof s.lockedLanguage === 'string' && s.lockedLanguage) {
+          lockedLanguageRef.current = s.lockedLanguage;
+          setLockedLanguage(s.lockedLanguage);
+          speechSyncRef.current.setLanguage(s.lockedLanguage);
+        }
+        if (typeof s.personalityArchetype === 'string' && s.personalityArchetype) {
+          const normalized = normalizePersonalityArchetype(s.personalityArchetype);
+          personalityArchetypeRef.current = normalized;
+          setPersonalityArchetype(normalized);
+          const spec = getPersonalityArchetypeSpec(normalized);
+          setAdaptedStyle(spec.label);
+          if (!isActiveRef.current) {
+            applyEmotionState(spec.idleEmotion);
+          }
+        }
+        if (s.personalityTraits && typeof s.personalityTraits === 'object') {
+          const traits = s.personalityTraits as PersonalityTraits;
+          personalityTraitsRef.current = traits;
+          setPersonalityTraits(traits);
+        }
+      }
+    };
+
+    const cachedLocal = loadLocalUserState(identityRef.current.userId);
+    if (cachedLocal) {
+      setBalance(cachedLocal.balance);
+      if (cachedLocal.history.length > 0) setHistory(cachedLocal.history);
+      if (cachedLocal.memories.length > 0) setMemories(cachedLocal.memories);
+      if (cachedLocal.payments.length > 0) setPayments(cachedLocal.payments);
+      if (cachedLocal.minuteLedger.length > 0) setMinuteLedger(cachedLocal.minuteLedger);
+      setMemoryEnabled(Boolean(cachedLocal.settings.memoryEnabled));
+      setSubtitlesEnabled(Boolean(cachedLocal.settings.subtitlesEnabled));
+      if (cachedLocal.settings.lockedLanguage) {
+        lockedLanguageRef.current = cachedLocal.settings.lockedLanguage;
+        setLockedLanguage(cachedLocal.settings.lockedLanguage);
+        speechSyncRef.current.setLanguage(cachedLocal.settings.lockedLanguage);
+      }
+      if (cachedLocal.settings.personalityArchetype) {
+        const normalized = normalizePersonalityArchetype(
+          cachedLocal.settings.personalityArchetype
+        );
+        personalityArchetypeRef.current = normalized;
+        setPersonalityArchetype(normalized);
+        setAdaptedStyle(getPersonalityArchetypeSpec(normalized).label);
+      }
+      if (cachedLocal.settings.personalityTraits) {
+        personalityTraitsRef.current = cachedLocal.settings.personalityTraits;
+        setPersonalityTraits(cachedLocal.settings.personalityTraits);
+      }
+    }
+
     const initSession = async () => {
       const attempt = async (idState: typeof identityRef.current) => {
         const res = await fetch('/api/session', {
@@ -374,48 +534,60 @@ export default function App() {
         identityRef.current.sessionToken = data.sessionToken;
         setStoredSessionToken(data.userId, data.sessionToken);
       }
-      if (data.balance) setBalance(data.balance);
-      if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
-        setStarPackages(data.starPackages);
-      }
-      if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
-        setTelegramBotUsername(data.telegramBotUsername);
-      }
-      if (Array.isArray(data.history)) setHistory(data.history);
-      if (Array.isArray(data.memories)) setMemories(data.memories);
-      if (data.settings) {
-        setMemoryEnabled(Boolean(data.settings.memoryEnabled));
-        setSubtitlesEnabled(Boolean(data.settings.subtitlesEnabled));
-        if (data.settings.lockedLanguage) {
-          lockedLanguageRef.current = data.settings.lockedLanguage;
-          setLockedLanguage(data.settings.lockedLanguage);
-          speechSyncRef.current.setLanguage(data.settings.lockedLanguage);
-        }
-        if (data.settings.personalityArchetype) {
-          const normalized = normalizePersonalityArchetype(data.settings.personalityArchetype);
-          personalityArchetypeRef.current = normalized;
-          setPersonalityArchetype(normalized);
-          const spec = getPersonalityArchetypeSpec(normalized);
-          setAdaptedStyle(spec.label);
-          if (!isActiveRef.current) {
-            setEmotionId(spec.idleEmotion);
+      applyServerStatePayload(data);
+
+      // Explicitly load full profile from /api/user-state (NOVA_KV user:<telegram_user_id>)
+      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+      const localAfterId = loadLocalUserState(userId);
+      try {
+        const stateRes = await fetch(
+          `/api/user-state?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
+            tgInitData
+          )}&tzOffsetMinutes=${tzOffsetMinutes}`,
+          {
+            headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
+          }
+        );
+        if (stateRes.ok) {
+          const stateData = await stateRes.json();
+          applyServerStatePayload(stateData);
+
+          // If NOVA_KV is not yet bound or server history was empty while localStorage has messages, push offline cache up
+          const serverHistLen = Array.isArray(stateData.history)
+            ? stateData.history.length
+            : 0;
+          if (localAfterId && localAfterId.history.length > serverHistLen) {
+            const syncRes = await fetch('/api/user-state', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+              },
+              body: JSON.stringify({
+                userId,
+                tgInitData,
+                tzOffsetMinutes,
+                history: localAfterId.history,
+                settings: localAfterId.settings,
+              }),
+            });
+            if (syncRes.ok) {
+              const syncedData = await syncRes.json();
+              applyServerStatePayload(syncedData);
+            }
           }
         }
-        if (data.settings.personalityTraits) {
-          personalityTraitsRef.current = data.settings.personalityTraits;
-          setPersonalityTraits(data.settings.personalityTraits);
-        }
-        if (data.settings.personalityArchetype && !isActiveRef.current) {
-          const spec = getPersonalityArchetypeSpec(
-            normalizePersonalityArchetype(data.settings.personalityArchetype)
-          );
-          applyEmotionState(spec.idleEmotion);
-        }
+      } catch {
+        // retain /api/session + localStorage state on transient network failure
       }
+      stateHydratedRef.current = true;
     };
 
     const sessionPromise = initSession().catch(() => {
-      setErrorBanner('Unable to reach NOVA server. Please check your internet connection.');
+      stateHydratedRef.current = true;
+      if (!cachedLocal) {
+        setErrorBanner('Unable to reach NOVA server. Please check your internet connection.');
+      }
     });
     sessionReadyPromiseRef.current = sessionPromise;
 
@@ -529,13 +701,17 @@ export default function App() {
         .then((data) => {
           if (data.balance) {
             setBalance(data.balance);
+            if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
             if (data.balance.totalSecondsRemaining <= 0) {
               stopAllAudioPipeline();
             }
           }
         })
         .catch(() => {
-          // ignore transient tick error
+          unsyncedOfflineSecondsRef.current = Math.min(
+            30,
+            unsyncedOfflineSecondsRef.current + 5
+          );
         });
     }, 5000);
 
@@ -544,19 +720,22 @@ export default function App() {
 
   const refreshHistoryFromServer = useCallback(async () => {
     try {
-      const { userId, tgInitData, sessionToken } = identityRef.current;
+      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
       const res = await fetch(
-        `/api/history?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
+        `/api/user-state?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
           tgInitData
-        )}`,
+        )}&tzOffsetMinutes=${tzOffsetMinutes}`,
         {
           headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
         }
       );
       if (!res.ok) return;
       const data = await res.json();
+      if (data.balance) setBalance(data.balance);
       if (Array.isArray(data.history)) setHistory(data.history);
       if (Array.isArray(data.memories)) setMemories(data.memories);
+      if (Array.isArray(data.payments)) setPayments(data.payments);
+      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
     } catch {
       // ignore
     }
@@ -676,6 +855,8 @@ export default function App() {
       if (data.balance) setBalance(data.balance);
       if (Array.isArray(data.history)) setHistory(data.history);
       if (Array.isArray(data.memories)) setMemories(data.memories);
+      if (Array.isArray(data.payments)) setPayments(data.payments);
+      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
       if (data.lockedLanguage) {
         lockedLanguageRef.current = data.lockedLanguage;
         setLockedLanguage(data.lockedLanguage);
@@ -1867,9 +2048,8 @@ export default function App() {
       setBalance(nextBalance);
       if (Array.isArray(nextHistory)) {
         setHistory(nextHistory);
-      } else {
-        void refreshHistoryFromServer();
       }
+      void refreshHistoryFromServer();
       setStarsModalOpen(false);
       setAutoCheckoutPackageId(null);
     },
@@ -1916,6 +2096,7 @@ export default function App() {
         onOpenHistoryDrawer={() => {
           setChatInitialSettingsOpen(true);
           setHistoryDrawerOpen(true);
+          void refreshHistoryFromServer();
         }}
       />
 
@@ -1957,6 +2138,7 @@ export default function App() {
           onClick={() => {
             setChatInitialSettingsOpen(false);
             setHistoryDrawerOpen(true);
+            void refreshHistoryFromServer();
           }}
           aria-label="Open Chat"
           data-testid="bottom-right-chat-button"
@@ -2013,6 +2195,9 @@ export default function App() {
         initialSettingsOpen={chatInitialSettingsOpen}
         history={history}
         memories={memories}
+        balance={balance}
+        payments={payments}
+        minuteLedger={minuteLedger}
         memoryEnabled={memoryEnabled}
         subtitlesEnabled={subtitlesEnabled}
         lockedLanguage={lockedLanguage}

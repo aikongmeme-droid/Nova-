@@ -41,6 +41,7 @@ import {
   toCanonicalUserId,
   verifyInvoicePayloadSignature,
 } from './telegramStars';
+import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 
 export interface EdgeKvNamespace {
@@ -165,6 +166,8 @@ interface EdgeUserRecord {
   history: EdgeHistoryEntry[];
   memories: EdgeMemoryEntry[];
   operations: EdgeOperationEntry[];
+  payments: PaymentHistoryItem[];
+  minuteLedger: MinuteLedgerItem[];
   updatedAt: number;
 }
 
@@ -182,8 +185,14 @@ interface EdgePaymentOrder {
   paidAt: number | null;
 }
 
-function userKvKey(userId: string): string {
-  return `user:${userId}`;
+function userKvKey(rawUserId: string): string {
+  const tgId = extractNumericTelegramUserId(rawUserId);
+  return tgId ? `user:${tgId}` : `user:${rawUserId}`;
+}
+
+function legacyUserKvKey(rawUserId: string): string | null {
+  const tgId = extractNumericTelegramUserId(rawUserId);
+  return tgId ? `user:tg_${tgId}` : null;
 }
 
 function orderKvKey(orderId: string): string {
@@ -203,6 +212,54 @@ function formatBalanceWithTotal(balance: UsageBalanceState) {
   };
 }
 
+function appendMinuteUsageToLedger(
+  record: EdgeUserRecord,
+  deductedSeconds: number,
+  prevFree: number,
+  nextBalance: UsageBalanceState
+): void {
+  if (deductedSeconds <= 0) return;
+  const now = Date.now();
+  const totalAfter =
+    Math.max(0, nextBalance.freeSecondsRemaining) +
+    Math.max(0, nextBalance.paidSecondsRemaining);
+  const source: 'free' | 'paid' = prevFree > 0 ? 'free' : 'paid';
+  const latest = record.minuteLedger[0];
+
+  if (
+    latest &&
+    latest.type === 'voice_usage' &&
+    latest.source === source &&
+    now - latest.createdAt < 90_000
+  ) {
+    latest.deltaSeconds -= deductedSeconds;
+    latest.balanceAfterSeconds = totalAfter;
+    latest.createdAt = now;
+    const totalUsedMin = Math.max(1, Math.round(Math.abs(latest.deltaSeconds) / 60));
+    latest.note =
+      Math.abs(latest.deltaSeconds) < 60
+        ? `Voice session (-${Math.abs(latest.deltaSeconds)}s)`
+        : `Voice session (-${totalUsedMin}m)`;
+    return;
+  }
+
+  record.minuteLedger.unshift({
+    id: `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    type: 'voice_usage',
+    deltaSeconds: -deductedSeconds,
+    source,
+    balanceAfterSeconds: totalAfter,
+    note:
+      deductedSeconds < 60
+        ? `Voice session (-${deductedSeconds}s)`
+        : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`,
+    createdAt: now,
+  });
+  if (record.minuteLedger.length > 200) {
+    record.minuteLedger = record.minuteLedger.slice(0, 200);
+  }
+}
+
 async function getOrCreateUserRecord(
   kv: KvStore,
   rawUserId: string,
@@ -210,9 +267,17 @@ async function getOrCreateUserRecord(
 ): Promise<EdgeUserRecord> {
   const userId = toCanonicalUserId(rawUserId) || rawUserId;
   const dateKey = getLocalDateKey(tzOffsetMinutes);
-  const existing = await kv.getJson<EdgeUserRecord>(userKvKey(userId));
+  const primaryKey = userKvKey(userId);
+  let existing = await kv.getJson<EdgeUserRecord>(primaryKey);
+  if (!existing) {
+    const legacyKey = legacyUserKvKey(userId);
+    if (legacyKey && legacyKey !== primaryKey) {
+      existing = await kv.getJson<EdgeUserRecord>(legacyKey);
+    }
+  }
 
   if (!existing) {
+    const now = Date.now();
     const created: EdgeUserRecord = {
       userId,
       telegramUserId: extractNumericTelegramUserId(userId),
@@ -232,31 +297,111 @@ async function getOrCreateUserRecord(
       history: [],
       memories: [],
       operations: [],
-      updatedAt: Date.now(),
+      payments: [],
+      minuteLedger: [
+        {
+          id: `grant_${now}`,
+          type: 'daily_free_grant',
+          deltaSeconds: DAILY_FREE_SECONDS,
+          source: 'free',
+          balanceAfterSeconds: DAILY_FREE_SECONDS,
+          note: 'Free 30-minute starter balance',
+          createdAt: now,
+        },
+      ],
+      updatedAt: now,
     };
-    await kv.putJson(userKvKey(userId), created);
+    await kv.putJson(primaryKey, created);
     return created;
   }
 
   const refreshed = refreshDailyAllowance(existing.balance, dateKey);
+  let dirty = false;
   if (
     refreshed.lastResetDate !== existing.balance.lastResetDate ||
     refreshed.freeSecondsRemaining !== existing.balance.freeSecondsRemaining
   ) {
     existing.balance = refreshed;
-    existing.updatedAt = Date.now();
-    await kv.putJson(userKvKey(userId), existing);
+    const resetNow = Date.now();
+    if (!Array.isArray(existing.minuteLedger)) {
+      existing.minuteLedger = [];
+    }
+    existing.minuteLedger.unshift({
+      id: `grant_${resetNow}`,
+      type: 'daily_free_grant',
+      deltaSeconds: DAILY_FREE_SECONDS,
+      source: 'free',
+      balanceAfterSeconds:
+        refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
+      note: `Daily free 30m allowance (${dateKey})`,
+      createdAt: resetNow,
+    });
+    if (existing.minuteLedger.length > 200) {
+      existing.minuteLedger = existing.minuteLedger.slice(0, 200);
+    }
+    existing.updatedAt = resetNow;
+    dirty = true;
   }
   if (!Array.isArray(existing.operations)) {
     existing.operations = [];
+    dirty = true;
   }
   if (!Array.isArray(existing.history)) {
     existing.history = [];
+    dirty = true;
   }
   if (!Array.isArray(existing.memories)) {
     existing.memories = [];
+    dirty = true;
+  }
+  if (!Array.isArray(existing.payments)) {
+    existing.payments = existing.operations.map((op) => ({
+      orderId: op.orderId,
+      minutes: op.minutes,
+      starsAmount: op.starsAmount,
+      status: 'paid' as const,
+      telegramChargeId: op.telegramChargeId,
+      createdAt: op.createdAt,
+      paidAt: op.createdAt,
+    }));
+    dirty = true;
+  }
+  if (!Array.isArray(existing.minuteLedger)) {
+    existing.minuteLedger = [];
+    dirty = true;
+  }
+  if (dirty) {
+    await kv.putJson(primaryKey, existing);
   }
   return existing;
+}
+
+function buildUnifiedStateResponse(
+  record: EdgeUserRecord,
+  kv: KvStore,
+  botToken: string,
+  botUsername: string | null
+) {
+  const balance = formatBalanceWithTotal(record.balance);
+  return {
+    ok: true,
+    userId: record.userId,
+    telegram_user_id: record.telegramUserId,
+    kvBound: kv.isCloudflareKv,
+    kvKey: userKvKey(record.userId),
+    mode: resolveNovaMode(balance),
+    balance,
+    history: record.history,
+    memories: record.memories,
+    operations: record.operations,
+    payments: record.payments,
+    minuteLedger: record.minuteLedger,
+    settings: record.settings,
+    starPackages: STAR_PACKAGES,
+    telegramBotConfigured: Boolean(botToken),
+    telegramBotUsername: botUsername,
+    updatedAt: record.updatedAt,
+  };
 }
 
 export function edgeJsonResponse(data: unknown, status = 200): Response {
@@ -571,6 +716,10 @@ async function creditEdgeOrderAtomic(params: {
 
   userRecord.balance.paidSecondsRemaining =
     Math.max(0, userRecord.balance.paidSecondsRemaining) + order.seconds;
+  const balanceAfterTotal =
+    Math.max(0, userRecord.balance.freeSecondsRemaining) +
+    Math.max(0, userRecord.balance.paidSecondsRemaining);
+
   userRecord.operations.unshift({
     id: telegramChargeId,
     type: 'stars_purchase',
@@ -582,6 +731,41 @@ async function creditEdgeOrderAtomic(params: {
   });
   if (userRecord.operations.length > 100) {
     userRecord.operations = userRecord.operations.slice(0, 100);
+  }
+
+  const existingPaymentIdx = userRecord.payments.findIndex((p) => p.orderId === orderId);
+  const paidEntry: PaymentHistoryItem = {
+    orderId,
+    userId: order.userId,
+    minutes: order.minutes,
+    starsAmount: paidStarsAmount,
+    status: 'paid',
+    telegramChargeId,
+    createdAt: existingPaymentIdx >= 0 ? userRecord.payments[existingPaymentIdx].createdAt : order.createdAt,
+    paidAt: now,
+  };
+  if (existingPaymentIdx >= 0) {
+    userRecord.payments[existingPaymentIdx] = paidEntry;
+  } else {
+    userRecord.payments.unshift(paidEntry);
+  }
+  if (userRecord.payments.length > 100) {
+    userRecord.payments = userRecord.payments.slice(0, 100);
+  }
+
+  userRecord.minuteLedger.unshift({
+    id: `pay_${telegramChargeId}`,
+    type: 'stars_purchase',
+    deltaSeconds: order.seconds,
+    source: 'paid',
+    balanceAfterSeconds: balanceAfterTotal,
+    note: `Telegram Stars (+${order.minutes}m · ${paidStarsAmount}★)`,
+    orderId,
+    starsAmount: paidStarsAmount,
+    createdAt: now,
+  });
+  if (userRecord.minuteLedger.length > 200) {
+    userRecord.minuteLedger = userRecord.minuteLedger.slice(0, 200);
   }
 
   const historyEntry: EdgeHistoryEntry = {
@@ -885,21 +1069,118 @@ export async function handleEdgeApiRequest(
       Number(body.tzOffsetMinutes) || 0
     );
     const sessionToken = await signSessionTokenEdge(record.userId, sessionSecret);
-    const balance = formatBalanceWithTotal(record.balance);
 
     return edgeJsonResponse({
-      userId: record.userId,
+      ...buildUnifiedStateResponse(record, kv, botToken, botUsername),
       sessionToken,
-      mode: resolveNovaMode(balance),
-      balance,
-      starPackages: STAR_PACKAGES,
-      telegramBotConfigured: Boolean(botToken),
-      telegramBotUsername: botUsername,
-      history: record.history,
-      memories: record.memories,
-      operations: record.operations,
-      settings: record.settings,
     });
+  }
+
+  if (pathname === '/api/user-state') {
+    if (request.method === 'GET') {
+      const userId = await authenticateEdgeRequest(request, url, null, botToken, sessionSecret);
+      if (!userId) {
+        return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
+      }
+      const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
+      const record = await getOrCreateUserRecord(kv, userId, tz);
+      return edgeJsonResponse(
+        buildUnifiedStateResponse(record, kv, botToken, botUsername)
+      );
+    }
+
+    if (request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
+      if (!userId) {
+        return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
+      }
+      const tz = Number(body.tzOffsetMinutes) || 0;
+      const record = await getOrCreateUserRecord(kv, userId, tz);
+
+      const requestedElapsed = Math.max(
+        0,
+        Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0))
+      );
+      if (requestedElapsed > 0) {
+        const prevFree = record.balance.freeSecondsRemaining;
+        const deducted = deductUsageSeconds(record.balance, requestedElapsed);
+        record.balance = deducted.nextBalance;
+        appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
+      }
+
+      if (body.settings && typeof body.settings === 'object') {
+        const s = body.settings as Record<string, unknown>;
+        if (typeof s.memoryEnabled === 'boolean') {
+          record.settings.memoryEnabled = s.memoryEnabled;
+        }
+        if (typeof s.subtitlesEnabled === 'boolean') {
+          record.settings.subtitlesEnabled = s.subtitlesEnabled;
+        }
+        if (s.lockedLanguage === null || typeof s.lockedLanguage === 'string') {
+          record.settings.lockedLanguage = s.lockedLanguage;
+        }
+        if (typeof s.personalityArchetype === 'string') {
+          record.settings.personalityArchetype = normalizePersonalityArchetype(
+            s.personalityArchetype
+          );
+        }
+        if (s.personalityTraits && typeof s.personalityTraits === 'object') {
+          const pt = s.personalityTraits as Partial<PersonalityTraits>;
+          record.settings.personalityTraits = {
+            ...record.settings.personalityTraits,
+            ...(typeof pt.warmth === 'number' ? { warmth: pt.warmth } : {}),
+            ...(typeof pt.playfulness === 'number' ? { playfulness: pt.playfulness } : {}),
+            ...(typeof pt.curiosity === 'number' ? { curiosity: pt.curiosity } : {}),
+            ...(typeof pt.energy === 'number' ? { energy: pt.energy } : {}),
+            ...(typeof pt.interactionsCount === 'number'
+              ? { interactionsCount: pt.interactionsCount }
+              : {}),
+          };
+        }
+      }
+
+      if (Array.isArray(body.history)) {
+        const existingKeys = new Set(
+          record.history.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1000)}`)
+        );
+        for (const rawItem of body.history.slice(-100)) {
+          if (!rawItem || typeof rawItem !== 'object') continue;
+          const item = rawItem as Record<string, unknown>;
+          const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
+          const content = typeof item.content === 'string' ? item.content.trim().slice(0, 4000) : '';
+          if (!role || !content) continue;
+          const createdAt =
+            typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+              ? item.createdAt
+              : Date.now();
+          const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1000)}`;
+          if (existingKeys.has(dedupeKey)) continue;
+          existingKeys.add(dedupeKey);
+          record.history.push({
+            id:
+              typeof item.id === 'number' && Number.isFinite(item.id)
+                ? item.id
+                : createdAt + Math.floor(Math.random() * 1000),
+            role,
+            content,
+            language: typeof item.language === 'string' ? item.language : null,
+            emotion: typeof item.emotion === 'string' ? item.emotion : null,
+            createdAt,
+          });
+        }
+        record.history.sort((a, b) => a.createdAt - b.createdAt);
+        if (record.history.length > 250) {
+          record.history = record.history.slice(-250);
+        }
+      }
+
+      record.updatedAt = Date.now();
+      await kv.putJson(userKvKey(record.userId), record);
+      return edgeJsonResponse(
+        buildUnifiedStateResponse(record, kv, botToken, botUsername)
+      );
+    }
   }
 
   if (pathname === '/api/payments/packages' && request.method === 'GET') {
@@ -931,6 +1212,8 @@ export async function handleEdgeApiRequest(
         ok: true,
         history: [],
         memories: [],
+        payments: record.payments,
+        minuteLedger: record.minuteLedger,
         lockedLanguage: null,
       });
     }
@@ -939,7 +1222,10 @@ export async function handleEdgeApiRequest(
       history: record.history,
       memories: record.memories,
       operations: record.operations,
+      payments: record.payments,
+      minuteLedger: record.minuteLedger,
       settings: record.settings,
+      kvBound: kv.isCloudflareKv,
     });
   }
 
@@ -986,9 +1272,11 @@ export async function handleEdgeApiRequest(
 
     let exhausted = false;
     if (safeElapsed > 0) {
+      const prevFree = record.balance.freeSecondsRemaining;
       const deducted = deductUsageSeconds(record.balance, safeElapsed);
       record.balance = deducted.nextBalance;
       exhausted = deducted.exhausted;
+      appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
       record.updatedAt = Date.now();
       await kv.putJson(userKvKey(record.userId), record);
     } else {
@@ -1000,6 +1288,7 @@ export async function handleEdgeApiRequest(
       balance,
       mode: resolveNovaMode(balance),
       exhausted,
+      minuteLedger: record.minuteLedger,
     });
   }
 
@@ -1075,6 +1364,23 @@ export async function handleEdgeApiRequest(
     };
     await kv.putJson(orderKvKey(orderId), order);
 
+    const userRecordForInvoice = await getOrCreateUserRecord(kv, canonicalUserId);
+    userRecordForInvoice.payments.unshift({
+      orderId,
+      userId: canonicalUserId,
+      minutes: pkg.minutes,
+      starsAmount: pkg.stars,
+      status: 'pending',
+      telegramChargeId: null,
+      createdAt: now,
+      paidAt: null,
+    });
+    if (userRecordForInvoice.payments.length > 100) {
+      userRecordForInvoice.payments = userRecordForInvoice.payments.slice(0, 100);
+    }
+    userRecordForInvoice.updatedAt = now;
+    await kv.putJson(userKvKey(userRecordForInvoice.userId), userRecordForInvoice);
+
     const tgResp = await fetch(
       `https://api.telegram.org/bot${botToken}/createInvoiceLink`,
       {
@@ -1146,6 +1452,8 @@ export async function handleEdgeApiRequest(
       balance: formatBalanceWithTotal(record.balance),
       history: record.history,
       operations: record.operations,
+      payments: record.payments,
+      minuteLedger: record.minuteLedger,
     });
   }
 
@@ -1177,6 +1485,8 @@ export async function handleEdgeApiRequest(
         balance: formatBalanceWithTotal(record.balance),
         history: record.history,
         operations: record.operations,
+        payments: record.payments,
+        minuteLedger: record.minuteLedger,
       });
     }
 
@@ -1224,6 +1534,8 @@ export async function handleEdgeApiRequest(
           balance: formatBalanceWithTotal(record.balance),
           history: record.history,
           operations: record.operations,
+          payments: record.payments,
+          minuteLedger: record.minuteLedger,
         });
       }
     } catch (err) {
@@ -1553,7 +1865,10 @@ export async function handleEdgeApiRequest(
     if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
       const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
       if (safeElapsed > 0) {
-        record.balance = deductUsageSeconds(record.balance, safeElapsed).nextBalance;
+        const prevFree = record.balance.freeSecondsRemaining;
+        const deducted = deductUsageSeconds(record.balance, safeElapsed);
+        record.balance = deducted.nextBalance;
+        appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
       }
     }
 
@@ -1622,6 +1937,8 @@ export async function handleEdgeApiRequest(
         balance: nextBal,
         history: record.history,
         memories: record.memories,
+        payments: record.payments,
+        minuteLedger: record.minuteLedger,
       });
     }
 
@@ -1740,6 +2057,8 @@ export async function handleEdgeApiRequest(
         balance: nextBal,
         history: record.history,
         memories: record.memories,
+        payments: record.payments,
+        minuteLedger: record.minuteLedger,
       });
     } catch (err) {
       return edgeJsonResponse(

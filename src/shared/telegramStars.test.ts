@@ -119,7 +119,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
       runtimeName: 'test-worker',
     };
 
-    // 1. /api/session initializes tg_<id> user in NOVA_KV
+    // 1. /api/session initializes user:<telegram_user_id> in NOVA_KV
     const sessRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/session', {
         method: 'POST',
@@ -131,11 +131,69 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(sessRes!.status, 200);
     const sessData = (await sessRes!.json()) as {
       userId: string;
+      telegram_user_id: string;
+      kvKey: string;
       sessionToken: string;
       balance: { totalSecondsRemaining: number };
     };
     assert.equal(sessData.userId, `tg_${tgUserId}`);
+    assert.equal(sessData.telegram_user_id, String(tgUserId));
+    assert.equal(sessData.kvKey, `user:${tgUserId}`);
+    assert.equal(kv.map.has(`user:${tgUserId}`), true);
     assert.equal(sessData.balance.totalSecondsRemaining, 1800);
+
+    // 1b. GET /api/user-state returns unified profile & starter ledger entry
+    const initialStateRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'GET',
+        headers: { 'x-nova-session': sessData.sessionToken },
+      }),
+      env
+    );
+    assert.equal(initialStateRes!.status, 200);
+    const initialStateJson = (await initialStateRes!.json()) as {
+      kvBound: boolean;
+      telegram_user_id: string;
+      minuteLedger: Array<{ type: string; deltaSeconds: number }>;
+    };
+    assert.equal(initialStateJson.kvBound, true);
+    assert.equal(initialStateJson.telegram_user_id, String(tgUserId));
+    assert.equal(initialStateJson.minuteLedger[0].type, 'daily_free_grant');
+    assert.equal(initialStateJson.minuteLedger[0].deltaSeconds, 1800);
+
+    // 1c. POST /api/user-state records timer usage & settings & offline history, while ignoring forged paid balance/payments
+    const postStateRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessData.sessionToken,
+        },
+        body: JSON.stringify({
+          elapsedSeconds: 10,
+          balance: { freeSecondsRemaining: 999999, paidSecondsRemaining: 999999 },
+          payments: [{ orderId: 'fake_order', minutes: 500, starsAmount: 0, status: 'paid' }],
+          settings: { subtitlesEnabled: false },
+          history: [{ role: 'user', content: 'Offline cached hello', createdAt: 1700000000000 }],
+        }),
+      }),
+      env
+    );
+    assert.equal(postStateRes!.status, 200);
+    const postStateJson = (await postStateRes!.json()) as {
+      balance: { freeSecondsRemaining: number; paidSecondsRemaining: number };
+      payments: Array<{ orderId: string }>;
+      history: Array<{ content: string }>;
+      minuteLedger: Array<{ type: string; deltaSeconds: number }>;
+      settings: { subtitlesEnabled: boolean };
+    };
+    assert.equal(postStateJson.balance.freeSecondsRemaining, 1790);
+    assert.equal(postStateJson.balance.paidSecondsRemaining, 0);
+    assert.equal(postStateJson.payments.length, 0);
+    assert.equal(postStateJson.settings.subtitlesEnabled, false);
+    assert.ok(postStateJson.history.some((m) => m.content === 'Offline cached hello'));
+    assert.equal(postStateJson.minuteLedger[0].type, 'voice_usage');
+    assert.equal(postStateJson.minuteLedger[0].deltaSeconds, -10);
 
     // 2. POST /api/create-invoice creates XTR invoice with empty provider_token and payload
     const invRes = await handleEdgeApiRequest(
@@ -210,7 +268,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(preCall.body.pre_checkout_query_id, 'pre_q_1');
     assert.equal(preCall.body.ok, true);
 
-    // 5. successful_payment credits minutes & records operation in user history in NOVA_KV
+    // 5. successful_payment credits minutes & records operation in user:<id> in NOVA_KV
     const payRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/telegram-webhook', {
         method: 'POST',
@@ -256,35 +314,28 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     );
     assert.equal(((await dupRes!.json()) as { action: string }).action, 'duplicate_ignored');
 
-    // 6. Verify updated balance and history persisted in NOVA_KV for tg_<id>
-    const histRes = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/history', {
+    // 6. Verify updated balance, payments, minuteLedger, and history persisted under user:<telegram_user_id>
+    const stateAfterRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
         method: 'GET',
         headers: { 'x-nova-session': sessData.sessionToken },
       }),
       env
     );
-    const histData = (await histRes!.json()) as {
-      history: Array<{ content: string }>;
-      operations: Array<{ minutes: number; starsAmount: number }>;
-    };
-    assert.equal(histData.operations.length, 1);
-    assert.equal(histData.operations[0].minutes, 50);
-    assert.ok(histData.history.some((m) => m.content.includes('+50 minutes credited')));
-
-    const sessAfter = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tgInitData: initData }),
-      }),
-      env
-    );
-    const sessAfterJson = (await sessAfter!.json()) as {
+    const stateAfterJson = (await stateAfterRes!.json()) as {
       balance: { paidSecondsRemaining: number; totalSecondsRemaining: number };
+      history: Array<{ content: string }>;
+      payments: Array<{ minutes: number; starsAmount: number; status: string }>;
+      minuteLedger: Array<{ type: string; deltaSeconds: number }>;
     };
-    assert.equal(sessAfterJson.balance.paidSecondsRemaining, 3000);
-    assert.equal(sessAfterJson.balance.totalSecondsRemaining, 4800);
+    assert.equal(stateAfterJson.balance.paidSecondsRemaining, 3000);
+    assert.equal(stateAfterJson.balance.totalSecondsRemaining, 4790);
+    assert.equal(stateAfterJson.payments.length, 1);
+    assert.equal(stateAfterJson.payments[0].status, 'paid');
+    assert.equal(stateAfterJson.payments[0].minutes, 50);
+    assert.equal(stateAfterJson.minuteLedger[0].type, 'stars_purchase');
+    assert.equal(stateAfterJson.minuteLedger[0].deltaSeconds, 3000);
+    assert.ok(stateAfterJson.history.some((m) => m.content.includes('+50 minutes credited')));
 
     // 7. Also verify safe fallback when NOVA_KV is NOT bound
     const noKvHealth = await handleEdgeApiRequest(

@@ -33,13 +33,7 @@
    npx wrangler secret put SESSION_SECRET
    ```
    *(Поддерживаются также резервные имена токена: `TELE_BOT_TOKEN` и `BOT_TOKEN`.)*
-6. (Для постоянного хранения баланса минут и истории в Cloudflare) привяжите KV Namespace с именем переменной **`NOVA_KV`** в Cloudflare Dashboard -> **Workers & Pages -> Settings -> Bindings** (если `NOVA_KV` ещё не привязан, Worker работает с безопасным in-memory fallback без падений).
-7. Задеплойте Worker и статику (`./dist` + все 72 `.mp4` видео):
-   ```bash
-   npx wrangler deploy
-   ```
-8. Настройте Telegram Webhook на URL:
-   `https://<ваш-домен>/api/telegram-webhook`
+- **KV (`NOVA_KV`)**: в `wrangler.jsonc` уже добавлена секция `kv_namespaces` с `binding: "NOVA_KV"`, чтобы при деплоях через GitHub привязка создавалась и сохранялась автоматически. Единый профиль пользователя (`user:<telegram_user_id>`) с балансом, историей платежей Stars, журналом минут и сообщениями загружается и сохраняется через `GET/POST /api/user-state` (при отсутствии `NOVA_KV` срабатывает безопасный fallback).
 
 ---
 
@@ -49,4 +43,4 @@
 - **Build command**: `npm run build:cf`
 - **Deploy command**: `npx wrangler deploy`
 - **Variables and Secrets**: `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN` (или `TELE_BOT_TOKEN` / `BOT_TOKEN`)
-- **KV Namespace Binding**: имя переменной `NOVA_KV`
+- **KV Namespace Binding**: `NOVA_KV` (автоматически подключается из `wrangler.jsonc`)

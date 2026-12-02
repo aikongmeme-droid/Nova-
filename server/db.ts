@@ -9,6 +9,7 @@ import {
   refreshDailyAllowance,
 } from '../src/shared/billing';
 import { formatStarsPurchaseHistoryText } from '../src/shared/telegramStars';
+import type { MinuteLedgerItem, PaymentHistoryItem } from '../src/shared/userStateTypes';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type PersonalityArchetypeId,
@@ -89,6 +90,22 @@ db.exec(`
     user_id TEXT NOT NULL,
     processed_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS minute_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('daily_free_grant', 'stars_purchase', 'voice_usage')),
+    delta_seconds INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
+    balance_after_seconds INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    order_id TEXT,
+    stars_amount INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
+    ON minute_ledger(user_id, created_at DESC);
 `);
 
 // Ensure new settings columns exist for pre-existing databases
@@ -182,6 +199,18 @@ export function getOrRefreshUserBalance(
        VALUES (?, ?, ?, 0, ?)`
     ).run(userId, dateKey, DAILY_FREE_SECONDS, now);
 
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+    ).run(
+      `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      DAILY_FREE_SECONDS,
+      DAILY_FREE_SECONDS,
+      'Free 30-minute starter balance',
+      now
+    );
+
     return {
       userId,
       lastResetDate: dateKey,
@@ -203,11 +232,24 @@ export function getOrRefreshUserBalance(
     refreshed.lastResetDate !== currentState.lastResetDate ||
     refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining
   ) {
+    const resetNow = Date.now();
     db.prepare(
       `UPDATE user_balances
        SET last_reset_date = ?, free_seconds_remaining = ?, updated_at = ?
        WHERE user_id = ?`
-    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, Date.now(), userId);
+    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, resetNow, userId);
+
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+    ).run(
+      `grant_${resetNow}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      DAILY_FREE_SECONDS,
+      refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+      `Daily free 30m allowance (${dateKey})`,
+      resetNow
+    );
   }
 
   return {
@@ -222,7 +264,11 @@ export function applyUsageTick(
   tzOffsetMinutes = 0
 ): UsageBalanceState & { totalSecondsRemaining: number; exhausted: boolean } {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
-  const { nextBalance, exhausted } = deductUsageSeconds(current, elapsedSeconds);
+  const { nextBalance, deductedSeconds, exhausted } = deductUsageSeconds(
+    current,
+    elapsedSeconds
+  );
+  const now = Date.now();
 
   db.prepare(
     `UPDATE user_balances
@@ -231,9 +277,61 @@ export function applyUsageTick(
   ).run(
     nextBalance.freeSecondsRemaining,
     nextBalance.paidSecondsRemaining,
-    Date.now(),
+    now,
     userId
   );
+
+  if (deductedSeconds > 0) {
+    const source: 'free' | 'paid' = current.freeSecondsRemaining > 0 ? 'free' : 'paid';
+    const totalAfter = nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining;
+    const latest = db
+      .prepare(
+        `SELECT id, type, delta_seconds, source, created_at
+         FROM minute_ledger
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(userId) as
+      | { id: string; type: string; delta_seconds: number; source: string; created_at: number }
+      | undefined;
+
+    if (
+      latest &&
+      latest.type === 'voice_usage' &&
+      latest.source === source &&
+      now - latest.created_at < 90_000
+    ) {
+      const nextDelta = latest.delta_seconds - deductedSeconds;
+      const absDelta = Math.abs(nextDelta);
+      const note =
+        absDelta < 60
+          ? `Voice session (-${absDelta}s)`
+          : `Voice session (-${Math.max(1, Math.round(absDelta / 60))}m)`;
+      db.prepare(
+        `UPDATE minute_ledger
+         SET delta_seconds = ?, balance_after_seconds = ?, note = ?, created_at = ?
+         WHERE id = ?`
+      ).run(nextDelta, totalAfter, note, now, latest.id);
+    } else {
+      const note =
+        deductedSeconds < 60
+          ? `Voice session (-${deductedSeconds}s)`
+          : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
+      db.prepare(
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+         VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?)`
+      ).run(
+        `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        -deductedSeconds,
+        source,
+        totalAfter,
+        note,
+        now
+      );
+    }
+  }
 
   return {
     ...nextBalance,
@@ -534,6 +632,113 @@ export function getPaidOrdersForUser(userId: string, limit = 50): PaymentOrder[]
   }));
 }
 
+export function getAllPaymentOrdersForUser(
+  userId: string,
+  limit = 100
+): PaymentHistoryItem[] {
+  const rows = db
+    .prepare(
+      `SELECT order_id, user_id, minutes, stars_amount, status, telegram_charge_id, created_at, paid_at
+       FROM payment_orders
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    .all(userId, limit) as Array<{
+    order_id: string;
+    user_id: string;
+    minutes: number;
+    stars_amount: number;
+    status: 'pending' | 'paid' | 'failed';
+    telegram_charge_id: string | null;
+    created_at: number;
+    paid_at: number | null;
+  }>;
+
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at,
+  }));
+}
+
+export function getMinuteLedger(userId: string, limit = 200): MinuteLedgerItem[] {
+  const rows = db
+    .prepare(
+      `SELECT id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    .all(userId, limit) as Array<{
+    id: string;
+    type: MinuteLedgerItem['type'];
+    delta_seconds: number;
+    source: 'free' | 'paid';
+    balance_after_seconds: number;
+    note: string;
+    order_id: string | null;
+    stars_amount: number | null;
+    created_at: number;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    deltaSeconds: r.delta_seconds,
+    source: r.source,
+    balanceAfterSeconds: r.balance_after_seconds,
+    note: r.note,
+    orderId: r.order_id,
+    starsAmount: r.stars_amount,
+    createdAt: r.created_at,
+  }));
+}
+
+export function syncOfflineHistoryMessages(
+  userId: string,
+  items: unknown[]
+): void {
+  const existing = getRecentMessages(userId, 250);
+  const existingKeys = new Set(
+    existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1000)}`)
+  );
+  const stmt = db.prepare(
+    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  );
+
+  for (const rawItem of items.slice(-100)) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
+    const content =
+      typeof item.content === 'string' ? item.content.trim().slice(0, 4000) : '';
+    if (!role || !content) continue;
+    const createdAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+        ? item.createdAt
+        : Date.now();
+    const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1000)}`;
+    if (existingKeys.has(dedupeKey)) continue;
+    existingKeys.add(dedupeKey);
+    stmt.run(
+      userId,
+      role,
+      content,
+      typeof item.language === 'string' ? item.language : null,
+      typeof item.emotion === 'string' ? item.emotion : null,
+      createdAt
+    );
+  }
+}
+
 export function creditPaidMinutesAtomic(params: {
   orderId: string;
   telegramChargeId: string;
@@ -654,6 +859,31 @@ export function creditPaidMinutesAtomic(params: {
        SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
        WHERE user_id = ?`
     ).run(order.seconds, now, order.user_id);
+
+    const updatedBal = db
+      .prepare(
+        `SELECT free_seconds_remaining, paid_seconds_remaining FROM user_balances WHERE user_id = ?`
+      )
+      .get(order.user_id) as
+      | { free_seconds_remaining: number; paid_seconds_remaining: number }
+      | undefined;
+    const totalAfterPurchase = updatedBal
+      ? updatedBal.free_seconds_remaining + updatedBal.paid_seconds_remaining
+      : order.seconds;
+
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at)
+       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, ?, ?, ?, ?)`
+    ).run(
+      `stars_${orderId}`,
+      order.user_id,
+      order.seconds,
+      totalAfterPurchase,
+      `+${order.minutes}m (${paidStarsAmount} Stars)`,
+      orderId,
+      paidStarsAmount,
+      now
+    );
 
     const historyText = formatStarsPurchaseHistoryText(
       order.minutes,

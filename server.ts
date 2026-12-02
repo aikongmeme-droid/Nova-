@@ -6,16 +6,22 @@ import express from 'express';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { NOVA_EMOTION_CATALOG } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
-import { resolveTelegramBotToken } from './src/shared/telegramStars';
+import {
+  extractNumericTelegramUserId,
+  resolveTelegramBotToken,
+} from './src/shared/telegramStars';
 import {
   applyUsageTick,
   clearUserHistoryAndMemory,
+  getAllPaymentOrdersForUser,
+  getMinuteLedger,
   getOrRefreshUserBalance,
   getPaidOrdersForUser,
   getPaymentOrder,
   getRecentMessages,
   getUserMemories,
   getUserSettings,
+  syncOfflineHistoryMessages,
   updateUserSettings,
   userExistsInDb,
 } from './server/db';
@@ -117,6 +123,39 @@ function authenticateExistingRequest(req: express.Request): string | null {
   return verifiedUserId;
 }
 
+function buildNodeUnifiedUserState(userId: string, tzOffsetMinutes = 0) {
+  const balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const settings = getUserSettings(userId);
+  const history = getRecentMessages(userId, 500);
+  const memories = getUserMemories(userId, 100);
+  const payments = getAllPaymentOrdersForUser(userId, 100);
+  const operations = getPaidOrdersForUser(userId, 50);
+  const minuteLedger = getMinuteLedger(userId, 200);
+  const { configured: telegramBotConfigured, botUsername: telegramBotUsername } =
+    getTelegramBotConfig();
+  const numericTgId = extractNumericTelegramUserId(userId);
+
+  return {
+    ok: true,
+    userId,
+    telegram_user_id: numericTgId,
+    kvBound: false,
+    kvKey: `user:${numericTgId || userId}`,
+    mode: resolveNovaMode(balance),
+    balance,
+    settings,
+    history,
+    memories,
+    operations,
+    payments,
+    minuteLedger,
+    starPackages: STAR_PACKAGES,
+    telegramBotConfigured,
+    telegramBotUsername,
+    updatedAt: Date.now(),
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
@@ -159,28 +198,79 @@ async function startServer() {
       }
 
       const sessionToken = signSessionToken(userId);
-      const balance = getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
-      const settings = getUserSettings(userId);
-      const history = getRecentMessages(userId, 500);
-      const memories = getUserMemories(userId, 100);
-      const { configured: telegramBotConfigured, botUsername: telegramBotUsername } =
-        getTelegramBotConfig();
+      const unified = buildNodeUnifiedUserState(userId, Number(tzOffsetMinutes) || 0);
 
       res.json({
-        userId,
+        ...unified,
         sessionToken,
-        mode: resolveNovaMode(balance),
-        balance,
-        settings,
-        history,
-        memories,
-        starPackages: STAR_PACKAGES,
-        telegramBotConfigured,
-        telegramBotUsername,
       });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to initialize session',
+      });
+    }
+  });
+
+  app.get('/api/user-state', (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized session' });
+        return;
+      }
+      const tz = Number(req.query?.tzOffsetMinutes || 0) || 0;
+      res.json(buildNodeUnifiedUserState(userId, tz));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load user state',
+      });
+    }
+  });
+
+  app.post('/api/user-state', (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized session' });
+        return;
+      }
+      const body = req.body ?? {};
+      const tz = Number(body.tzOffsetMinutes) || 0;
+      getOrRefreshUserBalance(userId, tz);
+
+      const safeElapsed = clampElapsedTickSeconds(
+        userId,
+        Number(body.elapsedSeconds) || 0
+      );
+      if (safeElapsed > 0) {
+        applyUsageTick(userId, safeElapsed, tz);
+      }
+
+      if (body.settings && typeof body.settings === 'object') {
+        const s = body.settings as Record<string, unknown>;
+        updateUserSettings(userId, {
+          memoryEnabled: typeof s.memoryEnabled === 'boolean' ? s.memoryEnabled : undefined,
+          subtitlesEnabled:
+            typeof s.subtitlesEnabled === 'boolean' ? s.subtitlesEnabled : undefined,
+          lockedLanguage:
+            s.lockedLanguage === null || typeof s.lockedLanguage === 'string'
+              ? s.lockedLanguage
+              : undefined,
+          personalityArchetype:
+            typeof s.personalityArchetype === 'string'
+              ? normalizePersonalityArchetype(s.personalityArchetype)
+              : undefined,
+        });
+      }
+
+      if (Array.isArray(body.history)) {
+        syncOfflineHistoryMessages(userId, body.history);
+      }
+
+      res.json(buildNodeUnifiedUserState(userId, tz));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to save user state',
       });
     }
   });
@@ -198,7 +288,11 @@ async function startServer() {
         safeElapsed > 0
           ? applyUsageTick(userId, safeElapsed, Number(tzOffsetMinutes) || 0)
           : getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
-      res.json({ balance });
+      res.json({
+        balance,
+        mode: resolveNovaMode(balance),
+        minuteLedger: getMinuteLedger(userId, 200),
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to update usage timer',
@@ -279,6 +373,8 @@ async function startServer() {
 
       const history = getRecentMessages(userId, 500);
       const memories = getUserMemories(userId, 100);
+      const payments = getAllPaymentOrdersForUser(userId, 100);
+      const minuteLedger = getMinuteLedger(userId, 200);
 
       res.json({
         ...result,
@@ -286,6 +382,8 @@ async function startServer() {
         balance,
         history,
         memories,
+        payments,
+        minuteLedger,
       });
     } catch (err) {
       console.error('Chat turn error:', err);
@@ -304,6 +402,9 @@ async function startServer() {
     res.json({
       history: getRecentMessages(userId, 500),
       memories: getUserMemories(userId, 100),
+      operations: getPaidOrdersForUser(userId, 50),
+      payments: getAllPaymentOrdersForUser(userId, 100),
+      minuteLedger: getMinuteLedger(userId, 200),
       settings: getUserSettings(userId),
     });
   });
@@ -315,7 +416,14 @@ async function startServer() {
       return;
     }
     clearUserHistoryAndMemory(userId);
-    res.json({ ok: true, history: [], memories: [], lockedLanguage: null });
+    res.json({
+      ok: true,
+      history: [],
+      memories: [],
+      payments: getAllPaymentOrdersForUser(userId, 100),
+      minuteLedger: getMinuteLedger(userId, 200),
+      lockedLanguage: null,
+    });
   });
 
   app.post('/api/settings', (req, res) => {
@@ -453,7 +561,9 @@ async function startServer() {
     const balance = getOrRefreshUserBalance(order.userId, tz);
     const history = getRecentMessages(order.userId, 500);
     const operations = getPaidOrdersForUser(order.userId, 50);
-    res.json({ order, balance, history, operations });
+    const payments = getAllPaymentOrdersForUser(order.userId, 100);
+    const minuteLedger = getMinuteLedger(order.userId, 200);
+    res.json({ order, balance, history, operations, payments, minuteLedger });
   });
 
   app.post('/api/payments/verify', async (req, res) => {
@@ -487,7 +597,9 @@ async function startServer() {
         : null;
       const history = result.order ? getRecentMessages(result.order.userId, 500) : undefined;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 50) : undefined;
-      res.json({ ...result, balance, history, operations });
+      const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 100) : undefined;
+      const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 200) : undefined;
+      res.json({ ...result, balance, history, operations, payments, minuteLedger });
     } catch (err) {
       res.status(500).json({
         paid: false,

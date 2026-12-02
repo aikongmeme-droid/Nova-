@@ -1708,6 +1708,22 @@ db.exec(`
     user_id TEXT NOT NULL,
     processed_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS minute_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('daily_free_grant', 'stars_purchase', 'voice_usage')),
+    delta_seconds INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
+    balance_after_seconds INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    order_id TEXT,
+    stars_amount INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
+    ON minute_ledger(user_id, created_at DESC);
 `);
 var settingsColumns = db.prepare(`PRAGMA table_info(user_settings)`).all();
 if (!settingsColumns.some((c) => c.name === "locked_language")) {
@@ -1742,6 +1758,17 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
       `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, updated_at)
        VALUES (?, ?, ?, 0, ?)`
     ).run(userId, dateKey, DAILY_FREE_SECONDS, now);
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+    ).run(
+      `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      DAILY_FREE_SECONDS,
+      DAILY_FREE_SECONDS,
+      "Free 30-minute starter balance",
+      now
+    );
     return {
       userId,
       lastResetDate: dateKey,
@@ -1758,11 +1785,23 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
   };
   const refreshed = refreshDailyAllowance(currentState, dateKey);
   if (refreshed.lastResetDate !== currentState.lastResetDate || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining) {
+    const resetNow = Date.now();
     db.prepare(
       `UPDATE user_balances
        SET last_reset_date = ?, free_seconds_remaining = ?, updated_at = ?
        WHERE user_id = ?`
-    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, Date.now(), userId);
+    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, resetNow, userId);
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+    ).run(
+      `grant_${resetNow}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      DAILY_FREE_SECONDS,
+      refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+      `Daily free 30m allowance (${dateKey})`,
+      resetNow
+    );
   }
   return {
     ...refreshed,
@@ -1771,7 +1810,11 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
 }
 function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
-  const { nextBalance, exhausted } = deductUsageSeconds(current, elapsedSeconds);
+  const { nextBalance, deductedSeconds, exhausted } = deductUsageSeconds(
+    current,
+    elapsedSeconds
+  );
+  const now = Date.now();
   db.prepare(
     `UPDATE user_balances
      SET free_seconds_remaining = ?, paid_seconds_remaining = ?, updated_at = ?
@@ -1779,9 +1822,44 @@ function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
   ).run(
     nextBalance.freeSecondsRemaining,
     nextBalance.paidSecondsRemaining,
-    Date.now(),
+    now,
     userId
   );
+  if (deductedSeconds > 0) {
+    const source = current.freeSecondsRemaining > 0 ? "free" : "paid";
+    const totalAfter = nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining;
+    const latest = db.prepare(
+      `SELECT id, type, delta_seconds, source, created_at
+         FROM minute_ledger
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`
+    ).get(userId);
+    if (latest && latest.type === "voice_usage" && latest.source === source && now - latest.created_at < 9e4) {
+      const nextDelta = latest.delta_seconds - deductedSeconds;
+      const absDelta = Math.abs(nextDelta);
+      const note = absDelta < 60 ? `Voice session (-${absDelta}s)` : `Voice session (-${Math.max(1, Math.round(absDelta / 60))}m)`;
+      db.prepare(
+        `UPDATE minute_ledger
+         SET delta_seconds = ?, balance_after_seconds = ?, note = ?, created_at = ?
+         WHERE id = ?`
+      ).run(nextDelta, totalAfter, note, now, latest.id);
+    } else {
+      const note = deductedSeconds < 60 ? `Voice session (-${deductedSeconds}s)` : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
+      db.prepare(
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+         VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?)`
+      ).run(
+        `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        -deductedSeconds,
+        source,
+        totalAfter,
+        note,
+        now
+      );
+    }
+  }
   return {
     ...nextBalance,
     totalSecondsRemaining: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
@@ -1980,6 +2058,74 @@ function getPaidOrdersForUser(userId, limit = 50) {
     paidAt: row.paid_at
   }));
 }
+function getAllPaymentOrdersForUser(userId, limit = 100) {
+  const rows = db.prepare(
+    `SELECT order_id, user_id, minutes, stars_amount, status, telegram_charge_id, created_at, paid_at
+       FROM payment_orders
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  }));
+}
+function getMinuteLedger(userId, limit = 200) {
+  const rows = db.prepare(
+    `SELECT id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    deltaSeconds: r.delta_seconds,
+    source: r.source,
+    balanceAfterSeconds: r.balance_after_seconds,
+    note: r.note,
+    orderId: r.order_id,
+    starsAmount: r.stars_amount,
+    createdAt: r.created_at
+  }));
+}
+function syncOfflineHistoryMessages(userId, items) {
+  const existing = getRecentMessages(userId, 250);
+  const existingKeys = new Set(
+    existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1e3)}`)
+  );
+  const stmt = db.prepare(
+    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  );
+  for (const rawItem of items.slice(-100)) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem;
+    const role = item.role === "user" || item.role === "assistant" ? item.role : null;
+    const content = typeof item.content === "string" ? item.content.trim().slice(0, 4e3) : "";
+    if (!role || !content) continue;
+    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
+    const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1e3)}`;
+    if (existingKeys.has(dedupeKey)) continue;
+    existingKeys.add(dedupeKey);
+    stmt.run(
+      userId,
+      role,
+      content,
+      typeof item.language === "string" ? item.language : null,
+      typeof item.emotion === "string" ? item.emotion : null,
+      createdAt
+    );
+  }
+}
 function creditPaidMinutesAtomic(params) {
   const {
     orderId,
@@ -2060,6 +2206,23 @@ function creditPaidMinutesAtomic(params) {
        SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
        WHERE user_id = ?`
     ).run(order.seconds, now, order.user_id);
+    const updatedBal = db.prepare(
+      `SELECT free_seconds_remaining, paid_seconds_remaining FROM user_balances WHERE user_id = ?`
+    ).get(order.user_id);
+    const totalAfterPurchase = updatedBal ? updatedBal.free_seconds_remaining + updatedBal.paid_seconds_remaining : order.seconds;
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at)
+       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, ?, ?, ?, ?)`
+    ).run(
+      `stars_${orderId}`,
+      order.user_id,
+      order.seconds,
+      totalAfterPurchase,
+      `+${order.minutes}m (${paidStarsAmount} Stars)`,
+      orderId,
+      paidStarsAmount,
+      now
+    );
     const historyText = formatStarsPurchaseHistoryText(
       order.minutes,
       paidStarsAmount,
@@ -5408,6 +5571,36 @@ function authenticateExistingRequest(req) {
   }
   return verifiedUserId;
 }
+function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0) {
+  const balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const settings = getUserSettings(userId);
+  const history = getRecentMessages(userId, 500);
+  const memories = getUserMemories(userId, 100);
+  const payments = getAllPaymentOrdersForUser(userId, 100);
+  const operations = getPaidOrdersForUser(userId, 50);
+  const minuteLedger = getMinuteLedger(userId, 200);
+  const { configured: telegramBotConfigured, botUsername: telegramBotUsername } = getTelegramBotConfig();
+  const numericTgId = extractNumericTelegramUserId(userId);
+  return {
+    ok: true,
+    userId,
+    telegram_user_id: numericTgId,
+    kvBound: false,
+    kvKey: `user:${numericTgId || userId}`,
+    mode: resolveNovaMode(balance),
+    balance,
+    settings,
+    history,
+    memories,
+    operations,
+    payments,
+    minuteLedger,
+    starPackages: STAR_PACKAGES,
+    telegramBotConfigured,
+    telegramBotUsername,
+    updatedAt: Date.now()
+  };
+}
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "15mb" }));
@@ -5444,26 +5637,65 @@ async function startServer() {
         }
       }
       const sessionToken = signSessionToken(userId);
-      const balance = getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
-      const settings = getUserSettings(userId);
-      const history = getRecentMessages(userId, 500);
-      const memories = getUserMemories(userId, 100);
-      const { configured: telegramBotConfigured, botUsername: telegramBotUsername } = getTelegramBotConfig();
+      const unified = buildNodeUnifiedUserState(userId, Number(tzOffsetMinutes) || 0);
       res.json({
-        userId,
-        sessionToken,
-        mode: resolveNovaMode(balance),
-        balance,
-        settings,
-        history,
-        memories,
-        starPackages: STAR_PACKAGES,
-        telegramBotConfigured,
-        telegramBotUsername
+        ...unified,
+        sessionToken
       });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : "Failed to initialize session"
+      });
+    }
+  });
+  app.get("/api/user-state", (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: "Unauthorized session" });
+        return;
+      }
+      const tz = Number(req.query?.tzOffsetMinutes || 0) || 0;
+      res.json(buildNodeUnifiedUserState(userId, tz));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to load user state"
+      });
+    }
+  });
+  app.post("/api/user-state", (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: "Unauthorized session" });
+        return;
+      }
+      const body = req.body ?? {};
+      const tz = Number(body.tzOffsetMinutes) || 0;
+      getOrRefreshUserBalance(userId, tz);
+      const safeElapsed = clampElapsedTickSeconds(
+        userId,
+        Number(body.elapsedSeconds) || 0
+      );
+      if (safeElapsed > 0) {
+        applyUsageTick(userId, safeElapsed, tz);
+      }
+      if (body.settings && typeof body.settings === "object") {
+        const s = body.settings;
+        updateUserSettings(userId, {
+          memoryEnabled: typeof s.memoryEnabled === "boolean" ? s.memoryEnabled : void 0,
+          subtitlesEnabled: typeof s.subtitlesEnabled === "boolean" ? s.subtitlesEnabled : void 0,
+          lockedLanguage: s.lockedLanguage === null || typeof s.lockedLanguage === "string" ? s.lockedLanguage : void 0,
+          personalityArchetype: typeof s.personalityArchetype === "string" ? normalizePersonalityArchetype(s.personalityArchetype) : void 0
+        });
+      }
+      if (Array.isArray(body.history)) {
+        syncOfflineHistoryMessages(userId, body.history);
+      }
+      res.json(buildNodeUnifiedUserState(userId, tz));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to save user state"
       });
     }
   });
@@ -5477,7 +5709,11 @@ async function startServer() {
       const { elapsedSeconds = 5, tzOffsetMinutes = 0 } = req.body ?? {};
       const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds) || 0);
       const balance = safeElapsed > 0 ? applyUsageTick(userId, safeElapsed, Number(tzOffsetMinutes) || 0) : getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
-      res.json({ balance });
+      res.json({
+        balance,
+        mode: resolveNovaMode(balance),
+        minuteLedger: getMinuteLedger(userId, 200)
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : "Failed to update usage timer"
@@ -5547,12 +5783,16 @@ async function startServer() {
       });
       const history = getRecentMessages(userId, 500);
       const memories = getUserMemories(userId, 100);
+      const payments = getAllPaymentOrdersForUser(userId, 100);
+      const minuteLedger = getMinuteLedger(userId, 200);
       res.json({
         ...result,
         mode: resolveNovaMode(balance),
         balance,
         history,
-        memories
+        memories,
+        payments,
+        minuteLedger
       });
     } catch (err) {
       console.error("Chat turn error:", err);
@@ -5570,6 +5810,9 @@ async function startServer() {
     res.json({
       history: getRecentMessages(userId, 500),
       memories: getUserMemories(userId, 100),
+      operations: getPaidOrdersForUser(userId, 50),
+      payments: getAllPaymentOrdersForUser(userId, 100),
+      minuteLedger: getMinuteLedger(userId, 200),
       settings: getUserSettings(userId)
     });
   });
@@ -5580,7 +5823,14 @@ async function startServer() {
       return;
     }
     clearUserHistoryAndMemory(userId);
-    res.json({ ok: true, history: [], memories: [], lockedLanguage: null });
+    res.json({
+      ok: true,
+      history: [],
+      memories: [],
+      payments: getAllPaymentOrdersForUser(userId, 100),
+      minuteLedger: getMinuteLedger(userId, 200),
+      lockedLanguage: null
+    });
   });
   app.post("/api/settings", (req, res) => {
     const userId = authenticateExistingRequest(req);
@@ -5698,7 +5948,9 @@ async function startServer() {
     const balance = getOrRefreshUserBalance(order.userId, tz);
     const history = getRecentMessages(order.userId, 500);
     const operations = getPaidOrdersForUser(order.userId, 50);
-    res.json({ order, balance, history, operations });
+    const payments = getAllPaymentOrdersForUser(order.userId, 100);
+    const minuteLedger = getMinuteLedger(order.userId, 200);
+    res.json({ order, balance, history, operations, payments, minuteLedger });
   });
   app.post("/api/payments/verify", async (req, res) => {
     try {
@@ -5728,7 +5980,9 @@ async function startServer() {
       const balance = result.order ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0) : null;
       const history = result.order ? getRecentMessages(result.order.userId, 500) : void 0;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 50) : void 0;
-      res.json({ ...result, balance, history, operations });
+      const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 100) : void 0;
+      const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 200) : void 0;
+      res.json({ ...result, balance, history, operations, payments, minuteLedger });
     } catch (err) {
       res.status(500).json({
         paid: false,
