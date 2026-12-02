@@ -491,7 +491,7 @@ export async function runNovaChatTurn(params: {
   const response = await callWithRetryAndFallback(
     () =>
       ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         contents: { parts },
         config: {
           ...chatConfig,
@@ -500,9 +500,12 @@ export async function runNovaChatTurn(params: {
       }),
     () =>
       ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-4-hydrogen',
         contents: { parts },
-        config: chatConfig,
+        config: {
+          ...chatConfig,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
       })
   );
 
@@ -784,7 +787,7 @@ async function detectLanguageWithAi(sampleText: string): Promise<string | null> 
   try {
     const res = await withTimeout(
       getAiClient().models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         contents: `Identify the exact BCP-47 language tag (for example: en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES, fr-FR, de-DE, zh-CN, ja-JP, ko-KR, fi-FI, cs-CZ, id-ID) of this message. Return only JSON.\n\nMessage: ${JSON.stringify(
           sampleText.slice(0, 320)
         )}`,
@@ -935,7 +938,7 @@ async function extractMemoryInBackground(userId: string, userText: string, assis
 
     const ai = getAiClient();
     const resp = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.\n\nUser: ${userText}\nNOVA: ${assistantText}`,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },

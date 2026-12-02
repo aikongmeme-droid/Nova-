@@ -33,8 +33,10 @@ export interface EdgeApiEnv {
   runtimeName?: string;
 }
 
-const DEFAULT_CHAT_MODEL = 'gemini-2.5-flash';
-const DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+const DEFAULT_CHAT_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_CHAT_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+const FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export function edgeJsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -207,31 +209,46 @@ async function callGeminiTtsEdge(params: {
   language: string;
   styleDirective: string;
 }): Promise<string> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    params.model
-  )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const candidateModels = Array.from(new Set([params.model, FALLBACK_TTS_MODEL]));
+  let res: Response | null = null;
+  for (const candidate of candidateModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      candidate
+    )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
 
-  const langSpec = getLanguageSpec(params.language);
-  const langName = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.language;
-  const prompt = `Speak the exact text below naturally as a warm female companion in ${langName}. Vocal direction: ${params.styleDirective}.\n\nText: ${params.text}`;
+    const langSpec = getLanguageSpec(params.language);
+    const langName = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.language;
+    const prompt = `Speak the exact text below naturally as a warm female companion in ${langName}. Vocal direction: ${params.styleDirective}.\n\nText: ${params.text}`;
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Aoede' },
+    const attemptRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Aoede' },
+            },
           },
         },
-      },
-    }),
-  });
+      }),
+    });
 
-  if (!res.ok) return '';
+    if (attemptRes.ok) {
+      res = attemptRes;
+      break;
+    }
+    if (attemptRes.status !== 429 && attemptRes.status !== 503 && attemptRes.status !== 504) {
+      return '';
+    }
+  }
+
+  if (!res || !res.ok) return '';
   const data = (await res.json()) as {
     candidates?: Array<{
       content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
@@ -262,10 +279,6 @@ async function callGeminiChatEdge(params: {
   detectedLanguage: string;
   explicitLanguageSwitch?: string | null;
 }> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    params.model
-  )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
-
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const palette = formatEmotionPaletteForPrompt();
   const historyBlock =
@@ -293,22 +306,48 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({ text: params.textInput || 'Say a warm greeting as NOVA.' });
   }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: sysPrompt }] },
-      contents: [{ role: 'user', parts }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.75,
-      },
-    }),
-  });
+  const candidateModels = Array.from(new Set([params.model, FALLBACK_CHAT_MODEL]));
+  let res: Response | null = null;
+  let lastErrorText = '';
+  let lastStatus = 500;
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API error ${res.status}: ${errText.slice(0, 180)}`);
+  for (const candidate of candidateModels) {
+    const attemptEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      candidate
+    )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+
+    const attemptRes = await fetch(attemptEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sysPrompt }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          ...(candidate.startsWith('gemini-4-') || candidate.startsWith('gemini-3.5-')
+            ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+            : {}),
+        },
+      }),
+    });
+
+    if (attemptRes.ok) {
+      res = attemptRes;
+      break;
+    }
+
+    lastStatus = attemptRes.status;
+    lastErrorText = await attemptRes.text();
+    if (attemptRes.status !== 429 && attemptRes.status !== 503 && attemptRes.status !== 504) {
+      throw new Error(`Gemini API error ${lastStatus}: ${lastErrorText.slice(0, 180)}`);
+    }
+  }
+
+  if (!res || !res.ok) {
+    throw new Error(`Gemini API error ${lastStatus}: ${lastErrorText.slice(0, 180)}`);
   }
 
   const data = (await res.json()) as {
