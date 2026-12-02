@@ -1862,11 +1862,19 @@ export default function App() {
   const mode: NovaMode = resolveNovaMode(balance);
   const timeExhausted = mode === 'TEXT_ONLY';
 
-  const handlePaymentConfirmed = useCallback((nextBalance: BalanceState) => {
-    setBalance(nextBalance);
-    setStarsModalOpen(false);
-    setAutoCheckoutPackageId(null);
-  }, []);
+  const handlePaymentConfirmed = useCallback(
+    (nextBalance: BalanceState, nextHistory?: HistoryMessage[]) => {
+      setBalance(nextBalance);
+      if (Array.isArray(nextHistory)) {
+        setHistory(nextHistory);
+      } else {
+        void refreshHistoryFromServer();
+      }
+      setStarsModalOpen(false);
+      setAutoCheckoutPackageId(null);
+    },
+    [refreshHistoryFromServer]
+  );
 
   return (
     <main

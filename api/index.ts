@@ -49,9 +49,14 @@ export default async function handler(
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY,
       GEMINI_MODEL: process.env.GEMINI_MODEL,
       GEMINI_TTS_MODEL: process.env.GEMINI_TTS_MODEL,
-      SESSION_SECRET: process.env.SESSION_SECRET,
+      SESSION_SECRET: process.env.SESSION_SECRET || process.env.NOVA_SESSION_SECRET,
       TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+      TELE_BOT_TOKEN: process.env.TELE_BOT_TOKEN,
+      BOT_TOKEN: process.env.BOT_TOKEN,
       TELEGRAM_BOT_USERNAME: process.env.TELEGRAM_BOT_USERNAME,
+      TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET,
+      APP_URL: process.env.APP_URL,
+      WEBAPP_URL: process.env.WEBAPP_URL,
       runtimeName: 'vercel-serverless',
     });
 

@@ -1,0 +1,202 @@
+export interface BotTokenEnv {
+  TELEGRAM_BOT_TOKEN?: string;
+  TELE_BOT_TOKEN?: string;
+  BOT_TOKEN?: string;
+}
+
+export function resolveTelegramBotToken(env: BotTokenEnv): string {
+  return (
+    env.TELEGRAM_BOT_TOKEN?.trim() ||
+    env.TELE_BOT_TOKEN?.trim() ||
+    env.BOT_TOKEN?.trim() ||
+    ''
+  );
+}
+
+export function extractNumericTelegramUserId(
+  rawUserId?: string | number | null
+): string | null {
+  if (rawUserId === undefined || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('tg_')) {
+    const rest = trimmed.slice(3).trim();
+    if (/^\d+$/.test(rest)) return rest;
+  }
+  return null;
+}
+
+export function toCanonicalUserId(rawUserId?: string | number | null): string | null {
+  if (rawUserId === undefined || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
+  return trimmed;
+}
+
+export interface ParsedInvoicePayload {
+  orderId: string;
+  telegram_user_id: string | null;
+  minutes: number | null;
+  sig: string | null;
+}
+
+async function computePayloadHmacHex(
+  orderId: string,
+  telegramUserId: string,
+  minutes: number,
+  secret: string
+): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret || 'nova-stars-fallback'),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
+  );
+  const bytes = new Uint8Array(sigBuf);
+  let hex = '';
+  for (let i = 0; i < 6 && i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Builds a Telegram Stars invoice_payload strictly within Telegram Bot API's 128-byte limit,
+ * including `telegram_user_id`, `minutes`, `orderId`, and a short HMAC integrity tag.
+ */
+export async function buildSignedInvoicePayload(params: {
+  orderId: string;
+  userId: string;
+  minutes: number;
+  secret: string;
+}): Promise<string> {
+  const tgId = extractNumericTelegramUserId(params.userId) || params.userId;
+  const sig = await computePayloadHmacHex(
+    params.orderId,
+    tgId,
+    params.minutes,
+    params.secret
+  );
+  const encoder = new TextEncoder();
+
+  const fullObj = {
+    orderId: params.orderId,
+    telegram_user_id: tgId,
+    minutes: params.minutes,
+    sig,
+  };
+  const fullJson = JSON.stringify(fullObj);
+  if (encoder.encode(fullJson).length <= 128) {
+    return fullJson;
+  }
+
+  const noSigJson = JSON.stringify({
+    orderId: params.orderId,
+    telegram_user_id: tgId,
+    minutes: params.minutes,
+  });
+  if (encoder.encode(noSigJson).length <= 128) {
+    return noSigJson;
+  }
+
+  const compactJson = JSON.stringify({
+    orderId: params.orderId.slice(0, 14),
+    telegram_user_id: tgId.slice(0, 32),
+    minutes: params.minutes,
+  });
+  return compactJson.slice(0, 128);
+}
+
+export function parseInvoicePayload(rawPayload: string | null | undefined): ParsedInvoicePayload {
+  const raw = typeof rawPayload === 'string' ? rawPayload.trim() : '';
+  if (!raw) {
+    return { orderId: '', telegram_user_id: null, minutes: null, sig: null };
+  }
+
+  if (raw.startsWith('{')) {
+    try {
+      const obj = JSON.parse(raw) as {
+        orderId?: unknown;
+        o?: unknown;
+        telegram_user_id?: unknown;
+        userId?: unknown;
+        uid?: unknown;
+        minutes?: unknown;
+        m?: unknown;
+        sig?: unknown;
+      };
+      const orderId =
+        typeof obj.orderId === 'string'
+          ? obj.orderId.trim()
+          : typeof obj.o === 'string'
+            ? obj.o.trim()
+            : '';
+      const rawUid =
+        obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
+      const telegram_user_id =
+        rawUid !== null && rawUid !== undefined && String(rawUid).trim()
+          ? String(rawUid).trim()
+          : null;
+      const rawMinutes = obj.minutes ?? obj.m;
+      const parsedMinutes = Number(rawMinutes);
+      const minutes =
+        Number.isFinite(parsedMinutes) && parsedMinutes > 0
+          ? Math.trunc(parsedMinutes)
+          : null;
+      const sig = typeof obj.sig === 'string' && obj.sig.trim() ? obj.sig.trim() : null;
+      return { orderId, telegram_user_id, minutes, sig };
+    } catch {
+      // Fall through to plain-string orderId compatibility
+    }
+  }
+
+  return {
+    orderId: raw,
+    telegram_user_id: null,
+    minutes: null,
+    sig: null,
+  };
+}
+
+export async function verifyInvoicePayloadSignature(
+  parsed: ParsedInvoicePayload,
+  secret: string
+): Promise<boolean> {
+  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
+    return false;
+  }
+  const expected = await computePayloadHmacHex(
+    parsed.orderId,
+    parsed.telegram_user_id,
+    parsed.minutes,
+    secret
+  );
+  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
+}
+
+export function formatStarsPurchaseHistoryText(
+  minutes: number,
+  starsAmount: number,
+  orderId?: string | null
+): string {
+  const shortOrder = orderId ? ` · #${orderId.slice(-6)}` : '';
+  return `⭐ Telegram Stars: +${minutes} minutes credited (${starsAmount}★${shortOrder})`;
+}

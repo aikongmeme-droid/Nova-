@@ -930,6 +930,134 @@ function sanitizeUserMessage(text) {
   return { valid: true, cleanText };
 }
 
+// src/shared/telegramStars.ts
+function resolveTelegramBotToken(env) {
+  return env.TELEGRAM_BOT_TOKEN?.trim() || env.TELE_BOT_TOKEN?.trim() || env.BOT_TOKEN?.trim() || "";
+}
+function extractNumericTelegramUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("tg_")) {
+    const rest = trimmed.slice(3).trim();
+    if (/^\d+$/.test(rest)) return rest;
+  }
+  return null;
+}
+function toCanonicalUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
+  return trimmed;
+}
+async function computePayloadHmacHex(orderId, telegramUserId, minutes, secret) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret || "nova-stars-fallback"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
+  );
+  const bytes = new Uint8Array(sigBuf);
+  let hex = "";
+  for (let i = 0; i < 6 && i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+function timingSafeHexEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+async function buildSignedInvoicePayload(params) {
+  const tgId = extractNumericTelegramUserId(params.userId) || params.userId;
+  const sig = await computePayloadHmacHex(
+    params.orderId,
+    tgId,
+    params.minutes,
+    params.secret
+  );
+  const encoder = new TextEncoder();
+  const fullObj = {
+    orderId: params.orderId,
+    telegram_user_id: tgId,
+    minutes: params.minutes,
+    sig
+  };
+  const fullJson = JSON.stringify(fullObj);
+  if (encoder.encode(fullJson).length <= 128) {
+    return fullJson;
+  }
+  const noSigJson = JSON.stringify({
+    orderId: params.orderId,
+    telegram_user_id: tgId,
+    minutes: params.minutes
+  });
+  if (encoder.encode(noSigJson).length <= 128) {
+    return noSigJson;
+  }
+  const compactJson = JSON.stringify({
+    orderId: params.orderId.slice(0, 14),
+    telegram_user_id: tgId.slice(0, 32),
+    minutes: params.minutes
+  });
+  return compactJson.slice(0, 128);
+}
+function parseInvoicePayload(rawPayload) {
+  const raw = typeof rawPayload === "string" ? rawPayload.trim() : "";
+  if (!raw) {
+    return { orderId: "", telegram_user_id: null, minutes: null, sig: null };
+  }
+  if (raw.startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      const orderId = typeof obj.orderId === "string" ? obj.orderId.trim() : typeof obj.o === "string" ? obj.o.trim() : "";
+      const rawUid = obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
+      const telegram_user_id = rawUid !== null && rawUid !== void 0 && String(rawUid).trim() ? String(rawUid).trim() : null;
+      const rawMinutes = obj.minutes ?? obj.m;
+      const parsedMinutes = Number(rawMinutes);
+      const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.trunc(parsedMinutes) : null;
+      const sig = typeof obj.sig === "string" && obj.sig.trim() ? obj.sig.trim() : null;
+      return { orderId, telegram_user_id, minutes, sig };
+    } catch {
+    }
+  }
+  return {
+    orderId: raw,
+    telegram_user_id: null,
+    minutes: null,
+    sig: null
+  };
+}
+async function verifyInvoicePayloadSignature(parsed, secret) {
+  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
+    return false;
+  }
+  const expected = await computePayloadHmacHex(
+    parsed.orderId,
+    parsed.telegram_user_id,
+    parsed.minutes,
+    secret
+  );
+  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
+}
+function formatStarsPurchaseHistoryText(minutes, starsAmount, orderId) {
+  const shortOrder = orderId ? ` \xB7 #${orderId.slice(-6)}` : "";
+  return `\u2B50 Telegram Stars: +${minutes} minutes credited (${starsAmount}\u2605${shortOrder})`;
+}
+
 // server/db.ts
 import fs from "node:fs";
 import path from "node:path";
@@ -1832,13 +1960,40 @@ function getPaymentOrder(orderId) {
     paidAt: row.paid_at
   };
 }
+function getPaidOrdersForUser(userId, limit = 50) {
+  const rows = db.prepare(
+    `SELECT * FROM payment_orders
+       WHERE user_id = ? AND status = 'paid'
+       ORDER BY paid_at DESC, created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  }));
+}
 function creditPaidMinutesAtomic(params) {
-  const { orderId, telegramChargeId, paidStarsAmount, tzOffsetMinutes = 0 } = params;
+  const {
+    orderId,
+    telegramChargeId,
+    paidStarsAmount,
+    tzOffsetMinutes = 0,
+    fallbackOrder
+  } = params;
   const orderPre = getPaymentOrder(orderId);
-  if (!orderPre) {
+  const targetUserId = orderPre?.userId || fallbackOrder?.userId;
+  if (!targetUserId) {
     return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
   }
-  getOrRefreshUserBalance(orderPre.userId, tzOffsetMinutes);
+  getOrRefreshUserBalance(targetUserId, tzOffsetMinutes);
   db.exec("BEGIN IMMEDIATE");
   try {
     const existingCharge = db.prepare(`SELECT order_id FROM processed_charges WHERE telegram_charge_id = ?`).get(telegramChargeId);
@@ -1850,7 +2005,31 @@ function creditPaidMinutesAtomic(params) {
         order: getPaymentOrder(orderId) ?? void 0
       };
     }
-    const order = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
+    let order = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
+    const now = Date.now();
+    if (!order && fallbackOrder) {
+      db.prepare(
+        `INSERT INTO payment_orders (
+           order_id, user_id, usd_amount, minutes, seconds, stars_amount,
+           star_usd_rate, status, invoice_url, created_at
+         ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', NULL, ?)`
+      ).run(
+        orderId,
+        fallbackOrder.userId,
+        fallbackOrder.minutes,
+        fallbackOrder.seconds,
+        fallbackOrder.starsAmount,
+        now
+      );
+      order = {
+        order_id: orderId,
+        user_id: fallbackOrder.userId,
+        minutes: fallbackOrder.minutes,
+        seconds: fallbackOrder.seconds,
+        stars_amount: fallbackOrder.starsAmount,
+        status: "pending"
+      };
+    }
     if (!order) {
       db.exec("ROLLBACK");
       return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
@@ -1867,7 +2046,6 @@ function creditPaidMinutesAtomic(params) {
       db.exec("ROLLBACK");
       return { credited: false, alreadyProcessed: false, reason: "INSUFFICIENT_STARS_AMOUNT" };
     }
-    const now = Date.now();
     db.prepare(
       `INSERT INTO processed_charges (telegram_charge_id, order_id, user_id, processed_at)
        VALUES (?, ?, ?, ?)`
@@ -1882,6 +2060,16 @@ function creditPaidMinutesAtomic(params) {
        SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
        WHERE user_id = ?`
     ).run(order.seconds, now, order.user_id);
+    const historyText = formatStarsPurchaseHistoryText(
+      order.minutes,
+      paidStarsAmount,
+      orderId
+    );
+    const settingsRow = db.prepare(`SELECT locked_language FROM user_settings WHERE user_id = ?`).get(order.user_id);
+    db.prepare(
+      `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+       VALUES (?, 'assistant', ?, ?, 'joy', ?)`
+    ).run(order.user_id, historyText, settingsRow?.locked_language ?? "en-US", now);
     db.exec("COMMIT");
     return {
       credited: true,
@@ -1895,7 +2083,7 @@ function creditPaidMinutesAtomic(params) {
 }
 
 // server/auth.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
 var DATA_DIR2 = path2.resolve(process.cwd(), "data");
@@ -1915,16 +2103,16 @@ function loadOrCreateSecret() {
         return existing;
       }
     }
-    const generated = crypto.randomBytes(32).toString("hex");
+    const generated = crypto2.randomBytes(32).toString("hex");
     fs2.writeFileSync(SECRET_FILE, generated, { mode: 384 });
     return generated;
   } catch {
-    return crypto.randomBytes(32).toString("hex");
+    return crypto2.randomBytes(32).toString("hex");
   }
 }
 var SESSION_SECRET = loadOrCreateSecret();
 function signSessionToken(userId) {
-  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
+  const sig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
   return `${userId}.${sig}`;
 }
 function verifySessionToken(token) {
@@ -1936,13 +2124,13 @@ function verifySessionToken(token) {
   if (!userId || !/^[a-f0-9]{64}$/i.test(providedSig)) {
     return null;
   }
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
+  const expectedSig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
   const providedBuf = Buffer.from(providedSig.toLowerCase(), "utf8");
   const expectedBuf = Buffer.from(expectedSig.toLowerCase(), "utf8");
   if (providedBuf.length !== expectedBuf.length) {
     return null;
   }
-  return crypto.timingSafeEqual(providedBuf, expectedBuf) ? userId : null;
+  return crypto2.timingSafeEqual(providedBuf, expectedBuf) ? userId : null;
 }
 function isValidNewWebUserId(rawUserId) {
   if (!rawUserId || typeof rawUserId !== "string") return false;
@@ -1959,7 +2147,7 @@ function timingSafeEqualStrings(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  return crypto2.timingSafeEqual(bufA, bufB);
 }
 var lastTickTimestampByUser = /* @__PURE__ */ new Map();
 function clampElapsedTickSeconds(userId, requestedSeconds, nowMs = Date.now()) {
@@ -3602,9 +3790,12 @@ function buildEmotionTimeline(params) {
 }
 
 // server/payments.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
+function getBotToken() {
+  return resolveTelegramBotToken(process.env);
+}
 function getTelegramBotConfig() {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   const botUsername = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, "") || null;
   return {
     configured: Boolean(botToken),
@@ -3612,7 +3803,7 @@ function getTelegramBotConfig() {
   };
 }
 function verifyTelegramWebAppInitData(initData) {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   if (!botToken || !initData) {
     return { valid: false };
   }
@@ -3622,8 +3813,8 @@ function verifyTelegramWebAppInitData(initData) {
     if (!hash) return { valid: false };
     params.delete("hash");
     const dataCheckString = Array.from(params.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
-    const secretKey = crypto2.createHmac("sha256", "WebAppData").update(botToken).digest();
-    const expectedHash = crypto2.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+    const secretKey = crypto3.createHmac("sha256", "WebAppData").update(botToken).digest();
+    const expectedHash = crypto3.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
     if (hash !== expectedHash) {
       return { valid: false };
     }
@@ -3639,10 +3830,24 @@ function verifyTelegramWebAppInitData(initData) {
     return { valid: false };
   }
 }
+function resolvePackageFromInput(params) {
+  if (params.packageId) {
+    const byId = getStarPackage(params.packageId);
+    if (byId) return byId;
+  }
+  const mins = Number(params.minutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    return STAR_PACKAGES.find((p) => p.minutes === Math.trunc(mins)) ?? null;
+  }
+  return null;
+}
 async function createTelegramStarsInvoice(params) {
-  const pkg = getStarPackage(params.packageId);
+  const pkg = resolvePackageFromInput({
+    packageId: params.packageId,
+    minutes: params.minutes
+  });
   const { configured, botUsername } = getTelegramBotConfig();
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   if (!pkg) {
     return {
       ok: false,
@@ -3658,17 +3863,24 @@ async function createTelegramStarsInvoice(params) {
       configured: false,
       selectedPackage: pkg,
       botUsername,
-      error: "TELEGRAM_BOT_TOKEN is not configured on the server. Connect your Telegram Bot to issue live XTR Stars invoices."
+      error: "TELEGRAM_BOT_TOKEN (or TELE_BOT_TOKEN / BOT_TOKEN) is not configured on the server."
     };
   }
-  const orderId = `nova_${crypto2.randomBytes(12).toString("hex")}`;
+  const canonicalUserId = toCanonicalUserId(params.userId) || params.userId;
+  const orderId = `n_${crypto3.randomBytes(6).toString("hex")}`;
   const order = createPaymentOrder({
     orderId,
-    userId: params.userId,
+    userId: canonicalUserId,
     minutes: pkg.minutes,
     seconds: pkg.seconds,
     starsAmount: pkg.stars,
     invoiceUrl: null
+  });
+  const payload = await buildSignedInvoicePayload({
+    orderId,
+    userId: canonicalUserId,
+    minutes: pkg.minutes,
+    secret: botToken
   });
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
     method: "POST",
@@ -3676,7 +3888,7 @@ async function createTelegramStarsInvoice(params) {
     body: JSON.stringify({
       title: `NOVA AI \u2014 ${pkg.minutes} Minutes`,
       description: `${pkg.minutes} voice conversation minutes with NOVA (${pkg.stars} Telegram Stars)`,
-      payload: orderId,
+      payload,
       provider_token: "",
       currency: "XTR",
       prices: [
@@ -3705,6 +3917,8 @@ async function createTelegramStarsInvoice(params) {
     configured: true,
     selectedPackage: pkg,
     order: updatedOrder,
+    invoiceUrl: tgData.result,
+    invoice_link: tgData.result,
     botUsername
   };
 }
@@ -3716,7 +3930,7 @@ async function verifyOrderViaTelegramApi(orderId, tzOffsetMinutes = 0) {
   if (order.status === "paid") {
     return { paid: true, order, alreadyProcessed: true };
   }
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   if (!botToken) {
     return {
       paid: false,
@@ -3730,9 +3944,10 @@ async function verifyOrderViaTelegramApi(orderId, tzOffsetMinutes = 0) {
     );
     const data = await resp.json();
     if (data.ok && data.result?.transactions) {
-      const match = data.result.transactions.find(
-        (tx) => tx.source?.invoice_payload === orderId && tx.amount >= order.starsAmount
-      );
+      const match = data.result.transactions.find((tx) => {
+        const parsed = parseInvoicePayload(tx.source?.invoice_payload);
+        return parsed.orderId === orderId && tx.amount >= order.starsAmount;
+      });
       if (match) {
         const result = creditPaidMinutesAtomic({
           orderId,
@@ -3756,12 +3971,15 @@ async function verifyOrderViaTelegramApi(orderId, tzOffsetMinutes = 0) {
   }
   return { paid: false, order };
 }
-async function processTelegramWebhookUpdate(update) {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+async function processTelegramWebhookUpdate(update, options) {
+  const botToken = getBotToken();
   if (update.pre_checkout_query) {
     const q = update.pre_checkout_query;
-    const order = getPaymentOrder(q.invoice_payload);
-    const isValid = Boolean(order) && order.status === "pending" && q.currency === "XTR" && q.total_amount >= order.starsAmount;
+    const parsed = parseInvoicePayload(q.invoice_payload);
+    const order = parsed.orderId ? getPaymentOrder(parsed.orderId) : null;
+    const pkgFromPayload = resolvePackageFromInput({ minutes: parsed.minutes });
+    const sigValid = botToken ? await verifyInvoicePayloadSignature(parsed, botToken) : false;
+    const isValid = q.currency === "XTR" && (Boolean(order) && order.status === "pending" && q.total_amount >= order.starsAmount || sigValid && Boolean(pkgFromPayload) && q.total_amount >= pkgFromPayload.stars);
     if (botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
         method: "POST",
@@ -3780,15 +3998,67 @@ async function processTelegramWebhookUpdate(update) {
     if (payment.currency !== "XTR") {
       return { handled: false };
     }
+    const parsed = parseInvoicePayload(payment.invoice_payload);
+    const resolvedOrderId = parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+    const existingOrder = getPaymentOrder(resolvedOrderId);
+    let fallbackOrder;
+    if (!existingOrder) {
+      const pkg = resolvePackageFromInput({ minutes: parsed.minutes });
+      const sigOk = botToken ? await verifyInvoicePayloadSignature(parsed, botToken) : false;
+      const fromUserId = update.message.from?.id ? `tg_${update.message.from.id}` : null;
+      const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
+      const targetUserId = payloadUserId || fromUserId;
+      const hasValidSignature = botToken ? sigOk : false;
+      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidSignature) {
+        fallbackOrder = {
+          userId: targetUserId,
+          minutes: pkg.minutes,
+          seconds: pkg.seconds,
+          starsAmount: pkg.stars
+        };
+      }
+    }
     const result = creditPaidMinutesAtomic({
-      orderId: payment.invoice_payload,
+      orderId: resolvedOrderId,
       telegramChargeId: payment.telegram_payment_charge_id,
-      paidStarsAmount: payment.total_amount
+      paidStarsAmount: payment.total_amount,
+      fallbackOrder
     });
     return {
       handled: true,
       action: result.credited ? "credited" : result.alreadyProcessed ? "duplicate_ignored" : result.reason
     };
+  }
+  const text = update.message?.text?.trim() || "";
+  if (text.startsWith("/start") && update.message?.chat?.id) {
+    const fromId = update.message.from?.id;
+    if (fromId) {
+      getOrRefreshUserBalance(`tg_${fromId}`, 0);
+    }
+    const envUrl = process.env.WEBAPP_URL?.trim() || process.env.APP_URL?.trim() || "";
+    const candidateUrl = envUrl && envUrl.startsWith("https://") ? envUrl : options?.webAppUrl && options.webAppUrl.startsWith("https://") ? options.webAppUrl : "";
+    if (botToken) {
+      const replyMarkup = candidateUrl ? {
+        inline_keyboard: [
+          [
+            {
+              text: "Open NOVA AI",
+              web_app: { url: candidateUrl }
+            }
+          ]
+        ]
+      } : void 0;
+      await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: update.message.chat.id,
+          text: candidateUrl ? "Welcome to NOVA AI! Tap the button below to launch your voice companion Mini App." : "Welcome to NOVA AI! Configure WEBAPP_URL or APP_URL with HTTPS to attach the Mini App button.",
+          ...replyMarkup ? { reply_markup: replyMarkup } : {}
+        })
+      });
+    }
+    return { handled: true, action: "start_sent" };
   }
   return { handled: false };
 }
@@ -5145,7 +5415,7 @@ async function startServer() {
     res.json({
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
+      telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length
     });
   });
@@ -5373,17 +5643,19 @@ async function startServer() {
       telegramBotUsername
     });
   });
-  app.post("/api/payments/create-invoice", async (req, res) => {
+  const handleCreateInvoice = async (req, res) => {
     try {
       const userId = authenticateExistingRequest(req);
       if (!userId) {
         res.status(401).json({ ok: false, error: "Unauthorized session" });
         return;
       }
-      const { packageId = "pack_50" } = req.body ?? {};
+      const { packageId, minutes } = req.body ?? {};
+      const resolvedPkgId = typeof packageId === "string" && packageId.trim() ? packageId.trim() : minutes !== void 0 ? void 0 : "pack_50";
       const result = await createTelegramStarsInvoice({
         userId,
-        packageId: String(packageId)
+        packageId: resolvedPkgId,
+        minutes: minutes !== void 0 ? Number(minutes) : void 0
       });
       if (result.invalidPackage) {
         res.status(400).json(result);
@@ -5404,7 +5676,9 @@ async function startServer() {
         error: err instanceof Error ? err.message : "Failed to create Stars invoice"
       });
     }
-  });
+  };
+  app.post("/api/create-invoice", handleCreateInvoice);
+  app.post("/api/payments/create-invoice", handleCreateInvoice);
   app.get("/api/payments/status/:orderId", (req, res) => {
     const userId = authenticateExistingRequest(req);
     if (!userId) {
@@ -5422,7 +5696,9 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    res.json({ order, balance });
+    const history = getRecentMessages(order.userId, 500);
+    const operations = getPaidOrdersForUser(order.userId, 50);
+    res.json({ order, balance, history, operations });
   });
   app.post("/api/payments/verify", async (req, res) => {
     try {
@@ -5450,7 +5726,9 @@ async function startServer() {
         Number(tzOffsetMinutes) || 0
       );
       const balance = result.order ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0) : null;
-      res.json({ ...result, balance });
+      const history = result.order ? getRecentMessages(result.order.userId, 500) : void 0;
+      const operations = result.order ? getPaidOrdersForUser(result.order.userId, 50) : void 0;
+      res.json({ ...result, balance, history, operations });
     } catch (err) {
       res.status(500).json({
         paid: false,
@@ -5458,28 +5736,27 @@ async function startServer() {
       });
     }
   });
-  app.post("/api/telegram/webhook", async (req, res) => {
+  const handleTelegramWebhook = async (req, res) => {
     const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-    if (!expectedSecret) {
-      res.status(503).json({
-        ok: false,
-        error: "TELEGRAM_WEBHOOK_SECRET is not configured on the server"
-      });
-      return;
+    if (expectedSecret) {
+      const incomingSecret = typeof req.headers["x-telegram-bot-api-secret-token"] === "string" ? req.headers["x-telegram-bot-api-secret-token"] : "";
+      if (!timingSafeEqualStrings(incomingSecret, expectedSecret)) {
+        res.status(401).json({ ok: false, error: "Invalid webhook secret" });
+        return;
+      }
     }
-    const incomingSecret = typeof req.headers["x-telegram-bot-api-secret-token"] === "string" ? req.headers["x-telegram-bot-api-secret-token"] : "";
-    if (!timingSafeEqualStrings(incomingSecret, expectedSecret)) {
-      res.status(401).json({ ok: false, error: "Invalid webhook secret" });
-      return;
-    }
+    const host = (typeof req.headers["x-forwarded-host"] === "string" ? req.headers["x-forwarded-host"].split(",")[0].trim() : req.headers.host) || "";
+    const webAppUrl = host && !host.startsWith("localhost") && !host.startsWith("127.0.0.1") ? `https://${host}` : null;
     try {
-      const result = await processTelegramWebhookUpdate(req.body);
+      const result = await processTelegramWebhookUpdate(req.body ?? {}, { webAppUrl });
       res.json({ ok: true, ...result });
     } catch (err) {
       console.error("Telegram webhook error:", err);
       res.status(500).json({ ok: false });
     }
-  });
+  };
+  app.post("/api/telegram-webhook", handleTelegramWebhook);
+  app.post("/api/telegram/webhook", handleTelegramWebhook);
   app.get("/download/index.html", (req, res) => {
     const singleFilePath = path3.resolve(process.cwd(), "dist", "singlefile", "index.html");
     if (!fs3.existsSync(singleFilePath)) {

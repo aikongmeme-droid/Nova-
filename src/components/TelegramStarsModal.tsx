@@ -13,11 +13,21 @@ interface TelegramStarsModalProps {
   telegramBotUsername: string | null;
   autoCheckoutPackageId: StarPackageId | null;
   onClose: () => void;
-  onPaymentConfirmed: (balance: {
-    freeSecondsRemaining: number;
-    paidSecondsRemaining: number;
-    totalSecondsRemaining: number;
-  }) => void;
+  onPaymentConfirmed: (
+    balance: {
+      freeSecondsRemaining: number;
+      paidSecondsRemaining: number;
+      totalSecondsRemaining: number;
+    },
+    history?: Array<{
+      id: number;
+      role: 'user' | 'assistant';
+      content: string;
+      language?: string | null;
+      emotion?: string | null;
+      createdAt: number;
+    }>
+  ) => void;
 }
 
 export function TelegramStarsModal({
@@ -61,7 +71,7 @@ export function TelegramStarsModal({
         if (data.paid && data.balance) {
           setPaidSuccess(true);
           setCreditedMinutes(data.order?.minutes ?? expectedMinutes);
-          onPaymentConfirmed(data.balance);
+          onPaymentConfirmed(data.balance, data.history);
         } else {
           setErrorMsg(
             data.error ||
@@ -99,13 +109,18 @@ export function TelegramStarsModal({
 
       setLoadingPackageId(pkg.id);
       try {
-        const res = await fetch('/api/payments/create-invoice', {
+        const res = await fetch('/api/create-invoice', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          body: JSON.stringify({ userId, tgInitData, packageId: pkg.id }),
+          body: JSON.stringify({
+            userId,
+            tgInitData,
+            packageId: pkg.id,
+            minutes: pkg.minutes,
+          }),
         });
         const data = await res.json();
 
@@ -186,7 +201,7 @@ export function TelegramStarsModal({
         if (data.order?.status === 'paid' && data.balance) {
           setPaidSuccess(true);
           setCreditedMinutes(data.order.minutes ?? selectedPackage.minutes);
-          onPaymentConfirmed(data.balance);
+          onPaymentConfirmed(data.balance, data.history);
         }
       } catch {
         // ignore transient poll error

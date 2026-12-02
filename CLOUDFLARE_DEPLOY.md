@@ -26,15 +26,20 @@
    ```bash
    npm run build:cf
    ```
-5. Добавьте секретный ключ Gemini API в Cloudflare Workers:
+5. Добавьте секретные ключи в Cloudflare Workers:
    ```bash
    npx wrangler secret put GEMINI_API_KEY
+   npx wrangler secret put TELEGRAM_BOT_TOKEN
+   npx wrangler secret put SESSION_SECRET
    ```
-   *(Опционально для Telegram Mini App: `npx wrangler secret put TELEGRAM_BOT_TOKEN` и `npx wrangler secret put SESSION_SECRET`)*
-6. Задеплойте Worker и статику (`./dist` + все 72 `.mp4` видео):
+   *(Поддерживаются также резервные имена токена: `TELE_BOT_TOKEN` и `BOT_TOKEN`.)*
+6. (Для постоянного хранения баланса минут и истории в Cloudflare) привяжите KV Namespace с именем переменной **`NOVA_KV`** в Cloudflare Dashboard -> **Workers & Pages -> Settings -> Bindings** (если `NOVA_KV` ещё не привязан, Worker работает с безопасным in-memory fallback без падений).
+7. Задеплойте Worker и статику (`./dist` + все 72 `.mp4` видео):
    ```bash
    npx wrangler deploy
    ```
+8. Настройте Telegram Webhook на URL:
+   `https://<ваш-домен>/api/telegram-webhook`
 
 ---
 
@@ -43,4 +48,5 @@
 - **Framework preset**: `None` (отключить автоопределение, не Hydrogen)
 - **Build command**: `npm run build:cf`
 - **Deploy command**: `npx wrangler deploy`
-- **Variables and Secrets**: добавьте Secret `GEMINI_API_KEY`
+- **Variables and Secrets**: `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN` (или `TELE_BOT_TOKEN` / `BOT_TOKEN`)
+- **KV Namespace Binding**: имя переменной `NOVA_KV`

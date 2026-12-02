@@ -1,17 +1,29 @@
 import crypto from 'node:crypto';
-import { getStarPackage, type StarPackage } from '../src/shared/billing';
+import { getStarPackage, STAR_PACKAGES, type StarPackage } from '../src/shared/billing';
+import {
+  buildSignedInvoicePayload,
+  parseInvoicePayload,
+  resolveTelegramBotToken,
+  toCanonicalUserId,
+  verifyInvoicePayloadSignature,
+} from '../src/shared/telegramStars';
 import {
   createPaymentOrder,
   creditPaidMinutesAtomic,
+  getOrRefreshUserBalance,
   getPaymentOrder,
   updatePaymentOrderInvoiceUrl,
 } from './db';
+
+export function getBotToken(): string {
+  return resolveTelegramBotToken(process.env);
+}
 
 export function getTelegramBotConfig(): {
   configured: boolean;
   botUsername: string | null;
 } {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   const botUsername =
     process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || null;
   return {
@@ -23,7 +35,7 @@ export function getTelegramBotConfig(): {
 export function verifyTelegramWebAppInitData(
   initData: string
 ): { valid: boolean; telegramUserId?: string } {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   if (!botToken || !initData) {
     return { valid: false };
   }
@@ -65,21 +77,42 @@ export function verifyTelegramWebAppInitData(
   }
 }
 
+export function resolvePackageFromInput(params: {
+  packageId?: string | null;
+  minutes?: number | string | null;
+}): StarPackage | null {
+  if (params.packageId) {
+    const byId = getStarPackage(params.packageId);
+    if (byId) return byId;
+  }
+  const mins = Number(params.minutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    return STAR_PACKAGES.find((p) => p.minutes === Math.trunc(mins)) ?? null;
+  }
+  return null;
+}
+
 export async function createTelegramStarsInvoice(params: {
   userId: string;
-  packageId: string;
+  packageId?: string;
+  minutes?: number;
 }): Promise<{
   ok: boolean;
   configured: boolean;
   invalidPackage?: boolean;
   selectedPackage?: StarPackage;
   order?: ReturnType<typeof createPaymentOrder>;
+  invoiceUrl?: string;
+  invoice_link?: string;
   botUsername: string | null;
   error?: string;
 }> {
-  const pkg = getStarPackage(params.packageId);
+  const pkg = resolvePackageFromInput({
+    packageId: params.packageId,
+    minutes: params.minutes,
+  });
   const { configured, botUsername } = getTelegramBotConfig();
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
 
   if (!pkg) {
     return {
@@ -98,18 +131,26 @@ export async function createTelegramStarsInvoice(params: {
       selectedPackage: pkg,
       botUsername,
       error:
-        'TELEGRAM_BOT_TOKEN is not configured on the server. Connect your Telegram Bot to issue live XTR Stars invoices.',
+        'TELEGRAM_BOT_TOKEN (or TELE_BOT_TOKEN / BOT_TOKEN) is not configured on the server.',
     };
   }
 
-  const orderId = `nova_${crypto.randomBytes(12).toString('hex')}`;
+  const canonicalUserId = toCanonicalUserId(params.userId) || params.userId;
+  const orderId = `n_${crypto.randomBytes(6).toString('hex')}`;
   const order = createPaymentOrder({
     orderId,
-    userId: params.userId,
+    userId: canonicalUserId,
     minutes: pkg.minutes,
     seconds: pkg.seconds,
     starsAmount: pkg.stars,
     invoiceUrl: null,
+  });
+
+  const payload = await buildSignedInvoicePayload({
+    orderId,
+    userId: canonicalUserId,
+    minutes: pkg.minutes,
+    secret: botToken,
   });
 
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
@@ -118,7 +159,7 @@ export async function createTelegramStarsInvoice(params: {
     body: JSON.stringify({
       title: `NOVA AI — ${pkg.minutes} Minutes`,
       description: `${pkg.minutes} voice conversation minutes with NOVA (${pkg.stars} Telegram Stars)`,
-      payload: orderId,
+      payload,
       provider_token: '',
       currency: 'XTR',
       prices: [
@@ -155,6 +196,8 @@ export async function createTelegramStarsInvoice(params: {
     configured: true,
     selectedPackage: pkg,
     order: updatedOrder,
+    invoiceUrl: tgData.result,
+    invoice_link: tgData.result,
     botUsername,
   };
 }
@@ -176,7 +219,7 @@ export async function verifyOrderViaTelegramApi(
     return { paid: true, order, alreadyProcessed: true };
   }
 
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = getBotToken();
   if (!botToken) {
     return {
       paid: false,
@@ -185,7 +228,6 @@ export async function verifyOrderViaTelegramApi(
     };
   }
 
-  // Fallback direct verification via Bot API getStarTransactions in case webhook was not delivered
   try {
     const resp = await fetch(
       `https://api.telegram.org/bot${botToken}/getStarTransactions?limit=100`
@@ -205,10 +247,10 @@ export async function verifyOrderViaTelegramApi(
     };
 
     if (data.ok && data.result?.transactions) {
-      const match = data.result.transactions.find(
-        (tx) =>
-          tx.source?.invoice_payload === orderId && tx.amount >= order.starsAmount
-      );
+      const match = data.result.transactions.find((tx) => {
+        const parsed = parseInvoicePayload(tx.source?.invoice_payload);
+        return parsed.orderId === orderId && tx.amount >= order.starsAmount;
+      });
       if (match) {
         const result = creditPaidMinutesAtomic({
           orderId,
@@ -234,14 +276,19 @@ export async function verifyOrderViaTelegramApi(
   return { paid: false, order };
 }
 
-export async function processTelegramWebhookUpdate(update: {
+export interface TelegramWebhookUpdate {
   pre_checkout_query?: {
     id: string;
+    from?: { id?: number; first_name?: string; username?: string };
     currency: string;
     total_amount: number;
     invoice_payload: string;
   };
   message?: {
+    message_id?: number;
+    from?: { id?: number; first_name?: string; username?: string };
+    chat?: { id?: number | string };
+    text?: string;
     successful_payment?: {
       currency: string;
       total_amount: number;
@@ -249,17 +296,31 @@ export async function processTelegramWebhookUpdate(update: {
       telegram_payment_charge_id: string;
     };
   };
-}): Promise<{ handled: boolean; action?: string }> {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+}
+
+export async function processTelegramWebhookUpdate(
+  update: TelegramWebhookUpdate,
+  options?: { webAppUrl?: string | null }
+): Promise<{ handled: boolean; action?: string }> {
+  const botToken = getBotToken();
 
   if (update.pre_checkout_query) {
     const q = update.pre_checkout_query;
-    const order = getPaymentOrder(q.invoice_payload);
+    const parsed = parseInvoicePayload(q.invoice_payload);
+    const order = parsed.orderId ? getPaymentOrder(parsed.orderId) : null;
+    const pkgFromPayload = resolvePackageFromInput({ minutes: parsed.minutes });
+    const sigValid = botToken
+      ? await verifyInvoicePayloadSignature(parsed, botToken)
+      : false;
+
     const isValid =
-      Boolean(order) &&
-      order!.status === 'pending' &&
       q.currency === 'XTR' &&
-      q.total_amount >= order!.starsAmount;
+      ((Boolean(order) &&
+        order!.status === 'pending' &&
+        q.total_amount >= order!.starsAmount) ||
+        (sigValid &&
+          Boolean(pkgFromPayload) &&
+          q.total_amount >= pkgFromPayload!.stars));
 
     if (botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
@@ -282,10 +343,43 @@ export async function processTelegramWebhookUpdate(update: {
     if (payment.currency !== 'XTR') {
       return { handled: false };
     }
+
+    const parsed = parseInvoicePayload(payment.invoice_payload);
+    const resolvedOrderId =
+      parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+    const existingOrder = getPaymentOrder(resolvedOrderId);
+
+    let fallbackOrder:
+      | { userId: string; minutes: number; seconds: number; starsAmount: number }
+      | undefined;
+
+    if (!existingOrder) {
+      const pkg = resolvePackageFromInput({ minutes: parsed.minutes });
+      const sigOk = botToken
+        ? await verifyInvoicePayloadSignature(parsed, botToken)
+        : false;
+      const fromUserId = update.message.from?.id
+        ? `tg_${update.message.from.id}`
+        : null;
+      const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
+      const targetUserId = payloadUserId || fromUserId;
+
+      const hasValidSignature = botToken ? sigOk : false;
+      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidSignature) {
+        fallbackOrder = {
+          userId: targetUserId,
+          minutes: pkg.minutes,
+          seconds: pkg.seconds,
+          starsAmount: pkg.stars,
+        };
+      }
+    }
+
     const result = creditPaidMinutesAtomic({
-      orderId: payment.invoice_payload,
+      orderId: resolvedOrderId,
       telegramChargeId: payment.telegram_payment_charge_id,
       paidStarsAmount: payment.total_amount,
+      fallbackOrder,
     });
     return {
       handled: true,
@@ -295,6 +389,52 @@ export async function processTelegramWebhookUpdate(update: {
           ? 'duplicate_ignored'
           : result.reason,
     };
+  }
+
+  const text = update.message?.text?.trim() || '';
+  if (text.startsWith('/start') && update.message?.chat?.id) {
+    const fromId = update.message.from?.id;
+    if (fromId) {
+      getOrRefreshUserBalance(`tg_${fromId}`, 0);
+    }
+
+    const envUrl =
+      process.env.WEBAPP_URL?.trim() || process.env.APP_URL?.trim() || '';
+    const candidateUrl =
+      envUrl && envUrl.startsWith('https://')
+        ? envUrl
+        : options?.webAppUrl && options.webAppUrl.startsWith('https://')
+          ? options.webAppUrl
+          : '';
+
+    if (botToken) {
+      const replyMarkup = candidateUrl
+        ? {
+            inline_keyboard: [
+              [
+                {
+                  text: 'Open NOVA AI',
+                  web_app: { url: candidateUrl },
+                },
+              ],
+            ],
+          }
+        : undefined;
+
+      await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: update.message.chat.id,
+          text: candidateUrl
+            ? 'Welcome to NOVA AI! Tap the button below to launch your voice companion Mini App.'
+            : 'Welcome to NOVA AI! Configure WEBAPP_URL or APP_URL with HTTPS to attach the Mini App button.',
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        }),
+      });
+    }
+
+    return { handled: true, action: 'start_sent' };
   }
 
   return { handled: false };

@@ -8,6 +8,7 @@ import {
   getLocalDateKey,
   refreshDailyAllowance,
 } from '../src/shared/billing';
+import { formatStarsPurchaseHistoryText } from '../src/shared/telegramStars';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type PersonalityArchetypeId,
@@ -498,25 +499,72 @@ export function getPaymentOrder(orderId: string): PaymentOrder | null {
   };
 }
 
+export function getPaidOrdersForUser(userId: string, limit = 50): PaymentOrder[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM payment_orders
+       WHERE user_id = ? AND status = 'paid'
+       ORDER BY paid_at DESC, created_at DESC
+       LIMIT ?`
+    )
+    .all(userId, limit) as Array<{
+    order_id: string;
+    user_id: string;
+    minutes: number;
+    seconds: number;
+    stars_amount: number;
+    status: 'pending' | 'paid' | 'failed';
+    invoice_url: string | null;
+    telegram_charge_id: string | null;
+    created_at: number;
+    paid_at: number | null;
+  }>;
+
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at,
+  }));
+}
+
 export function creditPaidMinutesAtomic(params: {
   orderId: string;
   telegramChargeId: string;
   paidStarsAmount: number;
   tzOffsetMinutes?: number;
+  fallbackOrder?: {
+    userId: string;
+    minutes: number;
+    seconds: number;
+    starsAmount: number;
+  };
 }): {
   credited: boolean;
   alreadyProcessed: boolean;
   reason?: string;
   order?: PaymentOrder;
 } {
-  const { orderId, telegramChargeId, paidStarsAmount, tzOffsetMinutes = 0 } = params;
+  const {
+    orderId,
+    telegramChargeId,
+    paidStarsAmount,
+    tzOffsetMinutes = 0,
+    fallbackOrder,
+  } = params;
 
-  // Ensure balance row exists before transaction
   const orderPre = getPaymentOrder(orderId);
-  if (!orderPre) {
+  const targetUserId = orderPre?.userId || fallbackOrder?.userId;
+  if (!targetUserId) {
     return { credited: false, alreadyProcessed: false, reason: 'ORDER_NOT_FOUND' };
   }
-  getOrRefreshUserBalance(orderPre.userId, tzOffsetMinutes);
+  getOrRefreshUserBalance(targetUserId, tzOffsetMinutes);
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -533,17 +581,43 @@ export function creditPaidMinutesAtomic(params: {
       };
     }
 
-    const order = db
+    let order = db
       .prepare(`SELECT * FROM payment_orders WHERE order_id = ?`)
       .get(orderId) as
       | {
           order_id: string;
           user_id: string;
+          minutes: number;
           seconds: number;
           stars_amount: number;
           status: string;
         }
       | undefined;
+
+    const now = Date.now();
+    if (!order && fallbackOrder) {
+      db.prepare(
+        `INSERT INTO payment_orders (
+           order_id, user_id, usd_amount, minutes, seconds, stars_amount,
+           star_usd_rate, status, invoice_url, created_at
+         ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', NULL, ?)`
+      ).run(
+        orderId,
+        fallbackOrder.userId,
+        fallbackOrder.minutes,
+        fallbackOrder.seconds,
+        fallbackOrder.starsAmount,
+        now
+      );
+      order = {
+        order_id: orderId,
+        user_id: fallbackOrder.userId,
+        minutes: fallbackOrder.minutes,
+        seconds: fallbackOrder.seconds,
+        stars_amount: fallbackOrder.starsAmount,
+        status: 'pending',
+      };
+    }
 
     if (!order) {
       db.exec('ROLLBACK');
@@ -564,7 +638,6 @@ export function creditPaidMinutesAtomic(params: {
       return { credited: false, alreadyProcessed: false, reason: 'INSUFFICIENT_STARS_AMOUNT' };
     }
 
-    const now = Date.now();
     db.prepare(
       `INSERT INTO processed_charges (telegram_charge_id, order_id, user_id, processed_at)
        VALUES (?, ?, ?, ?)`
@@ -581,6 +654,20 @@ export function creditPaidMinutesAtomic(params: {
        SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
        WHERE user_id = ?`
     ).run(order.seconds, now, order.user_id);
+
+    const historyText = formatStarsPurchaseHistoryText(
+      order.minutes,
+      paidStarsAmount,
+      orderId
+    );
+    const settingsRow = db
+      .prepare(`SELECT locked_language FROM user_settings WHERE user_id = ?`)
+      .get(order.user_id) as { locked_language: string | null } | undefined;
+
+    db.prepare(
+      `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+       VALUES (?, 'assistant', ?, ?, 'joy', ?)`
+    ).run(order.user_id, historyText, settingsRow?.locked_language ?? 'en-US', now);
 
     db.exec('COMMIT');
 

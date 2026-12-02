@@ -6,10 +6,12 @@ import express from 'express';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { NOVA_EMOTION_CATALOG } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
+import { resolveTelegramBotToken } from './src/shared/telegramStars';
 import {
   applyUsageTick,
   clearUserHistoryAndMemory,
   getOrRefreshUserBalance,
+  getPaidOrdersForUser,
   getPaymentOrder,
   getRecentMessages,
   getUserMemories,
@@ -123,7 +125,7 @@ async function startServer() {
     res.json({
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
+      telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
   });
@@ -388,17 +390,24 @@ async function startServer() {
     });
   });
 
-  app.post('/api/payments/create-invoice', async (req, res) => {
+  const handleCreateInvoice = async (req: express.Request, res: express.Response) => {
     try {
       const userId = authenticateExistingRequest(req);
       if (!userId) {
         res.status(401).json({ ok: false, error: 'Unauthorized session' });
         return;
       }
-      const { packageId = 'pack_50' } = req.body ?? {};
+      const { packageId, minutes } = req.body ?? {};
+      const resolvedPkgId =
+        typeof packageId === 'string' && packageId.trim()
+          ? packageId.trim()
+          : minutes !== undefined
+            ? undefined
+            : 'pack_50';
       const result = await createTelegramStarsInvoice({
         userId,
-        packageId: String(packageId),
+        packageId: resolvedPkgId,
+        minutes: minutes !== undefined ? Number(minutes) : undefined,
       });
 
       if (result.invalidPackage) {
@@ -420,7 +429,10 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Failed to create Stars invoice',
       });
     }
-  });
+  };
+
+  app.post('/api/create-invoice', handleCreateInvoice);
+  app.post('/api/payments/create-invoice', handleCreateInvoice);
 
   app.get('/api/payments/status/:orderId', (req, res) => {
     const userId = authenticateExistingRequest(req);
@@ -439,7 +451,9 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    res.json({ order, balance });
+    const history = getRecentMessages(order.userId, 500);
+    const operations = getPaidOrdersForUser(order.userId, 50);
+    res.json({ order, balance, history, operations });
   });
 
   app.post('/api/payments/verify', async (req, res) => {
@@ -471,7 +485,9 @@ async function startServer() {
       const balance = result.order
         ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0)
         : null;
-      res.json({ ...result, balance });
+      const history = result.order ? getRecentMessages(result.order.userId, 500) : undefined;
+      const operations = result.order ? getPaidOrdersForUser(result.order.userId, 50) : undefined;
+      res.json({ ...result, balance, history, operations });
     } catch (err) {
       res.status(500).json({
         paid: false,
@@ -480,33 +496,39 @@ async function startServer() {
     }
   });
 
-  app.post('/api/telegram/webhook', async (req, res) => {
+  const handleTelegramWebhook = async (req: express.Request, res: express.Response) => {
     const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-    if (!expectedSecret) {
-      res.status(503).json({
-        ok: false,
-        error: 'TELEGRAM_WEBHOOK_SECRET is not configured on the server',
-      });
-      return;
+    if (expectedSecret) {
+      const incomingSecret =
+        typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
+          ? req.headers['x-telegram-bot-api-secret-token']
+          : '';
+      if (!timingSafeEqualStrings(incomingSecret, expectedSecret)) {
+        res.status(401).json({ ok: false, error: 'Invalid webhook secret' });
+        return;
+      }
     }
 
-    const incomingSecret =
-      typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
-        ? req.headers['x-telegram-bot-api-secret-token']
-        : '';
-    if (!timingSafeEqualStrings(incomingSecret, expectedSecret)) {
-      res.status(401).json({ ok: false, error: 'Invalid webhook secret' });
-      return;
-    }
+    const host =
+      (typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : req.headers.host) || '';
+    const webAppUrl =
+      host && !host.startsWith('localhost') && !host.startsWith('127.0.0.1')
+        ? `https://${host}`
+        : null;
 
     try {
-      const result = await processTelegramWebhookUpdate(req.body);
+      const result = await processTelegramWebhookUpdate(req.body ?? {}, { webAppUrl });
       res.json({ ok: true, ...result });
     } catch (err) {
       console.error('Telegram webhook error:', err);
       res.status(500).json({ ok: false });
     }
-  });
+  };
+
+  app.post('/api/telegram-webhook', handleTelegramWebhook);
+  app.post('/api/telegram/webhook', handleTelegramWebhook);
 
   // Download endpoints for compiled single-file HTML, full source code bundle, and screen design screenshots
   app.get('/download/index.html', (req, res) => {
