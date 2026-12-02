@@ -1023,6 +1023,14 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
     let activeLockedLanguage: string | null = getUserSettings(userId).lockedLanguage;
     let lastAssistantPromptInSession: string | null = null;
     let turnQueue: Promise<void> = Promise.resolve();
+    let generationCompleteTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearGenerationCompleteTimer = () => {
+      if (generationCompleteTimer !== null) {
+        clearTimeout(generationCompleteTimer);
+        generationCompleteTimer = null;
+      }
+    };
 
     const detectFirstVoiceLanguageWithAi = detectLanguageWithAi;
 
@@ -1098,6 +1106,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       isMicStreaming = false;
       lastBillingAtMs = null;
       clearInterval(usageInterval);
+      clearGenerationCompleteTimer();
       flushPendingTurnToHistory();
       try {
         liveSession?.close();
@@ -1335,6 +1344,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
             }
 
             if (content?.outputTranscription?.text) {
+              clearGenerationCompleteTimer();
               currentAssistantTranscript += content.outputTranscription.text;
               clientWs.send(
                 JSON.stringify({
@@ -1365,6 +1375,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
 
             for (const part of content?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                clearGenerationCompleteTimer();
                 currentAssistantAudioCount++;
                 clientWs.send(
                   JSON.stringify({
@@ -1461,12 +1472,18 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
               clientWs.send(JSON.stringify({ type: 'interrupted' }));
             }
 
-            if (content?.turnComplete) {
+            const finalizeCompletedTurn = () => {
               const userCheck = sanitizeUserMessage(currentUserTranscript);
               const userLine = userCheck.valid ? userCheck.cleanText : '';
               const assistantLine = currentAssistantTranscript.trim();
               const hasAssistantResponse =
                 assistantLine.length > 0 || currentAssistantAudioCount > 0;
+
+              // Preserve currentUserTranscript when turnComplete fires immediately after a toolCall before assistant speaks
+              if (!hasAssistantResponse) {
+                return;
+              }
+
               const turnEmotionId = lastEmotionId;
               const turnMoodSnapshot = { ...currentMoodProfile };
 
@@ -1476,121 +1493,137 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
               currentAssistantAudioCount = 0;
               explicitToolEmotionForTurn = false;
 
-              if (!hasAssistantResponse) {
-                return;
-              }
+              turnQueue = turnQueue
+                .then(async () => {
+                  if (isClosed) return;
 
-              turnQueue = turnQueue.then(async () => {
-                if (isClosed) return;
+                  if (userLine) {
+                    lastUserTurnTranscript = userLine;
+                    const heuristic = inferDominantLanguageWithConfidence(userLine);
+                    let aiDetectedLang: string | null = heuristic.language;
 
-                if (userLine) {
-                  lastUserTurnTranscript = userLine;
-                  const heuristic = inferDominantLanguageWithConfidence(userLine);
-                  let aiDetectedLang: string | null = heuristic.language;
-
-                  if (!heuristic.confident && !heuristic.isAmbiguous) {
-                    const detected = await detectFirstVoiceLanguageWithAi(userLine);
-                    if (detected) aiDetectedLang = detected;
-                  }
-
-                  if (!isClosed) {
-                    const resolvedTurnLang = resolveNextConversationLanguage({
-                      currentLanguage: activeLockedLanguage,
-                      userText: userLine,
-                      modelDetectedLanguage: aiDetectedLang,
-                    });
-                    if (resolvedTurnLang.language && resolvedTurnLang.didSwitch) {
-                      activeLockedLanguage = resolvedTurnLang.language;
-                      updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
-                      if (clientWs.readyState === WebSocket.OPEN) {
-                        clientWs.send(
-                          JSON.stringify({
-                            type: 'language_locked',
-                            language: activeLockedLanguage,
-                          })
-                        );
-                      }
+                    if (!heuristic.confident && !heuristic.isAmbiguous) {
+                      const detected = await detectFirstVoiceLanguageWithAi(userLine);
+                      if (detected) aiDetectedLang = detected;
                     }
 
-                    // Gradually shape NOVA's persistent personality traits
-                    const signal = analyzeTurnSentiment(userLine);
-                    liveTraits = evolvePersonalityTraits(liveTraits, signal, userLine);
-                    updateUserSettings(userId, { personalityTraits: liveTraits });
-                    currentMoodProfile = analyzeConversationMoodProfile({
-                      currentUserText: userLine,
-                      recentMessages: liveHistoryBuffer,
-                      memories,
-                      archetypeId: activeArchetype,
-                      traits: liveTraits,
-                    });
+                    if (!isClosed) {
+                      const resolvedTurnLang = resolveNextConversationLanguage({
+                        currentLanguage: activeLockedLanguage,
+                        userText: userLine,
+                        modelDetectedLanguage: aiDetectedLang,
+                      });
+                      if (resolvedTurnLang.language && resolvedTurnLang.didSwitch) {
+                        activeLockedLanguage = resolvedTurnLang.language;
+                        updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
+                        if (clientWs.readyState === WebSocket.OPEN) {
+                          clientWs.send(
+                            JSON.stringify({
+                              type: 'language_locked',
+                              language: activeLockedLanguage,
+                            })
+                          );
+                        }
+                      }
+
+                      // Gradually shape NOVA's persistent personality traits
+                      const signal = analyzeTurnSentiment(userLine);
+                      liveTraits = evolvePersonalityTraits(liveTraits, signal, userLine);
+                      updateUserSettings(userId, { personalityTraits: liveTraits });
+                      currentMoodProfile = analyzeConversationMoodProfile({
+                        currentUserText: userLine,
+                        recentMessages: liveHistoryBuffer,
+                        memories,
+                        archetypeId: activeArchetype,
+                        traits: liveTraits,
+                      });
+                    }
                   }
-                }
 
-                if (isClosed) return;
+                  if (isClosed) return;
 
-                if (userLine) {
-                  liveHistoryBuffer.push({
-                    role: 'user',
-                    content: userLine,
-                    emotion: inferEmotionFromText(userLine, 'user').id,
-                  });
-                  appendMessage(
-                    userId,
-                    'user',
-                    userLine,
-                    activeLockedLanguage,
-                    inferEmotionFromText(userLine, 'user').id
-                  );
-                }
-                if (assistantLine) {
-                  const finalEmotion =
-                    turnEmotionId || inferEmotionFromText(assistantLine, 'assistant').id;
-                  liveHistoryBuffer.push({
-                    role: 'assistant',
-                    content: assistantLine,
-                    emotion: finalEmotion,
-                  });
-                  appendMessage(
-                    userId,
-                    'assistant',
-                    assistantLine,
-                    activeLockedLanguage,
-                    finalEmotion
-                  );
-                }
-                if (userLine) {
-                  const liveSettings = getUserSettings(userId);
-                  if (liveSettings.memoryEnabled) {
-                    const deterministicNameFact = extractUserNameFact(
+                  if (userLine) {
+                    liveHistoryBuffer.push({
+                      role: 'user',
+                      content: userLine,
+                      emotion: inferEmotionFromText(userLine, 'user').id,
+                    });
+                    appendMessage(
+                      userId,
+                      'user',
                       userLine,
-                      lastAssistantPromptInSession
+                      activeLockedLanguage,
+                      inferEmotionFromText(userLine, 'user').id
                     );
-                    if (deterministicNameFact) {
-                      addUserMemoryFact(userId, deterministicNameFact);
+                  }
+                  if (assistantLine) {
+                    const finalEmotion =
+                      turnEmotionId || inferEmotionFromText(assistantLine, 'assistant').id;
+                    liveHistoryBuffer.push({
+                      role: 'assistant',
+                      content: assistantLine,
+                      emotion: finalEmotion,
+                    });
+                    appendMessage(
+                      userId,
+                      'assistant',
+                      assistantLine,
+                      activeLockedLanguage,
+                      finalEmotion
+                    );
+                  }
+                  if (userLine) {
+                    const liveSettings = getUserSettings(userId);
+                    if (liveSettings.memoryEnabled) {
+                      const deterministicNameFact = extractUserNameFact(
+                        userLine,
+                        lastAssistantPromptInSession
+                      );
+                      if (deterministicNameFact) {
+                        addUserMemoryFact(userId, deterministicNameFact);
+                      }
+                    }
+                    if (assistantLine) {
+                      void extractMemoryInBackground(userId, userLine, assistantLine);
                     }
                   }
                   if (assistantLine) {
-                    void extractMemoryInBackground(userId, userLine, assistantLine);
+                    lastAssistantPromptInSession = assistantLine;
                   }
+                  if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(
+                      JSON.stringify({
+                        type: 'turn_complete',
+                        userTranscript: userLine,
+                        assistantTranscript: assistantLine,
+                        lockedLanguage: activeLockedLanguage,
+                        userMood: turnMoodSnapshot.mood,
+                        adaptedStyle: currentMoodProfile.styleName,
+                        personalityArchetype: activeArchetype,
+                        personalityTraits: liveTraits,
+                      })
+                    );
+                  }
+                })
+                .catch((err) => {
+                  console.error('Live turnQueue error:', err);
+                });
+            };
+
+            if (content?.turnComplete) {
+              clearGenerationCompleteTimer();
+              finalizeCompletedTurn();
+            } else if (
+              content?.generationComplete &&
+              (currentAssistantTranscript.trim().length > 0 || currentAssistantAudioCount > 0)
+            ) {
+              clearGenerationCompleteTimer();
+              generationCompleteTimer = setTimeout(() => {
+                generationCompleteTimer = null;
+                if (!isClosed) {
+                  finalizeCompletedTurn();
                 }
-                if (assistantLine) {
-                  lastAssistantPromptInSession = assistantLine;
-                }
-                if (clientWs.readyState === WebSocket.OPEN) {
-                  clientWs.send(
-                    JSON.stringify({
-                      type: 'turn_complete',
-                      userTranscript: userLine,
-                      assistantTranscript: assistantLine,
-                      lockedLanguage: activeLockedLanguage,
-                      userMood: turnMoodSnapshot.mood,
-                      adaptedStyle: currentMoodProfile.styleName,
-                      personalityArchetype: activeArchetype,
-                      personalityTraits: liveTraits,
-                    })
-                  );
-                }
-              });
+              }, 180);
             }
           },
           onerror: (err: unknown) => {

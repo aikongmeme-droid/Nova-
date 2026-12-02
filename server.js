@@ -4492,6 +4492,13 @@ function attachLiveWebSocketServer(httpServer) {
     let activeLockedLanguage = getUserSettings(userId).lockedLanguage;
     let lastAssistantPromptInSession = null;
     let turnQueue = Promise.resolve();
+    let generationCompleteTimer = null;
+    const clearGenerationCompleteTimer = () => {
+      if (generationCompleteTimer !== null) {
+        clearTimeout(generationCompleteTimer);
+        generationCompleteTimer = null;
+      }
+    };
     const detectFirstVoiceLanguageWithAi = detectLanguageWithAi;
     const flushPendingTurnToHistory = () => {
       const pendingUser = sanitizeUserMessage(currentUserTranscript);
@@ -4560,6 +4567,7 @@ function attachLiveWebSocketServer(httpServer) {
       isMicStreaming = false;
       lastBillingAtMs = null;
       clearInterval(usageInterval);
+      clearGenerationCompleteTimer();
       flushPendingTurnToHistory();
       try {
         liveSession?.close();
@@ -4759,6 +4767,7 @@ function attachLiveWebSocketServer(httpServer) {
               }
             }
             if (content?.outputTranscription?.text) {
+              clearGenerationCompleteTimer();
               currentAssistantTranscript += content.outputTranscription.text;
               clientWs.send(
                 JSON.stringify({
@@ -4788,6 +4797,7 @@ function attachLiveWebSocketServer(httpServer) {
             }
             for (const part of content?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                clearGenerationCompleteTimer();
                 currentAssistantAudioCount++;
                 clientWs.send(
                   JSON.stringify({
@@ -4877,20 +4887,20 @@ function attachLiveWebSocketServer(httpServer) {
             if (content?.interrupted) {
               clientWs.send(JSON.stringify({ type: "interrupted" }));
             }
-            if (content?.turnComplete) {
+            const finalizeCompletedTurn = () => {
               const userCheck = sanitizeUserMessage(currentUserTranscript);
               const userLine = userCheck.valid ? userCheck.cleanText : "";
               const assistantLine = currentAssistantTranscript.trim();
               const hasAssistantResponse = assistantLine.length > 0 || currentAssistantAudioCount > 0;
+              if (!hasAssistantResponse) {
+                return;
+              }
               const turnEmotionId = lastEmotionId;
               const turnMoodSnapshot = { ...currentMoodProfile };
               currentUserTranscript = "";
               currentAssistantTranscript = "";
               currentAssistantAudioCount = 0;
               explicitToolEmotionForTurn = false;
-              if (!hasAssistantResponse) {
-                return;
-              }
               turnQueue = turnQueue.then(async () => {
                 if (isClosed) return;
                 if (userLine) {
@@ -4993,7 +5003,21 @@ function attachLiveWebSocketServer(httpServer) {
                     })
                   );
                 }
+              }).catch((err) => {
+                console.error("Live turnQueue error:", err);
               });
+            };
+            if (content?.turnComplete) {
+              clearGenerationCompleteTimer();
+              finalizeCompletedTurn();
+            } else if (content?.generationComplete && (currentAssistantTranscript.trim().length > 0 || currentAssistantAudioCount > 0)) {
+              clearGenerationCompleteTimer();
+              generationCompleteTimer = setTimeout(() => {
+                generationCompleteTimer = null;
+                if (!isClosed) {
+                  finalizeCompletedTurn();
+                }
+              }, 180);
             }
           },
           onerror: (err) => {
