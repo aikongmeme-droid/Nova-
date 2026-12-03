@@ -4400,12 +4400,19 @@ async function processTelegramWebhookUpdate(update, options) {
 }
 
 // server/ai.ts
+var cachedAiClient = null;
+var cachedTtsAiClient = null;
+var cachedAiKey = "";
 function getAiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not set on the server.");
   }
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedAiKey === apiKey) {
+    return cachedAiClient;
+  }
+  cachedAiKey = apiKey;
+  cachedAiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -4413,6 +4420,28 @@ function getAiClient() {
       }
     }
   });
+  cachedTtsAiClient = null;
+  return cachedAiClient;
+}
+function getTtsAiClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set on the server.");
+  }
+  if (cachedTtsAiClient && cachedAiKey === apiKey) {
+    return cachedTtsAiClient;
+  }
+  cachedAiKey = apiKey;
+  cachedTtsAiClient = new GoogleGenAI({
+    apiKey,
+    apiVersion: "v1beta",
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+  return cachedTtsAiClient;
 }
 var primaryCooldownByKey = /* @__PURE__ */ new Map();
 async function withTimeout(promise, timeoutMs, label) {
@@ -4778,13 +4807,14 @@ async function runNovaChatTurn(params) {
           }
         }
       };
+      const ttsAi = getTtsAiClient();
       const ttsResponse = await callWithRetryAndFallback(
-        () => ai.models.generateContent({
+        () => ttsAi.models.generateContent({
           model: "gemini-3.8-flash-tts",
           contents: ttsContents,
           config: ttsConfig
         }),
-        () => ai.models.generateContent({
+        () => ttsAi.models.generateContent({
           model: "gemini-3.8-flash-lite-tts",
           contents: ttsContents,
           config: ttsConfig
@@ -4890,7 +4920,7 @@ async function synthesizeMessageSpeech(params) {
   }
   const langSpec = getLanguageSpec(targetLang);
   const nativeHint = langSpec ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with authentic pronunciation, natural cadence, and zero foreign accent.` : `Speak natively in ${targetLang} with natural pronunciation and cadence.`;
-  const ai = getAiClient();
+  const ttsAi = getTtsAiClient();
   const ttsContents = [
     {
       role: "user",
@@ -4913,12 +4943,12 @@ async function synthesizeMessageSpeech(params) {
     }
   };
   const ttsResponse = await callWithRetryAndFallback(
-    () => ai.models.generateContent({
+    () => ttsAi.models.generateContent({
       model: "gemini-3.8-flash-lite-tts",
       contents: ttsContents,
       config: ttsConfig
     }),
-    () => ai.models.generateContent({
+    () => ttsAi.models.generateContent({
       model: "gemini-3.8-flash-tts",
       contents: ttsContents,
       config: ttsConfig

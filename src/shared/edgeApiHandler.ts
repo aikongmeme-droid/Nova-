@@ -958,8 +958,9 @@ async function callGeminiTtsEdge(params: {
     )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
 
     const langSpec = getLanguageSpec(params.language);
-    const langName = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.language;
-    const prompt = `Speak the exact text below cleanly as a native ${langName} speaker with a gentle, warm, realistic 18-year-old young woman voice and natural breathing. Vocal direction: ${params.styleDirective}.\n\nText: ${params.text}`;
+    const nativeHint = langSpec
+      ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with clean, pure, accent-free pronunciation and natural speech rhythm.`
+      : `Speak natively in ${params.language} with natural pronunciation and cadence.`;
 
     const attemptRes = await fetch(endpoint, {
       method: 'POST',
@@ -968,7 +969,19 @@ async function callGeminiTtsEdge(params: {
         'User-Agent': 'aistudio-build',
       },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: params.text,
+                speechMetadata: {
+                  style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
+                },
+              },
+            ],
+          },
+        ],
         generationConfig: {
           responseModalities: ['AUDIO'],
           speechConfig: {
@@ -998,8 +1011,9 @@ async function callGeminiTtsEdge(params: {
   const part = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
   const audioB64 = part?.inlineData?.data;
   if (!audioB64) return '';
-  const mime = part?.inlineData?.mimeType || '';
-  return mime.includes('wav') ? audioB64 : pcm16ToWavBase64(audioB64, 24000);
+  const mime = (part?.inlineData?.mimeType || '').toLowerCase();
+  const isAlreadyWav = mime.includes('wav') || audioB64.startsWith('UklGR');
+  return isAlreadyWav ? audioB64 : pcm16ToWavBase64(audioB64, 24000);
 }
 
 async function callGeminiChatEdge(params: {
@@ -1047,7 +1061,13 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({
       text:
         params.textInput?.trim() ||
-        `Listen carefully to the user's voice audio. Transcribe verbatim in transcript in whichever world language the user actually spoke (never assume Russian or English from defaults). If the audio is silent or unintelligible (< 2 chars), return empty string "" for transcript and reply. Otherwise identify detectedLanguage accurately from the audio and reply warmly as NOVA in THAT exact language.`,
+        `Listen carefully to the user's voice audio. Transcribe verbatim in transcript in whichever world language the speaker actually spoke (Uzbek, Russian, English, Turkish, Arabic, Tajik, Kazakh, Kyrgyz, Spanish, French, German, Chinese, Japanese, Korean, etc. — never assume Russian or English from defaults). If the audio is silent, faint noise, or unintelligible (< 2 chars), return empty string "" for transcript and reply. Otherwise:
+- Report the dominant spoken language of THIS audio accurately as a BCP-47 tag in detectedLanguage.
+- ${
+          params.lockedLanguage
+            ? `Active conversation language is LOCKED to ${params.lockedLanguage}: keep replying strictly in ${params.lockedLanguage} (with active archetype ${archetype.label}), and ONLY set explicitLanguageSwitch if the user explicitly commanded changing language.`
+            : `No language is locked yet: reply warmly and natively as NOVA in THAT exact detectedLanguage (honor your active Companion Archetype ${archetype.label}).`
+        }`,
     });
   } else if (params.textInput?.trim()) {
     parts.push({ text: params.textInput.trim() });
@@ -1087,6 +1107,21 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         contents: [{ role: 'user', parts }],
         generationConfig: {
           responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              transcript: { type: 'STRING' },
+              reply: { type: 'STRING' },
+              emotionId: { type: 'STRING' },
+              secondaryEmotionId: { type: 'STRING' },
+              detectedLanguage: { type: 'STRING' },
+              explicitLanguageSwitch: { type: 'STRING' },
+              requestedArchetype: { type: 'STRING' },
+              memoryFact: { type: 'STRING' },
+              userMood: { type: 'STRING' },
+            },
+            required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
+          },
           ...(candidate.startsWith('gemini-4-') || candidate.startsWith('gemini-3.5-')
             ? { thinkingConfig: { thinkingLevel: 'LOW' } }
             : {}),
@@ -1113,8 +1148,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  const parsed = JSON.parse(rawText) as {
+  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  let parsed: {
     transcript?: string;
     reply?: string;
     emotionId?: string;
@@ -1124,7 +1162,12 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     requestedArchetype?: string | null;
     memoryFact?: string | null;
     userMood?: string | null;
-  };
+  } = {};
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = { reply: rawText };
+  }
 
   const reply = (parsed.reply || '').trim();
   const emotionId = parsed.emotionId
@@ -2364,6 +2407,7 @@ export async function handleEdgeApiRequest(
         voiceProsody,
         emotionTimeline,
         audioBase64,
+        audioMimeType: audioBase64 ? 'audio/wav' : undefined,
         mode: resolveNovaMode(nextBal),
         balance: nextBal,
         history: record.history,

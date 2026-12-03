@@ -64,12 +64,20 @@ import { verifyTelegramWebAppInitData } from './payments';
 
 export { buildNovaSystemInstruction };
 
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedTtsAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not set on the server.');
   }
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedAiKey === apiKey) {
+    return cachedAiClient;
+  }
+  cachedAiKey = apiKey;
+  cachedAiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -77,6 +85,29 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+  cachedTtsAiClient = null;
+  return cachedAiClient;
+}
+
+function getTtsAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not set on the server.');
+  }
+  if (cachedTtsAiClient && cachedAiKey === apiKey) {
+    return cachedTtsAiClient;
+  }
+  cachedAiKey = apiKey;
+  cachedTtsAiClient = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  return cachedTtsAiClient;
 }
 
 
@@ -619,15 +650,16 @@ export async function runNovaChatTurn(params: {
         },
       };
 
+      const ttsAi = getTtsAiClient();
       const ttsResponse = await callWithRetryAndFallback(
         () =>
-          ai.models.generateContent({
+          ttsAi.models.generateContent({
             model: 'gemini-3.8-flash-tts',
             contents: ttsContents,
             config: ttsConfig,
           }),
         () =>
-          ai.models.generateContent({
+          ttsAi.models.generateContent({
             model: 'gemini-3.8-flash-lite-tts',
             contents: ttsContents,
             config: ttsConfig,
@@ -766,7 +798,7 @@ export async function synthesizeMessageSpeech(params: {
     ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with authentic pronunciation, natural cadence, and zero foreign accent.`
     : `Speak natively in ${targetLang} with natural pronunciation and cadence.`;
 
-  const ai = getAiClient();
+  const ttsAi = getTtsAiClient();
   const ttsContents = [
     {
       role: 'user',
@@ -791,13 +823,13 @@ export async function synthesizeMessageSpeech(params: {
 
   const ttsResponse = await callWithRetryAndFallback(
     () =>
-      ai.models.generateContent({
+      ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: ttsContents,
         config: ttsConfig,
       }),
     () =>
-      ai.models.generateContent({
+      ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-tts',
         contents: ttsContents,
         config: ttsConfig,

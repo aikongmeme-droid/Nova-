@@ -684,3 +684,210 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
   assert.ok(recovered.minuteLedger.filter((m) => m.type === 'daily_free_grant').length >= 2);
 });
 
+test('edge /api/tts sends speechMetadata.style separately from text and preserves UklGR WAV without double-wrapping', async () => {
+  const kv = createMockKv();
+  const botToken = '123456:TTS_TEST_BOT';
+  const tgUserId = 33445566;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'test-gemini-key',
+  };
+
+  // Obtain session token
+  const sessRes = await handleEdgeApiRequest(
+    new Request(`https://nova.example.workers.dev/api/user-state?tgInitData=${encodeURIComponent(initData)}`),
+    env
+  );
+  const { sessionToken } = (await sessRes!.json()) as { sessionToken: string };
+
+  const fakeWavBase64 = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'ascii').toString('base64');
+  assert.ok(fakeWavBase64.startsWith('UklGR'));
+
+  const originalFetch = globalThis.fetch;
+  let capturedTtsBody: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedTtsBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  inlineData: {
+                    data: fakeWavBase64,
+                    // Intentionally omit mimeType to test UklGR RIFF header detection
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const ttsRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/tts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionToken,
+        },
+        body: JSON.stringify({
+          text: 'Assalomu alaykum! Tanishganimdan xursandman.',
+          language: 'uz-UZ',
+        }),
+      }),
+      env
+    );
+    assert.equal(ttsRes!.status, 200);
+    const ttsJson = (await ttsRes!.json()) as { audioBase64: string; mimeType: string };
+    assert.equal(ttsJson.mimeType, 'audio/wav');
+    assert.equal(ttsJson.audioBase64, fakeWavBase64);
+
+    assert.ok(capturedTtsBody);
+    const part = (
+      capturedTtsBody as {
+        contents: Array<{ parts: Array<{ text?: string; speechMetadata?: { style?: string } }> }>;
+      }
+    ).contents[0].parts[0];
+    assert.equal(part.text, 'Assalomu alaykum! Tanishganimdan xursandman.');
+    assert.ok(part.speechMetadata?.style?.includes('18-year-old'));
+    assert.ok(part.speechMetadata?.style?.includes('uz-UZ'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('edge /api/chat/turn locks first-detected voice language, ignores background foreign speech, and switches only on command', async () => {
+  const kv = createMockKv();
+  const botToken = '123456:CHAT_LANG_BOT';
+  const tgUserId = 99887766;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'test-gemini-key',
+  };
+
+  const sessRes = await handleEdgeApiRequest(
+    new Request(`https://nova.example.workers.dev/api/user-state?tgInitData=${encodeURIComponent(initData)}`),
+    env
+  );
+  const { sessionToken } = (await sessRes!.json()) as { sessionToken: string };
+
+  const originalFetch = globalThis.fetch;
+  let geminiReplyPayload: Record<string, unknown> = {};
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: JSON.stringify(geminiReplyPayload) }],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    // 1. First voice turn in Uzbek locks conversation to uz-UZ
+    geminiReplyPayload = {
+      transcript: 'Salom, mening ismim Sardor',
+      reply: 'Assalomu alaykum Sardor! Men NOVAman, tanishganimdan juda xursandman.',
+      emotionId: 'warmwelcome',
+      detectedLanguage: 'uz-UZ',
+      memoryFact: "User's name is Sardor",
+    };
+    const turn1 = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionToken,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('fake-pcm-audio-1').toString('base64'),
+          audioMimeType: 'audio/wav',
+          generateVoice: false,
+        }),
+      }),
+      env
+    );
+    const turn1Json = (await turn1!.json()) as {
+      lockedLanguage: string;
+      memories: Array<{ fact: string }>;
+    };
+    assert.equal(turn1Json.lockedLanguage, 'uz-UZ');
+    assert.ok(turn1Json.memories.some((m) => m.fact.includes('Sardor')));
+
+    // 2. Background English speech without switch command is ignored while lock stays uz-UZ
+    geminiReplyPayload = {
+      transcript: 'What is the weather outside today',
+      reply: 'Should not override locked Uzbek',
+      emotionId: 'curious',
+      detectedLanguage: 'en-US',
+    };
+    const turn2 = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionToken,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('fake-pcm-audio-2').toString('base64'),
+          audioMimeType: 'audio/wav',
+          generateVoice: false,
+        }),
+      }),
+      env
+    );
+    const turn2Json = (await turn2!.json()) as { ignored?: boolean; lockedLanguage: string };
+    assert.equal(turn2Json.ignored, true);
+    assert.equal(turn2Json.lockedLanguage, 'uz-UZ');
+
+    // 3. Explicit command to switch to English updates lock to en-US
+    geminiReplyPayload = {
+      transcript: 'Please speak English with me from now on',
+      reply: 'Of course Sardor! I am speaking English with you now.',
+      emotionId: 'friendlysmile',
+      detectedLanguage: 'en-US',
+      explicitLanguageSwitch: 'en-US',
+    };
+    const turn3 = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionToken,
+        },
+        body: JSON.stringify({
+          audioBase64: Buffer.from('fake-pcm-audio-3').toString('base64'),
+          audioMimeType: 'audio/wav',
+          generateVoice: false,
+        }),
+      }),
+      env
+    );
+    const turn3Json = (await turn3!.json()) as {
+      ignored?: boolean;
+      lockedLanguage: string;
+      languageSwitched: boolean;
+    };
+    assert.equal(turn3Json.ignored, undefined);
+    assert.equal(turn3Json.lockedLanguage, 'en-US');
+    assert.equal(turn3Json.languageSwitched, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
