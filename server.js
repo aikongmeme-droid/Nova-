@@ -1853,6 +1853,7 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
       userId
     );
     if (didRenewFreeAllowance) {
+      const renewalNote = didCycle24h && currentState.freeSecondsRemaining > 0 ? `Daily 24h reset (leftover cleared, +30m \xB7 ${dateKey})` : `Daily 24h free 30m renewal (${dateKey})`;
       db.prepare(
         `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
          VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
@@ -1861,7 +1862,7 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
         userId,
         DAILY_FREE_SECONDS,
         refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-        `Daily 24h free 30m renewal (${dateKey})`,
+        renewalNote,
         now
       );
     }
@@ -2381,7 +2382,7 @@ function clampElapsedTickSeconds(userId, requestedSeconds, nowMs = Date.now()) {
     return Math.min(safeReq, 10);
   }
   const diffMs = Math.max(0, nowMs - prevMs);
-  if (diffMs < 450) {
+  if (diffMs < 150 || diffMs < 450 && safeReq > 1) {
     return 0;
   }
   const elapsedRealSeconds = Math.floor(diffMs / 1e3);
@@ -3542,7 +3543,9 @@ function resolveNextConversationLanguage(params) {
   let initialLock = null;
   if (dominant.language && dominant.confident) {
     if (fromModel && fromModel !== dominant.language && !dominant.isMixed) {
-      const isGenericCyrillic = dominant.language === "ru-RU" && !/\b(привет|здравствуй\w*|спасибо|пожалуйста|хорошо|давай|сегодня|меня зовут)\b/i.test(text);
+      const isGenericCyrillic = dominant.language === "ru-RU" && !/(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|хорошо|давай|сегодня|меня\s+зовут)(?=$|\P{L})/iu.test(
+        text
+      );
       initialLock = isGenericCyrillic ? fromModel : dominant.language;
     } else {
       initialLock = dominant.language;
@@ -3734,10 +3737,10 @@ ${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "N
   const greetingSpec = langSpec;
   const knownUserName = extractKnownUserName(params.memories);
   const isFirstConversation = params.recentMessages.length === 0;
-  const nameAskStep = knownUserName ? `You already know this friend's name is ${knownUserName} \u2014 address them warmly by name (${knownUserName}) and continue your close, natural conversation.` : `Also gently ask what their name is (e.g., \xAB\u041A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?\xBB / "What's your name?") so you can get to know them. As soon as they tell you their name, warmly say "Nice to meet you, [Name]!" (\xAB\u041F\u0440\u0438\u044F\u0442\u043D\u043E \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]!\xBB / the warmest natural phrasing in the active language), save \`User's name is [Name]\` in \`memoryFact\`, and continue talking like a close friend.`;
+  const nameAskStep = knownUserName ? `You already know this friend's name is ${knownUserName} \u2014 address them warmly by name (${knownUserName}) and continue your close, natural conversation.` : `Also gently ask what their name is naturally in the user's language so you can get to know them. As soon as they tell you their name, warmly say nice to meet them in the active language, save \`User's name is [Name]\` in \`memoryFact\`, and continue talking like a close friend.`;
   const nationalGreetingRule = greetingSpec ? `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
 - ${isFirstConversation ? "THIS IS YOUR VERY FIRST GREETING WITH THIS USER: " : "When greeting this user warmly: "}greet them sincerely and respectfully in the cultural spirit of their nation and language: ${greetingSpec.greetingStyleHint}.
-- ALWAYS introduce yourself clearly by your name **NOVA** (e.g., \xAB\u041F\u0440\u0438\u0432\u0435\u0442! \u041C\u0435\u043D\u044F \u0437\u043E\u0432\u0443\u0442 NOVA...\xBB / "Hi! My name is NOVA...").
+- ALWAYS introduce yourself clearly by your name **NOVA** in the user's own language.
 - Right in that greeting, warmly tell them what you can do as their real friend: you understand ALL languages of the world natively, can talk openly with them about ANY topic in the world, support them genuinely in both hard moments and happy successes with realism and humor, and help them practice or check speaking any language like a true native speaker.
 - ${nameAskStep}` : `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
 - Listen to the user's VERY FIRST voice/message FIRST. NEVER assume Russian, English, or any preset language before hearing/reading what the user actually said.
@@ -4655,7 +4658,7 @@ async function runNovaChatTurn(params) {
       languageSwitched: false
     };
   }
-  const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || hintLang || "en-US";
+  const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || settings.lockedLanguage || "en-US";
   const effectiveArchetype = parsed.requestedArchetype?.trim() ? normalizePersonalityArchetype(parsed.requestedArchetype.trim()) : settings.personalityArchetype;
   let updatedTraits = settings.personalityTraits;
   if (transcriptCheck.valid) {
@@ -5277,26 +5280,6 @@ function attachLiveWebSocketServer(httpServer) {
                     text: transcriptCheck.cleanText
                   })
                 );
-                if (!activeLockedLanguage && transcriptCheck.cleanText.length >= 6) {
-                  const dominantCheck = inferDominantLanguageWithConfidence(transcriptCheck.cleanText);
-                  if (dominantCheck.language && dominantCheck.confident && !dominantCheck.isAmbiguous) {
-                    const resolved = resolveNextConversationLanguage({
-                      currentLanguage: activeLockedLanguage,
-                      userText: transcriptCheck.cleanText,
-                      modelDetectedLanguage: dominantCheck.language
-                    });
-                    if (resolved.language && resolved.didSwitch) {
-                      activeLockedLanguage = resolved.language;
-                      updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
-                      clientWs.send(
-                        JSON.stringify({
-                          type: "language_locked",
-                          language: activeLockedLanguage
-                        })
-                      );
-                    }
-                  }
-                }
               }
               currentMoodProfile = analyzeConversationMoodProfile({
                 currentUserText: currentUserTranscript,
@@ -5408,11 +5391,12 @@ function attachLiveWebSocketServer(httpServer) {
                   const validationTranscript = currentUserTranscript.trim() || lastUserTurnTranscript;
                   const normalizedArg = normalizeToBcp47(args.languageCode);
                   const hasExplicitCmd = validationTranscript ? hasExplicitLanguageSwitchIntent(validationTranscript) : false;
+                  const allowInitialToolLock = !activeLockedLanguage && validationTranscript.trim().length >= 2;
                   const resolved = resolveNextConversationLanguage({
                     currentLanguage: activeLockedLanguage,
                     userText: validationTranscript,
-                    modelDetectedLanguage: normalizedArg,
-                    modelExplicitSwitchLanguage: !activeLockedLanguage || hasExplicitCmd ? normalizedArg : null
+                    modelDetectedLanguage: allowInitialToolLock ? normalizedArg : null,
+                    modelExplicitSwitchLanguage: allowInitialToolLock || Boolean(activeLockedLanguage) && hasExplicitCmd ? normalizedArg : null
                   });
                   if (resolved.language && resolved.didSwitch) {
                     activeLockedLanguage = resolved.language;
@@ -5600,6 +5584,10 @@ function attachLiveWebSocketServer(httpServer) {
         }
       });
       if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+        isMicStreaming = true;
+        if (lastBillingAtMs === null) {
+          lastBillingAtMs = Date.now();
+        }
         clientWs.send(
           JSON.stringify({
             type: "ready",
@@ -5814,8 +5802,9 @@ async function startServer() {
           personalityArchetype: typeof s.personalityArchetype === "string" ? normalizePersonalityArchetype(s.personalityArchetype) : void 0
         });
       }
-      if (Array.isArray(body.history)) {
-        syncOfflineHistoryMessages(userId, body.history);
+      const incomingHistory = Array.isArray(body.history) ? body.history : Array.isArray(body.messages) ? body.messages : null;
+      if (incomingHistory) {
+        syncOfflineHistoryMessages(userId, incomingHistory);
       }
       res.json(buildNodeUnifiedUserState(userId, tz));
     } catch (err) {

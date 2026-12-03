@@ -273,6 +273,10 @@ export function getOrRefreshUserBalance(
     );
 
     if (didRenewFreeAllowance) {
+      const renewalNote =
+        didCycle24h && currentState.freeSecondsRemaining > 0
+          ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
+          : `Daily 24h free 30m renewal (${dateKey})`;
       db.prepare(
         `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
          VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
@@ -281,7 +285,7 @@ export function getOrRefreshUserBalance(
         userId,
         DAILY_FREE_SECONDS,
         refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-        `Daily 24h free 30m renewal (${dateKey})`,
+        renewalNote,
         now
       );
     }

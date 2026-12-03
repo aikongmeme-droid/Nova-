@@ -1316,7 +1316,9 @@ export function resolveNextConversationLanguage(params: {
     if (fromModel && fromModel !== dominant.language && !dominant.isMixed) {
       const isGenericCyrillic =
         dominant.language === 'ru-RU' &&
-        !/\b(привет|здравствуй\w*|спасибо|пожалуйста|хорошо|давай|сегодня|меня зовут)\b/i.test(text);
+        !/(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|хорошо|давай|сегодня|меня\s+зовут)(?=$|\P{L})/iu.test(
+          text
+        );
       initialLock = isGenericCyrillic ? fromModel : dominant.language;
     } else {
       initialLock = dominant.language;

@@ -6,6 +6,9 @@ import {
   type StarPackage,
   type StarPackageId,
   canActivateMicrophone,
+  enrichBalanceState,
+  getLocalDateKey,
+  refreshDailyAllowance,
   resolveNovaMode,
 } from './shared/billing';
 import {
@@ -142,11 +145,7 @@ export default function App() {
   const audioWatchdogTimerRef = useRef<number | null>(null);
   const trackEndedCleanupRef = useRef<(() => void) | null>(null);
   const playerRef = useRef<PcmAudioPlayer | null>(null);
-  const speechSyncRef = useRef<SpeechSyncController>(
-    new SpeechSyncController(
-      typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US'
-    )
-  );
+  const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController(''));
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const fallbackChunksRef = useRef<Blob[]>([]);
   const fallbackTimerRef = useRef<number | null>(null);
@@ -328,27 +327,33 @@ export default function App() {
     }
 
     const wasFallback = usingFallbackRef.current;
-    const openLiveWs =
-      wsRef.current && wsRef.current.readyState === WebSocket.OPEN ? wsRef.current : null;
-    if (openLiveWs) {
-      try {
-        openLiveWs.send(JSON.stringify({ type: 'stop', micActive: false }));
-      } catch {
-        // ignore send errors on closing socket
-      }
-    }
-
-    if (wsRef.current) {
-      const oldWs = wsRef.current;
-      wsRef.current = null;
+    const oldWs = wsRef.current;
+    wsRef.current = null;
+    const hadOpenLiveWs = Boolean(oldWs && oldWs.readyState === WebSocket.OPEN);
+    if (oldWs) {
       oldWs.onopen = null;
       oldWs.onmessage = null;
       oldWs.onerror = null;
       oldWs.onclose = null;
-      try {
-        oldWs.close();
-      } catch {
-        // ignore
+      if (hadOpenLiveWs) {
+        try {
+          oldWs.send(JSON.stringify({ type: 'stop', micActive: false }));
+        } catch {
+          // ignore send errors on closing socket
+        }
+        window.setTimeout(() => {
+          try {
+            oldWs.close();
+          } catch {
+            // ignore
+          }
+        }, 120);
+      } else {
+        try {
+          oldWs.close();
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -367,8 +372,8 @@ export default function App() {
       setBalance((prev) => {
         const is24hReset =
           typeof serverBalance.nextFreeResetAt === 'number' &&
-          serverBalance.nextFreeResetAt !== prev.nextFreeResetAt &&
-          serverBalance.freeSecondsRemaining > prev.freeSecondsRemaining;
+          prev.nextFreeResetAt !== undefined &&
+          serverBalance.nextFreeResetAt > prev.nextFreeResetAt;
         if (is24hReset || serverBalance.totalSecondsRemaining <= prev.totalSecondsRemaining) {
           return serverBalance;
         }
@@ -377,7 +382,7 @@ export default function App() {
     };
 
     if (id.sessionToken || id.tgInitData) {
-      if (wasFallback) {
+      if (wasFallback || !hadOpenLiveWs) {
         const pendingSec = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
         pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
         void fetch('/api/user-state', {
@@ -423,7 +428,7 @@ export default function App() {
               if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
             })
             .catch(() => {});
-        }, 280);
+        }, 320);
       }
     }
   }, [applyEmotionState, releaseAudioNodes]);
@@ -526,7 +531,22 @@ export default function App() {
 
     const cachedLocal = loadLocalUserState(identityRef.current.userId);
     if (cachedLocal) {
-      setBalance(cachedLocal.balance);
+      const refreshedLocal = enrichBalanceState(
+        refreshDailyAllowance(
+          {
+            userId: cachedLocal.userId,
+            lastResetDate: getLocalDateKey(
+              identityRef.current.tzOffsetMinutes,
+              new Date(cachedLocal.updatedAt || Date.now())
+            ),
+            freeSecondsRemaining: cachedLocal.balance.freeSecondsRemaining,
+            paidSecondsRemaining: cachedLocal.balance.paidSecondsRemaining,
+            nextFreeResetAt: cachedLocal.balance.nextFreeResetAt,
+          },
+          getLocalDateKey(identityRef.current.tzOffsetMinutes)
+        )
+      );
+      setBalance(refreshedLocal);
       if (cachedLocal.history.length > 0) setHistory(cachedLocal.history);
       if (cachedLocal.memories.length > 0) setMemories(cachedLocal.memories);
       if (cachedLocal.payments.length > 0) setPayments(cachedLocal.payments);
@@ -684,7 +704,7 @@ export default function App() {
     if (!isMicActive) return;
 
     const tick = window.setInterval(() => {
-      if (usingFallbackRef.current) {
+      if (usingFallbackRef.current || wsRef.current?.readyState !== WebSocket.OPEN) {
         pendingFallbackSecondsRef.current = Math.min(30, pendingFallbackSecondsRef.current + 1);
       }
       setBalance((prev) => {
@@ -719,24 +739,7 @@ export default function App() {
     if (balance.totalSecondsRemaining > 0) return;
     if (!isActiveRef.current) return;
 
-    const remainingToSync = Math.min(30, Math.max(1, pendingFallbackSecondsRef.current));
-    pendingFallbackSecondsRef.current = 0;
     stopAllAudioPipeline();
-    const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
-    void fetch('/api/usage/tick', {
-      method: 'POST',
-      keepalive: true,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-      },
-      body: JSON.stringify({
-        userId,
-        tgInitData,
-        elapsedSeconds: remainingToSync,
-        tzOffsetMinutes,
-      }),
-    }).catch(() => {});
     setAutoCheckoutPackageId(null);
     setStarsModalOpen(true);
   }, [balance.totalSecondsRemaining, stopAllAudioPipeline]);
@@ -770,8 +773,8 @@ export default function App() {
             setBalance((prev) => {
               const is24hReset =
                 typeof serverBal.nextFreeResetAt === 'number' &&
-                serverBal.nextFreeResetAt !== prev.nextFreeResetAt &&
-                serverBal.freeSecondsRemaining > prev.freeSecondsRemaining;
+                prev.nextFreeResetAt !== undefined &&
+                serverBal.nextFreeResetAt > prev.nextFreeResetAt;
               if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
                 return serverBal;
               }
@@ -807,7 +810,19 @@ export default function App() {
       );
       if (!res.ok) return;
       const data = await res.json();
-      if (data.balance) setBalance(data.balance);
+      if (data.balance) {
+        const serverBal = data.balance as BalanceState;
+        setBalance((prev) => {
+          const is24hReset =
+            typeof serverBal.nextFreeResetAt === 'number' &&
+            prev.nextFreeResetAt !== undefined &&
+            serverBal.nextFreeResetAt > prev.nextFreeResetAt;
+          if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
+            return serverBal;
+          }
+          return prev;
+        });
+      }
       if (Array.isArray(data.history)) setHistory(data.history);
       if (Array.isArray(data.memories)) setMemories(data.memories);
       if (Array.isArray(data.payments)) setPayments(data.payments);
@@ -857,8 +872,7 @@ export default function App() {
         : 'readingthoughtfully';
       applyEmotionState(thinkingEmotion);
 
-      const hintLanguage =
-        typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
+      const hintLanguage = lockedLanguageRef.current || '';
       const allowPaidVoice =
         Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
 
@@ -1489,9 +1503,7 @@ export default function App() {
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const autoGreetParam =
       !hasGreetedRef.current && Boolean(lockedLanguageRef.current) ? '1' : '0';
-    const hintLang = encodeURIComponent(
-      typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US'
-    );
+    const hintLang = encodeURIComponent(lockedLanguageRef.current || '');
     const wsUrl = `${wsProtocol}//${window.location.host}/ws/live?token=${encodeURIComponent(
       sessionToken
     )}&tgInitData=${encodeURIComponent(
@@ -1682,7 +1694,19 @@ export default function App() {
           if (msg.lockedLanguage || lockedLanguageRef.current) {
             hasGreetedRef.current = true;
           }
-          if (msg.balance) setBalance(msg.balance);
+          if (msg.balance) {
+            const serverBal = msg.balance;
+            setBalance((prev) => {
+              const is24hReset =
+                typeof serverBal.nextFreeResetAt === 'number' &&
+                prev.nextFreeResetAt !== undefined &&
+                serverBal.nextFreeResetAt > prev.nextFreeResetAt;
+              if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
+                return serverBal;
+              }
+              return prev;
+            });
+          }
           if (msg.emotion?.id) applyEmotionState(msg.emotion.id, msg.voiceProsody);
           if (msg.lockedLanguage) {
             lockedLanguageRef.current = msg.lockedLanguage;
@@ -1743,7 +1767,17 @@ export default function App() {
           void refreshHistoryFromServer();
         } else if (msg.type === 'balance' && msg.balance) {
           pendingFallbackSecondsRef.current = 0;
-          setBalance(msg.balance);
+          const serverBal = msg.balance;
+          setBalance((prev) => {
+            const is24hReset =
+              typeof serverBal.nextFreeResetAt === 'number' &&
+              prev.nextFreeResetAt !== undefined &&
+              serverBal.nextFreeResetAt > prev.nextFreeResetAt;
+            if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
+              return serverBal;
+            }
+            return prev;
+          });
         } else if (msg.type === 'time_exhausted') {
           if (msg.balance) setBalance(msg.balance);
           stopAllAudioPipeline();
@@ -1939,9 +1973,7 @@ export default function App() {
       setLockedLanguage(null);
       setUserMood('neutral');
       setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
-      const defaultLang =
-        typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
-      speechSyncRef.current.setLanguage(defaultLang);
+      speechSyncRef.current.setLanguage('');
     } catch {
       setErrorBanner('Unable to delete history. Please try again.');
     }

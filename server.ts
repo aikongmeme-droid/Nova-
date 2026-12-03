@@ -263,8 +263,13 @@ async function startServer() {
         });
       }
 
-      if (Array.isArray(body.history)) {
-        syncOfflineHistoryMessages(userId, body.history);
+      const incomingHistory = Array.isArray(body.history)
+        ? body.history
+        : Array.isArray(body.messages)
+          ? body.messages
+          : null;
+      if (incomingHistory) {
+        syncOfflineHistoryMessages(userId, incomingHistory);
       }
 
       res.json(buildNodeUnifiedUserState(userId, tz));

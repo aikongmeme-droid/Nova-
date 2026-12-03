@@ -358,11 +358,16 @@ async function getOrCreateUserRecord(
   const didChangeSchedule = refreshed.nextFreeResetAt !== existing.balance.nextFreeResetAt;
 
   if (didRenewFreeAllowance || didChangeSchedule) {
+    const prevFreeSeconds = existing.balance.freeSecondsRemaining;
     existing.balance = refreshed;
     if (didRenewFreeAllowance) {
       if (!Array.isArray(existing.minuteLedger)) {
         existing.minuteLedger = [];
       }
+      const renewalNote =
+        didCycle24h && prevFreeSeconds > 0
+          ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
+          : `Daily 24h free 30m renewal (${dateKey})`;
       existing.minuteLedger.unshift({
         id: `grant_${refreshNow}`,
         type: 'daily_free_grant',
@@ -370,7 +375,7 @@ async function getOrCreateUserRecord(
         source: 'free',
         balanceAfterSeconds:
           refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
-        note: `Daily 24h free 30m renewal (${dateKey})`,
+        note: renewalNote,
         createdAt: refreshNow,
       });
       if (existing.minuteLedger.length > 200) {
@@ -1031,7 +1036,6 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const detectedLanguage =
     normalizeToBcp47(parsed.detectedLanguage) ||
     normalizeToBcp47(params.lockedLanguage) ||
-    normalizeToBcp47(params.hintLanguage) ||
     'en-US';
 
   return {
@@ -1204,11 +1208,16 @@ export async function handleEdgeApiRequest(
         }
       }
 
-      if (Array.isArray(body.history)) {
+      const incomingHistory = Array.isArray(body.history)
+        ? body.history
+        : Array.isArray(body.messages)
+          ? body.messages
+          : null;
+      if (incomingHistory) {
         const existingKeys = new Set(
           record.history.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1000)}`)
         );
-        for (const rawItem of body.history.slice(-100)) {
+        for (const rawItem of incomingHistory.slice(-100)) {
           if (!rawItem || typeof rawItem !== 'object') continue;
           const item = rawItem as Record<string, unknown>;
           const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
@@ -1959,7 +1968,7 @@ export async function handleEdgeApiRequest(
       const setupReply =
         'NOVA server is live! Add GEMINI_API_KEY in Environment Variables / Secrets to enable live AI replies.';
       const now = Date.now();
-      const lang = effectiveLockedLang || body.hintLanguage || 'en-US';
+      const lang = effectiveLockedLang || 'en-US';
       if (cleanText) {
         record.history.push({
           id: now,
@@ -2026,7 +2035,7 @@ export async function handleEdgeApiRequest(
         audioBase64: body.audioBase64,
         audioMimeType: body.audioMimeType,
         lockedLanguage: effectiveLockedLang,
-        hintLanguage: body.hintLanguage,
+        hintLanguage: effectiveLockedLang ? body.hintLanguage : undefined,
         nativeCheckTargetLanguage,
         memories: memoriesList,
         moodProfile: preMoodProfile,

@@ -469,7 +469,7 @@ export async function runNovaChatTurn(params: {
   const effectiveLang =
     finalLang.language ||
     normalizeToBcp47(parsed.detectedLanguage) ||
-    hintLang ||
+    settings.lockedLanguage ||
     'en-US';
 
   // Execute explicit personality style change command if user asked for one
@@ -1213,28 +1213,6 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
                     text: transcriptCheck.cleanText,
                   })
                 );
-
-                // Lock initial language on very first confident full phrase (minimum 6 chars to avoid partial streaming word errors)
-                if (!activeLockedLanguage && transcriptCheck.cleanText.length >= 6) {
-                  const dominantCheck = inferDominantLanguageWithConfidence(transcriptCheck.cleanText);
-                  if (dominantCheck.language && dominantCheck.confident && !dominantCheck.isAmbiguous) {
-                    const resolved = resolveNextConversationLanguage({
-                      currentLanguage: activeLockedLanguage,
-                      userText: transcriptCheck.cleanText,
-                      modelDetectedLanguage: dominantCheck.language,
-                    });
-                    if (resolved.language && resolved.didSwitch) {
-                      activeLockedLanguage = resolved.language;
-                      updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
-                      clientWs.send(
-                        JSON.stringify({
-                          type: 'language_locked',
-                          language: activeLockedLanguage,
-                        })
-                      );
-                    }
-                  }
-                }
               }
 
               currentMoodProfile = analyzeConversationMoodProfile({
@@ -1365,12 +1343,16 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
                   const hasExplicitCmd = validationTranscript
                     ? hasExplicitLanguageSwitchIntent(validationTranscript)
                     : false;
+                  const allowInitialToolLock =
+                    !activeLockedLanguage && validationTranscript.trim().length >= 2;
                   const resolved = resolveNextConversationLanguage({
                     currentLanguage: activeLockedLanguage,
                     userText: validationTranscript,
-                    modelDetectedLanguage: normalizedArg,
+                    modelDetectedLanguage: allowInitialToolLock ? normalizedArg : null,
                     modelExplicitSwitchLanguage:
-                      !activeLockedLanguage || hasExplicitCmd ? normalizedArg : null,
+                      allowInitialToolLock || (Boolean(activeLockedLanguage) && hasExplicitCmd)
+                        ? normalizedArg
+                        : null,
                   });
                   if (resolved.language && resolved.didSwitch) {
                     activeLockedLanguage = resolved.language;
@@ -1582,6 +1564,10 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       });
 
       if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+        isMicStreaming = true;
+        if (lastBillingAtMs === null) {
+          lastBillingAtMs = Date.now();
+        }
         clientWs.send(
           JSON.stringify({
             type: 'ready',

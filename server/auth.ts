@@ -106,8 +106,8 @@ export function clampElapsedTickSeconds(
   }
 
   const diffMs = Math.max(0, nowMs - prevMs);
-  // Allow 1s clock jitter tolerance; if < 450ms since last tick, deduct 0 to stop duplicate burst calls
-  if (diffMs < 450) {
+  // Block duplicate burst calls (<450ms for multi-second ticks, <150ms for single-second Stop Mic flush)
+  if (diffMs < 150 || (diffMs < 450 && safeReq > 1)) {
     return 0;
   }
 
