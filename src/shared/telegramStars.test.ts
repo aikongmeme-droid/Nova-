@@ -395,3 +395,292 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     globalThis.fetch = originalFetch;
   }
 });
+
+test('cache-clear recovery: GET /api/user-state returns exact KV remainingSeconds (not 1800) and blocks stale 1800 overwrites', async () => {
+  const mockBotToken = '999999:CACHE_TEST_BOT';
+  const kv = createMockKv();
+  const tgUserId = 445566778;
+  const initData = signTestTelegramInitData(mockBotToken, tgUserId);
+  const env = {
+    TELEGRAM_BOT_TOKEN: mockBotToken,
+    NOVA_KV: kv,
+    runtimeName: 'test-worker',
+  };
+
+  // 1. First ever GET /api/user-state for new user creates record and returns isNewUser: true, 1800s, and sessionToken
+  const firstGet = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+        initData
+      )}`,
+      { method: 'GET' }
+    ),
+    env
+  );
+  assert.equal(firstGet!.status, 200);
+  const firstJson = (await firstGet!.json()) as {
+    isNewUser: boolean;
+    didDailyReset: boolean;
+    remainingSeconds: number;
+    remainingMinutes: number;
+    sessionToken?: string;
+    balance: { totalSecondsRemaining: number };
+  };
+  assert.equal(firstJson.isNewUser, true);
+  assert.equal(firstJson.didDailyReset, false);
+  assert.equal(firstJson.remainingSeconds, 1800);
+  assert.equal(firstJson.remainingMinutes, 30);
+  assert.ok(firstJson.sessionToken);
+
+  // 2. User talks and remainingSeconds drops to 1785 via POST /api/user-state
+  const postDrop = await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/user-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': firstJson.sessionToken!,
+      },
+      body: JSON.stringify({
+        telegram_user_id: String(tgUserId),
+        remainingSeconds: 1785,
+      }),
+    }),
+    env
+  );
+  assert.equal(postDrop!.status, 200);
+  const dropJson = (await postDrop!.json()) as {
+    remainingSeconds: number;
+    balance: { freeSecondsRemaining: number; totalSecondsRemaining: number };
+  };
+  assert.equal(dropJson.remainingSeconds, 1785);
+  assert.equal(dropJson.balance.freeSecondsRemaining, 1785);
+
+  // 3. Repeat same remainingSeconds (idempotent Stop + visibilitychange + pagehide) does NOT double-deduct
+  const postRepeat = await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/user-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': firstJson.sessionToken!,
+      },
+      body: JSON.stringify({
+        telegram_user_id: String(tgUserId),
+        remainingSeconds: 1785,
+      }),
+    }),
+    env
+  );
+  const repeatJson = (await postRepeat!.json()) as { remainingSeconds: number };
+  assert.equal(repeatJson.remainingSeconds, 1785);
+
+  // 4. Stale client trying to write remainingSeconds: 1800 NEVER overwrites NOVA_KV back to 1800
+  const postStale1800 = await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/user-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': firstJson.sessionToken!,
+      },
+      body: JSON.stringify({
+        telegram_user_id: String(tgUserId),
+        remainingSeconds: 1800,
+      }),
+    }),
+    env
+  );
+  const staleJson = (await postStale1800!.json()) as { remainingSeconds: number };
+  assert.equal(staleJson.remainingSeconds, 1785);
+
+  // 5. Simulate Telegram cache clear: NO x-nova-session token, only tgInitData -> returns 1785 (NOT 1800) and isNewUser: false
+  const afterClearGet = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+        initData
+      )}`,
+      { method: 'GET' }
+    ),
+    env
+  );
+  assert.equal(afterClearGet!.status, 200);
+  const afterClearJson = (await afterClearGet!.json()) as {
+    isNewUser: boolean;
+    didDailyReset: boolean;
+    remainingSeconds: number;
+    sessionToken?: string;
+  };
+  assert.equal(afterClearJson.isNewUser, false);
+  assert.equal(afterClearJson.didDailyReset, false);
+  assert.equal(afterClearJson.remainingSeconds, 1785);
+  assert.ok(afterClearJson.sessionToken);
+
+  // 6. Security: when botToken IS set, bare telegram_user_id without HMAC initData or sessionToken is rejected with 401
+  const spoofAttempt = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}`,
+      { method: 'GET' }
+    ),
+    env
+  );
+  assert.equal(spoofAttempt!.status, 401);
+
+  // 7. When botToken is NOT set (preview mode), bare telegram_user_id still restores exact KV balance
+  const previewGet = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}`,
+      { method: 'GET' }
+    ),
+    { NOVA_KV: kv }
+  );
+  assert.equal(previewGet!.status, 200);
+  const previewJson = (await previewGet!.json()) as { remainingSeconds: number; isNewUser: boolean };
+  assert.equal(previewJson.isNewUser, false);
+  assert.equal(previewJson.remainingSeconds, 1785);
+});
+
+test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and minute ledger across cache clear', async () => {
+  const kvStore = new Map<string, string>();
+  const kv = {
+    async get(key: string) {
+      return kvStore.get(key) ?? null;
+    },
+    async put(key: string, value: string) {
+      kvStore.set(key, value);
+    },
+    async delete(key: string) {
+      kvStore.delete(key);
+    },
+  };
+
+  const botToken = '123456:TEST_FULL_CLOUD_PROFILE';
+  const env = { NOVA_KV: kv, TELEGRAM_BOT_TOKEN: botToken };
+  const tgUserId = 88991122;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+
+  // 1. Initial load creates user:88991122
+  const firstRes = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+        initData
+      )}`,
+      { method: 'GET' }
+    ),
+    env
+  );
+  assert.equal(firstRes!.status, 200);
+  const firstJson = (await firstRes!.json()) as { sessionToken?: string };
+  assert.ok(firstJson.sessionToken);
+
+  // 2. Sync 280 chat messages + voice deduction (45s) -> verify >250 messages retained
+  const baseTs = Date.now() - 300_000;
+  const manyMessages = Array.from({ length: 280 }, (_, idx) => ({
+    id: idx + 1,
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    content: `Cloud conversation turn #${idx + 1}`,
+    language: 'en-US',
+    emotion: idx % 2 === 0 ? 'activelistening' : 'friendlysmile',
+    createdAt: baseTs + idx * 1000,
+  }));
+
+  const saveRes = await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/user-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': firstJson.sessionToken!,
+      },
+      body: JSON.stringify({
+        telegram_user_id: String(tgUserId),
+        remainingSeconds: 1755,
+        elapsedSeconds: 45,
+        history: manyMessages,
+      }),
+    }),
+    env
+  );
+  assert.equal(saveRes!.status, 200);
+  const saveJson = (await saveRes!.json()) as {
+    remainingSeconds: number;
+    history: Array<{ content: string }>;
+    minuteLedger: Array<{ type: string; deltaSeconds: number }>;
+  };
+  assert.equal(saveJson.remainingSeconds, 1755);
+  assert.equal(saveJson.history.length, 280);
+  assert.ok(saveJson.minuteLedger.some((e) => e.type === 'voice_usage' && e.deltaSeconds === -45));
+
+  // 3. Simulate Telegram webhook successful_payment (+50m / 50 XTR)
+  const payload = await buildSignedInvoicePayload({
+    orderId: 'n_cloudtest01',
+    userId: `tg_${tgUserId}`,
+    minutes: 50,
+    secret: botToken,
+  });
+  const webhookRes = await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/telegram-webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: {
+          from: { id: tgUserId },
+          successful_payment: {
+            currency: 'XTR',
+            total_amount: 50,
+            invoice_payload: payload,
+            telegram_payment_charge_id: 'chg_cloudtest_01',
+          },
+        },
+      }),
+    }),
+    env
+  );
+  assert.equal(webhookRes!.status, 200);
+  const webhookJson = (await webhookRes!.json()) as { action?: string };
+  assert.equal(webhookJson.action, 'credited');
+
+  // 4. Advance stored nextFreeResetAt into past to simulate 24h boundary while paid minutes remain
+  const rawStored = JSON.parse(kvStore.get(`user:${tgUserId}`)!) as {
+    balance: { nextFreeResetAt: number; lastResetDate: string; paidSecondsRemaining: number };
+  };
+  rawStored.balance.nextFreeResetAt = Date.now() - 60_000;
+  rawStored.balance.lastResetDate = '2000-01-01';
+  kvStore.set(`user:${tgUserId}`, JSON.stringify(rawStored));
+
+  // 5. Simulate complete Telegram cache clear: fresh GET /api/user-state via initData only
+  const recoverRes = await handleEdgeApiRequest(
+    new Request(
+      `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+        initData
+      )}`,
+      { method: 'GET' }
+    ),
+    env
+  );
+  assert.equal(recoverRes!.status, 200);
+  const recovered = (await recoverRes!.json()) as {
+    kvKey: string;
+    isNewUser: boolean;
+    didDailyReset: boolean;
+    remainingSeconds: number;
+    balance: { freeSecondsRemaining: number; paidSecondsRemaining: number };
+    history: Array<{ content: string }>;
+    payments: Array<{ orderId: string; status: string; starsAmount: number; minutes: number }>;
+    minuteLedger: Array<{ type: string; deltaSeconds: number }>;
+  };
+
+  assert.equal(recovered.kvKey, `user:${tgUserId}`);
+  assert.equal(recovered.isNewUser, false);
+  assert.equal(recovered.didDailyReset, true);
+  assert.equal(recovered.balance.freeSecondsRemaining, 1800);
+  assert.equal(recovered.balance.paidSecondsRemaining, 3000);
+  assert.equal(recovered.remainingSeconds, 4800);
+  // 280 chat messages + 1 Stars purchase confirmation message = 281
+  assert.equal(recovered.history.length, 281);
+  assert.equal(recovered.payments.length, 1);
+  assert.equal(recovered.payments[0].orderId, 'n_cloudtest01');
+  assert.equal(recovered.payments[0].status, 'paid');
+  assert.equal(recovered.payments[0].starsAmount, 50);
+  assert.equal(recovered.payments[0].minutes, 50);
+  assert.ok(recovered.minuteLedger.some((m) => m.type === 'stars_purchase' && m.deltaSeconds === 3000));
+  assert.ok(recovered.minuteLedger.some((m) => m.type === 'voice_usage' && m.deltaSeconds === -45));
+  assert.ok(recovered.minuteLedger.filter((m) => m.type === 'daily_free_grant').length >= 2);
+});
+

@@ -10,6 +10,7 @@ interface TopTimerBarProps {
   totalSecondsRemaining: number;
   nextFreeResetAt?: number;
   isMicActive: boolean;
+  isLoadingBalance?: boolean;
   onDailyResetReached?: () => void;
   onOpenBuyModal: () => void;
   onOpenHistoryDrawer: () => void;
@@ -19,6 +20,7 @@ export function TopTimerBar({
   totalSecondsRemaining,
   nextFreeResetAt,
   isMicActive,
+  isLoadingBalance = false,
   onDailyResetReached,
   onOpenBuyModal,
   onOpenHistoryDrawer,
@@ -35,6 +37,7 @@ export function TopTimerBar({
 
   useEffect(() => {
     if (
+      !isLoadingBalance &&
       typeof nextFreeResetAt === 'number' &&
       Number.isFinite(nextFreeResetAt) &&
       nextFreeResetAt > 0 &&
@@ -44,13 +47,14 @@ export function TopTimerBar({
       triggeredResetAtRef.current = nextFreeResetAt;
       onDailyResetReached?.();
     }
-  }, [nextFreeResetAt, nowMs, onDailyResetReached]);
+  }, [isLoadingBalance, nextFreeResetAt, nowMs, onDailyResetReached]);
 
-  const formatted = formatCountdownSeconds(totalSecondsRemaining);
+  const formatted = isLoadingBalance ? '--:--' : formatCountdownSeconds(totalSecondsRemaining);
   const dailyResetSeconds = getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs);
   const dailyResetFormatted = format24hCountdown(dailyResetSeconds);
-  const timerColorClass =
-    totalSecondsRemaining <= 0
+  const timerColorClass = isLoadingBalance
+    ? 'nova-timer-glow animate-pulse'
+    : totalSecondsRemaining <= 0
       ? 'nova-timer-zero'
       : totalSecondsRemaining <= 120
         ? 'nova-timer-low'
@@ -62,9 +66,13 @@ export function TopTimerBar({
       <div className="pointer-events-auto flex flex-col items-start select-none">
         <div
           className="flex items-center gap-2"
-          aria-label={`Remaining conversation time ${formatted}`}
+          aria-label={
+            isLoadingBalance
+              ? 'Loading conversation time balance'
+              : `Remaining conversation time ${formatted}`
+          }
         >
-          {isMicActive && totalSecondsRemaining > 0 && (
+          {!isLoadingBalance && isMicActive && totalSecondsRemaining > 0 && (
             <span
               className="h-2.5 w-2.5 rounded-full bg-[#24ff82] shadow-[0_0_6px_#24ff82] animate-pulse shrink-0"
               aria-hidden="true"
@@ -81,7 +89,7 @@ export function TopTimerBar({
           data-testid="daily-reset-countdown"
           className="mt-1 text-[11px] font-medium text-white/70 tabular-nums tracking-wide drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
         >
-          24h free reset · {dailyResetFormatted}
+          {isLoadingBalance ? 'Loading balance...' : `24h free reset · ${dailyResetFormatted}`}
         </span>
       </div>
 

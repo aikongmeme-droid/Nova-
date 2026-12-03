@@ -106,6 +106,12 @@ function formatDateLabel(ts: number): string {
   }
 }
 
+function formatDateTime(ts: number): string {
+  const datePart = formatDateLabel(ts);
+  const timePart = formatMsgTime(ts);
+  return timePart ? `${datePart}, ${timePart}` : datePart;
+}
+
 function getDateKey(ts: number): string {
   try {
     const d = new Date(ts);
@@ -439,14 +445,15 @@ export function HistoryDrawer({
                 </div>
 
                 {payments.length > 0 && (
-                  <div className="space-y-1 max-h-24 overflow-y-auto">
-                    {payments.slice(0, 12).map((p) => (
+                  <div className="space-y-1 max-h-32 overflow-y-auto">
+                    {payments.map((p) => (
                       <div
                         key={p.orderId}
                         className="flex items-center justify-between gap-2 text-[11px] bg-white/[0.04] rounded-lg px-2 py-1 border border-white/5"
                       >
                         <span className="text-white/85 truncate">
-                          +{p.minutes}m · {p.starsAmount}★
+                          +{p.minutes}m · {p.starsAmount}★{' '}
+                          <span className="text-white/45">#{p.orderId.slice(-6)}</span>
                         </span>
                         <span
                           className={`text-[10px] font-medium shrink-0 ${
@@ -462,7 +469,7 @@ export function HistoryDrawer({
                             : p.status === 'failed'
                               ? 'Failed'
                               : 'Pending'}{' '}
-                          · {formatMsgTime(p.paidAt || p.createdAt)}
+                          · {formatDateTime(p.paidAt || p.createdAt)}
                         </span>
                       </div>
                     ))}
@@ -470,14 +477,15 @@ export function HistoryDrawer({
                 )}
 
                 {minuteLedger.length > 0 && (
-                  <ul className="space-y-1 max-h-28 overflow-y-auto text-[11px]">
-                    {minuteLedger.slice(0, 20).map((entry) => {
+                  <ul className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                    {minuteLedger.map((entry) => {
                       const isPositive = entry.deltaSeconds >= 0;
                       const mins = Math.round(Math.abs(entry.deltaSeconds) / 60);
                       const deltaLabel =
                         Math.abs(entry.deltaSeconds) < 60
                           ? `${isPositive ? '+' : '-'}${Math.abs(entry.deltaSeconds)}s`
                           : `${isPositive ? '+' : '-'}${Math.max(1, mins)}m`;
+                      const leftMins = Math.max(0, Math.floor(entry.balanceAfterSeconds / 60));
                       return (
                         <li
                           key={entry.id}
@@ -489,7 +497,7 @@ export function HistoryDrawer({
                               isPositive ? 'text-[#24ff82]' : 'text-white/60'
                             }`}
                           >
-                            {deltaLabel} · {formatMsgTime(entry.createdAt)}
+                            {deltaLabel} · {leftMins}m left · {formatDateTime(entry.createdAt)}
                           </span>
                         </li>
                       );

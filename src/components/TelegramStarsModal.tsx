@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, ExternalLink, RefreshCw, Sparkles, X } from 'lucide-react';
 import { STAR_PACKAGES, type StarPackage, type StarPackageId } from '../shared/billing';
+import { extractNumericTelegramUserId } from '../shared/telegramStars';
+import type { MinuteLedgerItem, PaymentHistoryItem } from '../shared/userStateTypes';
 import { getTelegramWebApp } from '../utils/clientIdentity';
 
 interface TelegramStarsModalProps {
@@ -28,7 +30,9 @@ interface TelegramStarsModalProps {
       language?: string | null;
       emotion?: string | null;
       createdAt: number;
-    }>
+    }>,
+    payments?: PaymentHistoryItem[],
+    minuteLedger?: MinuteLedgerItem[]
   ) => void;
 }
 
@@ -60,6 +64,7 @@ export function TelegramStarsModal({
     async (targetOrderId: string, expectedMinutes: number) => {
       setVerifying(true);
       setErrorMsg('');
+      const numericTgId = extractNumericTelegramUserId(userId);
       try {
         const res = await fetch('/api/payments/verify', {
           method: 'POST',
@@ -67,13 +72,19 @@ export function TelegramStarsModal({
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          body: JSON.stringify({ orderId: targetOrderId, tgInitData, tzOffsetMinutes }),
+          body: JSON.stringify({
+            orderId: targetOrderId,
+            userId,
+            telegram_user_id: numericTgId,
+            tgInitData,
+            tzOffsetMinutes,
+          }),
         });
         const data = await res.json();
         if (data.paid && data.balance) {
           setPaidSuccess(true);
           setCreditedMinutes(data.order?.minutes ?? expectedMinutes);
-          onPaymentConfirmed(data.balance, data.history);
+          onPaymentConfirmed(data.balance, data.history, data.payments, data.minuteLedger);
         } else {
           setErrorMsg(
             data.error ||
@@ -86,7 +97,7 @@ export function TelegramStarsModal({
         setVerifying(false);
       }
     },
-    [onPaymentConfirmed, sessionToken, tgInitData, tzOffsetMinutes]
+    [onPaymentConfirmed, sessionToken, tgInitData, tzOffsetMinutes, userId]
   );
 
   const handleBuyPackage = useCallback(
@@ -98,7 +109,8 @@ export function TelegramStarsModal({
       setOrderId('');
 
       const tg = getTelegramWebApp();
-      const isMiniApp = Boolean(tg?.openInvoice && tgInitData);
+      const numericTgId = extractNumericTelegramUserId(userId);
+      const isMiniApp = Boolean(tg?.openInvoice && (tgInitData || numericTgId));
 
       // Outside Telegram Mini App (standard browser / preview):
       // Never grant fake minutes on click — instruct user or link to Telegram bot.
@@ -119,6 +131,7 @@ export function TelegramStarsModal({
           },
           body: JSON.stringify({
             userId,
+            telegram_user_id: numericTgId,
             tgInitData,
             packageId: pkg.id,
             minutes: pkg.minutes,
@@ -190,10 +203,11 @@ export function TelegramStarsModal({
   // Poll order status while a Mini App invoice is pending
   useEffect(() => {
     if (!open || !orderId || paidSuccess) return;
+    const numericTgId = extractNumericTelegramUserId(userId) || '';
     const timer = setInterval(async () => {
       try {
         const res = await fetch(
-          `/api/payments/status/${encodeURIComponent(orderId)}?tzOffsetMinutes=${tzOffsetMinutes}&tgInitData=${encodeURIComponent(tgInitData)}`,
+          `/api/payments/status/${encodeURIComponent(orderId)}?tzOffsetMinutes=${tzOffsetMinutes}&telegram_user_id=${encodeURIComponent(numericTgId)}&userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(tgInitData)}`,
           {
             headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
           }
@@ -203,7 +217,7 @@ export function TelegramStarsModal({
         if (data.order?.status === 'paid' && data.balance) {
           setPaidSuccess(true);
           setCreditedMinutes(data.order.minutes ?? selectedPackage.minutes);
-          onPaymentConfirmed(data.balance, data.history);
+          onPaymentConfirmed(data.balance, data.history, data.payments, data.minuteLedger);
         }
       } catch {
         // ignore transient poll error
@@ -216,6 +230,7 @@ export function TelegramStarsModal({
     paidSuccess,
     tzOffsetMinutes,
     tgInitData,
+    userId,
     sessionToken,
     onPaymentConfirmed,
     selectedPackage.minutes,

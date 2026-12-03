@@ -1,3 +1,5 @@
+import { extractNumericTelegramUserId } from '../shared/telegramStars';
+
 export interface TelegramWebAppUser {
   id?: number;
   first_name?: string;
@@ -33,6 +35,19 @@ export function getTelegramWebApp(): TelegramWebAppBridge | null {
   return window.Telegram?.WebApp ?? null;
 }
 
+function parseTelegramUserIdFromInitData(initData: string): string | null {
+  if (!initData) return null;
+  try {
+    const params = new URLSearchParams(initData);
+    const userRaw = params.get('user');
+    if (!userRaw) return null;
+    const parsed = JSON.parse(userRaw) as { id?: number | string };
+    return extractNumericTelegramUserId(parsed?.id ?? null);
+  } catch {
+    return null;
+  }
+}
+
 function generateWebUserId(): string {
   const rand =
     typeof crypto !== 'undefined' && crypto.randomUUID
@@ -65,6 +80,7 @@ export function setStoredSessionToken(userId: string, token: string): void {
 
 export function rotateWebIdentity(): {
   userId: string;
+  telegramUserId: string | null;
   tgInitData: string;
   sessionToken: string;
   tzOffsetMinutes: number;
@@ -79,6 +95,7 @@ export function rotateWebIdentity(): {
   }
   return {
     userId: nextId,
+    telegramUserId: null,
     tgInitData: '',
     sessionToken: '',
     tzOffsetMinutes: new Date().getTimezoneOffset(),
@@ -88,6 +105,7 @@ export function rotateWebIdentity(): {
 
 export function getClientIdentity(): {
   userId: string;
+  telegramUserId: string | null;
   tgInitData: string;
   sessionToken: string;
   tzOffsetMinutes: number;
@@ -97,11 +115,15 @@ export function getClientIdentity(): {
   const tgInitData = tg?.initData || '';
   const tgUser = tg?.initDataUnsafe?.user;
   const tzOffsetMinutes = new Date().getTimezoneOffset();
+  const telegramUserId =
+    extractNumericTelegramUserId(tgUser?.id ?? null) ||
+    parseTelegramUserIdFromInitData(tgInitData);
 
-  if (tgUser?.id && tgInitData) {
-    const userId = `tg_${tgUser.id}`;
+  if (telegramUserId || tgInitData) {
+    const userId = telegramUserId ? `tg_${telegramUserId}` : generateWebUserId();
     return {
       userId,
+      telegramUserId,
       tgInitData,
       sessionToken: getStoredSessionToken(userId),
       tzOffsetMinutes,
@@ -122,6 +144,7 @@ export function getClientIdentity(): {
 
   return {
     userId: stored,
+    telegramUserId: null,
     tgInitData: '',
     sessionToken: getStoredSessionToken(stored),
     tzOffsetMinutes,

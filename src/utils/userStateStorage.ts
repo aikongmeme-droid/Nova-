@@ -64,10 +64,10 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
             ? Math.max(0, Math.floor(parsed.balance.secondsUntilDailyReset))
             : undefined,
       },
-      history: Array.isArray(parsed.history) ? parsed.history.slice(-250) : [],
+      history: Array.isArray(parsed.history) ? parsed.history.slice(-1500) : [],
       memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
-      payments: Array.isArray(parsed.payments) ? parsed.payments.slice(0, 100) : [],
-      minuteLedger: Array.isArray(parsed.minuteLedger) ? parsed.minuteLedger.slice(0, 200) : [],
+      payments: Array.isArray(parsed.payments) ? parsed.payments.slice(0, 300) : [],
+      minuteLedger: Array.isArray(parsed.minuteLedger) ? parsed.minuteLedger.slice(0, 500) : [],
       settings: parsed.settings ?? {
         memoryEnabled: true,
         subtitlesEnabled: true,
@@ -102,10 +102,10 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
         nextFreeResetAt: snapshot.balance.nextFreeResetAt,
         secondsUntilDailyReset: snapshot.balance.secondsUntilDailyReset,
       },
-      history: snapshot.history.slice(-250),
+      history: snapshot.history.slice(-1500),
       memories: snapshot.memories.slice(0, 100),
-      payments: snapshot.payments.slice(0, 100),
-      minuteLedger: snapshot.minuteLedger.slice(0, 200),
+      payments: snapshot.payments.slice(0, 300),
+      minuteLedger: snapshot.minuteLedger.slice(0, 500),
       settings: snapshot.settings,
       updatedAt: snapshot.updatedAt || Date.now(),
     };

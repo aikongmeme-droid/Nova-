@@ -16,6 +16,7 @@ import {
   getAllPaymentOrdersForUser,
   getMinuteLedger,
   getOrRefreshUserBalance,
+  getOrRefreshUserBalanceWithMeta,
   getPaidOrdersForUser,
   getPaymentOrder,
   getRecentMessages,
@@ -88,7 +89,24 @@ function extractIncomingToken(req: express.Request): string | undefined {
   return undefined;
 }
 
-function authenticateExistingRequest(req: express.Request): string | null {
+function extractUnsafeTelegramUserId(initData: string): string | null {
+  if (!initData) return null;
+  try {
+    const params = new URLSearchParams(initData);
+    const userJson = params.get('user');
+    if (!userJson) return null;
+    const parsed = JSON.parse(userJson) as { id?: number | string };
+    const numeric = extractNumericTelegramUserId(parsed?.id ?? null);
+    return numeric ? `tg_${numeric}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function authenticateExistingRequestWithMeta(req: express.Request): {
+  userId: string | null;
+  viaTelegram: boolean;
+} {
   const tgInitData =
     typeof req.body?.tgInitData === 'string'
       ? req.body.tgInitData
@@ -96,41 +114,83 @@ function authenticateExistingRequest(req: express.Request): string | null {
         ? req.query.tgInitData
         : '';
 
+  const rawTgId =
+    req.body?.telegram_user_id !== undefined && req.body?.telegram_user_id !== null
+      ? req.body.telegram_user_id
+      : req.query?.telegram_user_id;
+  const numericTgParam = extractNumericTelegramUserId(
+    typeof rawTgId === 'string' || typeof rawTgId === 'number' ? rawTgId : null
+  );
+  const botToken = getTelegramBotConfig().configured;
+
   if (tgInitData) {
     const verified = verifyTelegramWebAppInitData(tgInitData);
     if (verified.valid && verified.telegramUserId) {
-      return verified.telegramUserId;
+      return { userId: verified.telegramUserId, viaTelegram: true };
+    }
+    if (!botToken) {
+      const unsafeUid = extractUnsafeTelegramUserId(tgInitData);
+      if (unsafeUid) {
+        return { userId: unsafeUid, viaTelegram: true };
+      }
     }
   }
 
   const token = extractIncomingToken(req);
   const verifiedUserId = verifySessionToken(token);
-  if (!verifiedUserId) {
-    return null;
+  if (verifiedUserId) {
+    const requestedUserId =
+      typeof req.body?.userId === 'string'
+        ? req.body.userId.trim()
+        : typeof req.query?.userId === 'string'
+          ? req.query.userId.trim()
+          : '';
+
+    if (requestedUserId && requestedUserId !== verifiedUserId) {
+      return { userId: null, viaTelegram: false };
+    }
+    if (numericTgParam && verifiedUserId !== `tg_${numericTgParam}`) {
+      return { userId: null, viaTelegram: false };
+    }
+    return { userId: verifiedUserId, viaTelegram: verifiedUserId.startsWith('tg_') };
   }
 
-  const requestedUserId =
-    typeof req.body?.userId === 'string'
-      ? req.body.userId.trim()
-      : typeof req.query?.userId === 'string'
-        ? req.query.userId.trim()
-        : '';
-
-  if (requestedUserId && requestedUserId !== verifiedUserId) {
-    return null;
+  if (!botToken && numericTgParam && numericTgParam.length >= 3 && numericTgParam.length <= 20) {
+    return { userId: `tg_${numericTgParam}`, viaTelegram: true };
   }
 
-  return verifiedUserId;
+  return { userId: null, viaTelegram: false };
 }
 
-function buildNodeUnifiedUserState(userId: string, tzOffsetMinutes = 0) {
-  const balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+function authenticateExistingRequest(req: express.Request): string | null {
+  return authenticateExistingRequestWithMeta(req).userId;
+}
+
+function buildNodeUnifiedUserState(
+  userId: string,
+  tzOffsetMinutes = 0,
+  meta?: {
+    isNewUser?: boolean;
+    didDailyReset?: boolean;
+    sessionToken?: string;
+    balance?: ReturnType<typeof getOrRefreshUserBalance>;
+  }
+) {
+  let balance = meta?.balance;
+  let isNewUser = Boolean(meta?.isNewUser);
+  let didDailyReset = Boolean(meta?.didDailyReset);
+  if (!balance) {
+    const balMeta = getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes);
+    balance = balMeta.balance;
+    isNewUser = balMeta.isNewUser;
+    didDailyReset = balMeta.didDailyReset;
+  }
   const settings = getUserSettings(userId);
-  const history = getRecentMessages(userId, 500);
+  const history = getRecentMessages(userId, 1500);
   const memories = getUserMemories(userId, 100);
-  const payments = getAllPaymentOrdersForUser(userId, 100);
-  const operations = getPaidOrdersForUser(userId, 50);
-  const minuteLedger = getMinuteLedger(userId, 200);
+  const payments = getAllPaymentOrdersForUser(userId, 300);
+  const operations = getPaidOrdersForUser(userId, 300);
+  const minuteLedger = getMinuteLedger(userId, 500);
   const { configured: telegramBotConfigured, botUsername: telegramBotUsername } =
     getTelegramBotConfig();
   const numericTgId = extractNumericTelegramUserId(userId);
@@ -143,6 +203,11 @@ function buildNodeUnifiedUserState(userId: string, tzOffsetMinutes = 0) {
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    remainingSeconds: balance.totalSecondsRemaining,
+    remainingMinutes: Number((balance.totalSecondsRemaining / 60).toFixed(2)),
+    isNewUser,
+    didDailyReset,
+    ...(meta?.sessionToken ? { sessionToken: meta.sessionToken } : {}),
     settings,
     history,
     memories,
@@ -171,13 +236,32 @@ async function startServer() {
 
   app.post('/api/session', async (req, res) => {
     try {
-      const { userId: rawUserId, tgInitData, tzOffsetMinutes = 0 } = req.body ?? {};
+      const {
+        userId: rawUserId,
+        telegram_user_id: rawTelegramUserId,
+        tgInitData,
+        tzOffsetMinutes = 0,
+      } = req.body ?? {};
       let userId: string | null = null;
+      const botConfigured = getTelegramBotConfig().configured;
 
       if (typeof tgInitData === 'string' && tgInitData) {
         const verified = verifyTelegramWebAppInitData(tgInitData);
         if (verified.valid && verified.telegramUserId) {
           userId = verified.telegramUserId;
+        } else if (!botConfigured) {
+          userId = extractUnsafeTelegramUserId(tgInitData);
+        }
+      }
+
+      if (!userId && !botConfigured) {
+        const numericTg = extractNumericTelegramUserId(
+          typeof rawTelegramUserId === 'string' || typeof rawTelegramUserId === 'number'
+            ? rawTelegramUserId
+            : null
+        );
+        if (numericTg && numericTg.length >= 3 && numericTg.length <= 20) {
+          userId = `tg_${numericTg}`;
         }
       }
 
@@ -198,12 +282,11 @@ async function startServer() {
       }
 
       const sessionToken = signSessionToken(userId);
-      const unified = buildNodeUnifiedUserState(userId, Number(tzOffsetMinutes) || 0);
-
-      res.json({
-        ...unified,
+      const unified = buildNodeUnifiedUserState(userId, Number(tzOffsetMinutes) || 0, {
         sessionToken,
       });
+
+      res.json(unified);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to initialize session',
@@ -213,13 +296,14 @@ async function startServer() {
 
   app.get('/api/user-state', (req, res) => {
     try {
-      const userId = authenticateExistingRequest(req);
-      if (!userId) {
+      const auth = authenticateExistingRequestWithMeta(req);
+      if (!auth.userId) {
         res.status(401).json({ error: 'Unauthorized session' });
         return;
       }
       const tz = Number(req.query?.tzOffsetMinutes || 0) || 0;
-      res.json(buildNodeUnifiedUserState(userId, tz));
+      const sessionToken = auth.viaTelegram ? signSessionToken(auth.userId) : undefined;
+      res.json(buildNodeUnifiedUserState(auth.userId, tz, { sessionToken }));
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load user state',
@@ -229,21 +313,37 @@ async function startServer() {
 
   app.post('/api/user-state', (req, res) => {
     try {
-      const userId = authenticateExistingRequest(req);
-      if (!userId) {
+      const auth = authenticateExistingRequestWithMeta(req);
+      if (!auth.userId) {
         res.status(401).json({ error: 'Unauthorized session' });
         return;
       }
+      const userId = auth.userId;
       const body = req.body ?? {};
       const tz = Number(body.tzOffsetMinutes) || 0;
-      getOrRefreshUserBalance(userId, tz);
+      const initialMeta = getOrRefreshUserBalanceWithMeta(userId, tz);
+      const currentTotal = initialMeta.balance.totalSecondsRemaining;
 
-      const safeElapsed = clampElapsedTickSeconds(
-        userId,
-        Number(body.elapsedSeconds) || 0
-      );
+      let requestedDeduct = 0;
+      if (typeof body.remainingSeconds === 'number' && Number.isFinite(body.remainingSeconds)) {
+        const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+        if (targetRemaining < currentTotal) {
+          const gap = currentTotal - targetRemaining;
+          if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+            const reqElapsed = Math.max(0, Math.min(30, Math.floor(body.elapsedSeconds)));
+            requestedDeduct = Math.min(gap, reqElapsed);
+          } else {
+            requestedDeduct = Math.min(30, gap);
+          }
+        }
+      } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+        requestedDeduct = Number(body.elapsedSeconds) || 0;
+      }
+
+      const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
+      let latestBalance = initialMeta.balance;
       if (safeElapsed > 0) {
-        applyUsageTick(userId, safeElapsed, tz);
+        latestBalance = applyUsageTick(userId, safeElapsed, tz);
       }
 
       if (body.settings && typeof body.settings === 'object') {
@@ -272,7 +372,13 @@ async function startServer() {
         syncOfflineHistoryMessages(userId, incomingHistory);
       }
 
-      res.json(buildNodeUnifiedUserState(userId, tz));
+      res.json(
+        buildNodeUnifiedUserState(userId, tz, {
+          balance: latestBalance,
+          isNewUser: initialMeta.isNewUser,
+          didDailyReset: initialMeta.didDailyReset,
+        })
+      );
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to save user state',
@@ -296,7 +402,7 @@ async function startServer() {
       res.json({
         balance,
         mode: resolveNovaMode(balance),
-        minuteLedger: getMinuteLedger(userId, 200),
+        minuteLedger: getMinuteLedger(userId, 500),
       });
     } catch (err) {
       res.status(500).json({
@@ -376,10 +482,10 @@ async function startServer() {
         tzOffsetMinutes: tz,
       });
 
-      const history = getRecentMessages(userId, 500);
+      const history = getRecentMessages(userId, 1500);
       const memories = getUserMemories(userId, 100);
-      const payments = getAllPaymentOrdersForUser(userId, 100);
-      const minuteLedger = getMinuteLedger(userId, 200);
+      const payments = getAllPaymentOrdersForUser(userId, 300);
+      const minuteLedger = getMinuteLedger(userId, 500);
 
       res.json({
         ...result,
@@ -405,11 +511,11 @@ async function startServer() {
       return;
     }
     res.json({
-      history: getRecentMessages(userId, 500),
+      history: getRecentMessages(userId, 1500),
       memories: getUserMemories(userId, 100),
-      operations: getPaidOrdersForUser(userId, 50),
-      payments: getAllPaymentOrdersForUser(userId, 100),
-      minuteLedger: getMinuteLedger(userId, 200),
+      operations: getPaidOrdersForUser(userId, 300),
+      payments: getAllPaymentOrdersForUser(userId, 300),
+      minuteLedger: getMinuteLedger(userId, 500),
       settings: getUserSettings(userId),
     });
   });
@@ -425,8 +531,8 @@ async function startServer() {
       ok: true,
       history: [],
       memories: [],
-      payments: getAllPaymentOrdersForUser(userId, 100),
-      minuteLedger: getMinuteLedger(userId, 200),
+      payments: getAllPaymentOrdersForUser(userId, 300),
+      minuteLedger: getMinuteLedger(userId, 500),
       lockedLanguage: null,
     });
   });
@@ -564,10 +670,10 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    const history = getRecentMessages(order.userId, 500);
-    const operations = getPaidOrdersForUser(order.userId, 50);
-    const payments = getAllPaymentOrdersForUser(order.userId, 100);
-    const minuteLedger = getMinuteLedger(order.userId, 200);
+    const history = getRecentMessages(order.userId, 1500);
+    const operations = getPaidOrdersForUser(order.userId, 300);
+    const payments = getAllPaymentOrdersForUser(order.userId, 300);
+    const minuteLedger = getMinuteLedger(order.userId, 500);
     res.json({ order, balance, history, operations, payments, minuteLedger });
   });
 
@@ -600,10 +706,10 @@ async function startServer() {
       const balance = result.order
         ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0)
         : null;
-      const history = result.order ? getRecentMessages(result.order.userId, 500) : undefined;
-      const operations = result.order ? getPaidOrdersForUser(result.order.userId, 50) : undefined;
-      const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 100) : undefined;
-      const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 200) : undefined;
+      const history = result.order ? getRecentMessages(result.order.userId, 1500) : undefined;
+      const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : undefined;
+      const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : undefined;
+      const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 500) : undefined;
       res.json({ ...result, balance, history, operations, payments, minuteLedger });
     } catch (err) {
       res.status(500).json({

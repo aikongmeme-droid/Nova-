@@ -79,12 +79,13 @@ interface BalanceState {
 export default function App() {
   const identityRef = useRef(getClientIdentity());
 
+  const [balanceLoaded, setBalanceLoaded] = useState<boolean>(false);
   const [balance, setBalance] = useState<BalanceState>(() => ({
-    freeSecondsRemaining: 1800,
+    freeSecondsRemaining: 0,
     paidSecondsRemaining: 0,
-    totalSecondsRemaining: 1800,
-    nextFreeResetAt: Date.now() + 24 * 60 * 60 * 1000,
-    secondsUntilDailyReset: 24 * 60 * 60,
+    totalSecondsRemaining: 0,
+    nextFreeResetAt: undefined,
+    secondsUntilDailyReset: undefined,
   }));
   const balanceRef = useRef<BalanceState>(balance);
   const [starPackages, setStarPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
@@ -204,7 +205,7 @@ export default function App() {
     if (!stateHydratedRef.current) return;
     saveLocalUserState({
       userId: identityRef.current.userId,
-      telegram_user_id: null,
+      telegram_user_id: identityRef.current.telegramUserId ?? null,
       balance: balanceRef.current,
       history: historyRef.current,
       memories: memoriesRef.current,
@@ -274,6 +275,11 @@ export default function App() {
   }, []);
 
   const stopAllAudioPipeline = useCallback(() => {
+    const wasActiveSession =
+      isActiveRef.current ||
+      usingFallbackRef.current ||
+      Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+
     setVoiceInitPhase('stopping');
     isActiveRef.current = false;
     statusRef.current = 'paused';
@@ -381,38 +387,54 @@ export default function App() {
       });
     };
 
-    if (id.sessionToken || id.tgInitData) {
-      if (wasFallback || !hadOpenLiveWs) {
-        const pendingSec = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
-        pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
-        void fetch('/api/user-state', {
-          method: 'POST',
-          keepalive: true,
-          headers: {
-            'Content-Type': 'application/json',
-            ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-          },
-          body: JSON.stringify({
-            userId: id.userId,
-            tgInitData: id.tgInitData,
-            tzOffsetMinutes: id.tzOffsetMinutes,
-            elapsedSeconds: pendingSec,
-          }),
+    if (
+      stateHydratedRef.current &&
+      wasActiveSession &&
+      (id.sessionToken || id.tgInitData || id.telegramUserId)
+    ) {
+      const pendingSec =
+        wasFallback || !hadOpenLiveWs
+          ? Math.min(30, Math.max(0, pendingFallbackSecondsRef.current))
+          : 0;
+      pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
+
+      void fetch('/api/user-state', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+        },
+        body: JSON.stringify({
+          userId: id.userId,
+          telegram_user_id: id.telegramUserId,
+          tgInitData: id.tgInitData,
+          tzOffsetMinutes: id.tzOffsetMinutes,
+          remainingSeconds: balanceRef.current.totalSecondsRemaining,
+          elapsedSeconds: pendingSec,
+          ...(historyRef.current.length > 0 ? { history: historyRef.current.slice(-50) } : {}),
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
+          if (Array.isArray(data?.payments)) setPayments(data.payments);
+          if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+          if (Array.isArray(data?.history)) setHistory(data.history);
+          if (Array.isArray(data?.memories)) setMemories(data.memories);
         })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
-            if (Array.isArray(data?.payments)) setPayments(data.payments);
-            if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
-          })
-          .catch(() => {
+        .catch(() => {
+          if (pendingSec > 0) {
             pendingFallbackSecondsRef.current += pendingSec;
-          });
-      } else {
-        pendingFallbackSecondsRef.current = 0;
+          }
+        });
+
+      if (hadOpenLiveWs) {
         window.setTimeout(() => {
           void fetch(
-            `/api/user-state?userId=${encodeURIComponent(id.userId)}&tgInitData=${encodeURIComponent(
+            `/api/user-state?telegram_user_id=${encodeURIComponent(
+              id.telegramUserId || ''
+            )}&userId=${encodeURIComponent(id.userId)}&tgInitData=${encodeURIComponent(
               id.tgInitData
             )}&tzOffsetMinutes=${id.tzOffsetMinutes}`,
             {
@@ -458,6 +480,7 @@ export default function App() {
     } catch {
       // ignore outside Telegram
     }
+    identityRef.current = getClientIdentity();
 
     const player = new PcmAudioPlayer({
       onLevelChange: (lvl) => {
@@ -484,8 +507,29 @@ export default function App() {
       if (typeof data.kvBound === 'boolean') {
         kvBoundRef.current = data.kvBound;
       }
+      if (typeof data.userId === 'string' && data.userId) {
+        identityRef.current.userId = data.userId;
+      }
+      if (typeof data.telegram_user_id === 'string' && data.telegram_user_id) {
+        identityRef.current.telegramUserId = data.telegram_user_id;
+      }
+      if (typeof data.sessionToken === 'string' && data.sessionToken && identityRef.current.userId) {
+        identityRef.current.sessionToken = data.sessionToken;
+        setStoredSessionToken(identityRef.current.userId, data.sessionToken);
+      }
       if (data.balance && typeof data.balance === 'object') {
-        setBalance(data.balance as BalanceState);
+        const srvBal = data.balance as BalanceState;
+        balanceRef.current = srvBal;
+        setBalance(srvBal);
+      } else if (typeof data.remainingSeconds === 'number' && Number.isFinite(data.remainingSeconds)) {
+        const total = Math.max(0, Math.floor(data.remainingSeconds));
+        const fallbackBal: BalanceState = {
+          freeSecondsRemaining: total,
+          paidSecondsRemaining: 0,
+          totalSecondsRemaining: total,
+        };
+        balanceRef.current = fallbackBal;
+        setBalance(fallbackBal);
       }
       if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
         setStarPackages(data.starPackages as readonly StarPackage[]);
@@ -530,139 +574,133 @@ export default function App() {
     };
 
     const cachedLocal = loadLocalUserState(identityRef.current.userId);
-    if (cachedLocal) {
-      const refreshedLocal = enrichBalanceState(
-        refreshDailyAllowance(
-          {
-            userId: cachedLocal.userId,
-            lastResetDate: getLocalDateKey(
-              identityRef.current.tzOffsetMinutes,
-              new Date(cachedLocal.updatedAt || Date.now())
-            ),
-            freeSecondsRemaining: cachedLocal.balance.freeSecondsRemaining,
-            paidSecondsRemaining: cachedLocal.balance.paidSecondsRemaining,
-            nextFreeResetAt: cachedLocal.balance.nextFreeResetAt,
-          },
-          getLocalDateKey(identityRef.current.tzOffsetMinutes)
-        )
-      );
-      setBalance(refreshedLocal);
-      if (cachedLocal.history.length > 0) setHistory(cachedLocal.history);
-      if (cachedLocal.memories.length > 0) setMemories(cachedLocal.memories);
-      if (cachedLocal.payments.length > 0) setPayments(cachedLocal.payments);
-      if (cachedLocal.minuteLedger.length > 0) setMinuteLedger(cachedLocal.minuteLedger);
-      setMemoryEnabled(Boolean(cachedLocal.settings.memoryEnabled));
-      setSubtitlesEnabled(Boolean(cachedLocal.settings.subtitlesEnabled));
-      if (cachedLocal.settings.lockedLanguage) {
-        lockedLanguageRef.current = cachedLocal.settings.lockedLanguage;
-        setLockedLanguage(cachedLocal.settings.lockedLanguage);
-        speechSyncRef.current.setLanguage(cachedLocal.settings.lockedLanguage);
-      }
-      if (cachedLocal.settings.personalityArchetype) {
-        const normalized = normalizePersonalityArchetype(
-          cachedLocal.settings.personalityArchetype
-        );
-        personalityArchetypeRef.current = normalized;
-        setPersonalityArchetype(normalized);
-        setAdaptedStyle(getPersonalityArchetypeSpec(normalized).label);
-      }
-      if (cachedLocal.settings.personalityTraits) {
-        personalityTraitsRef.current = cachedLocal.settings.personalityTraits;
-        setPersonalityTraits(cachedLocal.settings.personalityTraits);
-      }
-    }
 
     const initSession = async () => {
-      const attempt = async (idState: typeof identityRef.current) => {
-        const res = await fetch('/api/session', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(idState.sessionToken ? { 'x-nova-session': idState.sessionToken } : {}),
-          },
-          body: JSON.stringify({
-            userId: idState.userId,
-            tgInitData: idState.tgInitData,
-            tzOffsetMinutes: idState.tzOffsetMinutes,
-          }),
-        });
-        return res;
-      };
+      const idState = identityRef.current;
 
-      let res = await attempt(identityRef.current);
-      if (res.status === 401 && !identityRef.current.isTelegramMiniApp) {
-        identityRef.current = rotateWebIdentity();
-        res = await attempt(identityRef.current);
-      }
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
-        const hasPublicKey = Boolean(getSafeViteGeminiApiKey());
-        throw new Error(
-          hasPublicKey
-            ? 'Backend /api/session is unavailable on this static host.'
-            : 'Failed to initialize NOVA session.'
-        );
-      }
-      const data = await res.json();
-      if (data.userId) identityRef.current.userId = data.userId;
-      if (data.sessionToken && data.userId) {
-        identityRef.current.sessionToken = data.sessionToken;
-        setStoredSessionToken(data.userId, data.sessionToken);
-      }
-      applyServerStatePayload(data);
-
-      // Explicitly load full profile from /api/user-state (NOVA_KV user:<telegram_user_id>)
-      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
-      const localAfterId = loadLocalUserState(userId);
-      try {
+      // 1. Always query GET /api/user-state FIRST with telegram_user_id / initData before initializing timer
+      let stateData: Record<string, unknown> | null = null;
+      if (idState.telegramUserId || idState.tgInitData || idState.sessionToken) {
         const stateRes = await fetch(
-          `/api/user-state?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
-            tgInitData
-          )}&tzOffsetMinutes=${tzOffsetMinutes}`,
+          `/api/user-state?telegram_user_id=${encodeURIComponent(
+            idState.telegramUserId || ''
+          )}&userId=${encodeURIComponent(idState.userId)}&tgInitData=${encodeURIComponent(
+            idState.tgInitData
+          )}&tzOffsetMinutes=${idState.tzOffsetMinutes}`,
           {
-            headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
+            headers: idState.sessionToken ? { 'x-nova-session': idState.sessionToken } : undefined,
           }
         );
-        if (stateRes.ok) {
-          const stateData = await stateRes.json();
-          applyServerStatePayload(stateData);
-
-          // If NOVA_KV is not yet bound or server history was empty while localStorage has messages, push offline cache up
-          const serverHistLen = Array.isArray(stateData.history)
-            ? stateData.history.length
-            : 0;
-          if (localAfterId && localAfterId.history.length > serverHistLen) {
-            const syncRes = await fetch('/api/user-state', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-              },
-              body: JSON.stringify({
-                userId,
-                tgInitData,
-                tzOffsetMinutes,
-                history: localAfterId.history,
-                settings: localAfterId.settings,
-              }),
-            });
-            if (syncRes.ok) {
-              const syncedData = await syncRes.json();
-              applyServerStatePayload(syncedData);
-            }
-          }
+        const stateCt = stateRes.headers.get('content-type') || '';
+        if (stateRes.ok && stateCt.includes('application/json')) {
+          stateData = (await stateRes.json()) as Record<string, unknown>;
+        } else if (stateRes.status !== 401) {
+          throw new Error('Failed to load NOVA balance from server.');
         }
-      } catch {
-        // retain /api/session + localStorage state on transient network failure
       }
+
+      // 2. Fallback to POST /api/session only when unauthorized (e.g. fresh web browser or expired token)
+      if (!stateData) {
+        const attemptSession = async (idArg: typeof identityRef.current) => {
+          return fetch('/api/session', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idArg.sessionToken ? { 'x-nova-session': idArg.sessionToken } : {}),
+            },
+            body: JSON.stringify({
+              userId: idArg.userId,
+              telegram_user_id: idArg.telegramUserId,
+              tgInitData: idArg.tgInitData,
+              tzOffsetMinutes: idArg.tzOffsetMinutes,
+            }),
+          });
+        };
+
+        let sessRes = await attemptSession(identityRef.current);
+        if (sessRes.status === 401 && !identityRef.current.isTelegramMiniApp) {
+          identityRef.current = rotateWebIdentity();
+          sessRes = await attemptSession(identityRef.current);
+        }
+        const sessCt = sessRes.headers.get('content-type') || '';
+        if (!sessRes.ok || !sessCt.includes('application/json')) {
+          const hasPublicKey = Boolean(getSafeViteGeminiApiKey());
+          throw new Error(
+            hasPublicKey
+              ? 'Backend /api/session is unavailable on this static host.'
+              : 'Failed to initialize NOVA session.'
+          );
+        }
+        stateData = (await sessRes.json()) as Record<string, unknown>;
+      }
+
+      applyServerStatePayload(stateData);
+
+      // Push offline local history ONLY if non-empty local cache has messages server lacks (never push balance/1800)
+      const resolvedUid = identityRef.current.userId;
+      const localAfterId = loadLocalUserState(resolvedUid);
+      const serverHistLen = Array.isArray(stateData.history) ? stateData.history.length : 0;
+      if (localAfterId && localAfterId.history.length > serverHistLen) {
+        try {
+          const syncRes = await fetch('/api/user-state', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(identityRef.current.sessionToken
+                ? { 'x-nova-session': identityRef.current.sessionToken }
+                : {}),
+            },
+            body: JSON.stringify({
+              userId: resolvedUid,
+              telegram_user_id: identityRef.current.telegramUserId,
+              tgInitData: identityRef.current.tgInitData,
+              tzOffsetMinutes: identityRef.current.tzOffsetMinutes,
+              history: localAfterId.history,
+            }),
+          });
+          if (syncRes.ok) {
+            const syncedData = (await syncRes.json()) as Record<string, unknown>;
+            applyServerStatePayload(syncedData);
+          }
+        } catch {
+          // ignore transient history sync error
+        }
+      }
+
       stateHydratedRef.current = true;
+      setBalanceLoaded(true);
     };
 
     const sessionPromise = initSession().catch(() => {
-      stateHydratedRef.current = true;
-      if (!cachedLocal) {
+      if (cachedLocal) {
+        const refreshedLocal = enrichBalanceState(
+          refreshDailyAllowance(
+            {
+              userId: cachedLocal.userId,
+              lastResetDate: getLocalDateKey(
+                identityRef.current.tzOffsetMinutes,
+                new Date(cachedLocal.updatedAt || Date.now())
+              ),
+              freeSecondsRemaining: cachedLocal.balance.freeSecondsRemaining,
+              paidSecondsRemaining: cachedLocal.balance.paidSecondsRemaining,
+              nextFreeResetAt: cachedLocal.balance.nextFreeResetAt,
+            },
+            getLocalDateKey(identityRef.current.tzOffsetMinutes)
+          )
+        );
+        balanceRef.current = refreshedLocal;
+        setBalance(refreshedLocal);
+        if (cachedLocal.history.length > 0) setHistory(cachedLocal.history);
+        if (cachedLocal.memories.length > 0) setMemories(cachedLocal.memories);
+        if (cachedLocal.payments.length > 0) setPayments(cachedLocal.payments);
+        if (cachedLocal.minuteLedger.length > 0) setMinuteLedger(cachedLocal.minuteLedger);
+        setMemoryEnabled(Boolean(cachedLocal.settings.memoryEnabled));
+        setSubtitlesEnabled(Boolean(cachedLocal.settings.subtitlesEnabled));
+      } else {
         setErrorBanner('Unable to reach NOVA server. Please check your internet connection.');
       }
+      stateHydratedRef.current = true;
+      setBalanceLoaded(true);
     });
     sessionReadyPromiseRef.current = sessionPromise;
 
@@ -672,17 +710,42 @@ export default function App() {
     };
   }, [applyEmotionState, stopAllAudioPipeline, syncStatus]);
 
-  // Pause conversation automatically if app goes to background, closes, or hides
+  // Pause conversation and persist current remainingSeconds if app goes to background, closes, or hides
   useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.hidden && isActiveRef.current) {
+    const flushRemainingOnHide = () => {
+      if (!stateHydratedRef.current) return;
+      if (isActiveRef.current) {
         stopAllAudioPipeline();
+        return;
+      }
+      const id = identityRef.current;
+      if (!id.sessionToken && !id.tgInitData && !id.telegramUserId) return;
+      void fetch('/api/user-state', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+        },
+        body: JSON.stringify({
+          userId: id.userId,
+          telegram_user_id: id.telegramUserId,
+          tgInitData: id.tgInitData,
+          tzOffsetMinutes: id.tzOffsetMinutes,
+          remainingSeconds: balanceRef.current.totalSecondsRemaining,
+          elapsedSeconds: 0,
+          ...(historyRef.current.length > 0 ? { history: historyRef.current.slice(-50) } : {}),
+        }),
+      }).catch(() => {});
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        flushRemainingOnHide();
       }
     };
     const onPageHide = () => {
-      if (isActiveRef.current) {
-        stopAllAudioPipeline();
-      }
+      flushRemainingOnHide();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
@@ -736,24 +799,26 @@ export default function App() {
   }, [isMicActive]);
 
   useEffect(() => {
-    if (balance.totalSecondsRemaining > 0) return;
+    if (!balanceLoaded || balance.totalSecondsRemaining > 0) return;
     if (!isActiveRef.current) return;
 
     stopAllAudioPipeline();
     setAutoCheckoutPackageId(null);
     setStarsModalOpen(true);
-  }, [balance.totalSecondsRemaining, stopAllAudioPipeline]);
+  }, [balanceLoaded, balance.totalSecondsRemaining, stopAllAudioPipeline]);
 
-  // Server heartbeat in turn-based fallback mode (Live WS ticks on server directly)
+  // Server heartbeat saving remainingSeconds via POST /api/user-state every 5s in turn-based fallback mode
   useEffect(() => {
-    if (!isMicActive || !usingFallbackRef.current) return;
+    if (!balanceLoaded || !isMicActive || !usingFallbackRef.current) return;
 
     const syncInterval = window.setInterval(() => {
+      if (!stateHydratedRef.current) return;
       const delta = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
       if (delta <= 0) return;
       pendingFallbackSecondsRef.current -= delta;
-      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
-      fetch('/api/usage/tick', {
+      const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
+        identityRef.current;
+      fetch('/api/user-state', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -761,7 +826,9 @@ export default function App() {
         },
         body: JSON.stringify({
           userId,
+          telegram_user_id: telegramUserId,
           tgInitData,
+          remainingSeconds: balanceRef.current.totalSecondsRemaining,
           elapsedSeconds: delta,
           tzOffsetMinutes,
         }),
@@ -795,13 +862,17 @@ export default function App() {
     }, 5000);
 
     return () => window.clearInterval(syncInterval);
-  }, [isMicActive, stopAllAudioPipeline]);
+  }, [balanceLoaded, isMicActive, stopAllAudioPipeline]);
 
   const refreshHistoryFromServer = useCallback(async () => {
+    if (!stateHydratedRef.current) return;
     try {
-      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+      const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
+        identityRef.current;
       const res = await fetch(
-        `/api/user-state?userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
+        `/api/user-state?telegram_user_id=${encodeURIComponent(
+          telegramUserId || ''
+        )}&userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(
           tgInitData
         )}&tzOffsetMinutes=${tzOffsetMinutes}`,
         {
@@ -863,7 +934,8 @@ export default function App() {
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
 
-      const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
+      const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
+        identityRef.current;
       if (payload.fromVoiceSession) {
         syncStatus('thinking');
       }
@@ -887,6 +959,7 @@ export default function App() {
           signal: AbortSignal.timeout(55000),
           body: JSON.stringify({
             userId,
+            telegram_user_id: telegramUserId,
             tgInitData,
             tzOffsetMinutes,
             hintLanguage,
@@ -942,11 +1015,26 @@ export default function App() {
         return;
       }
 
-      if (data.balance) setBalance(data.balance);
-      if (Array.isArray(data.history)) setHistory(data.history);
-      if (Array.isArray(data.memories)) setMemories(data.memories);
-      if (Array.isArray(data.payments)) setPayments(data.payments);
-      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
+      if (data.balance) {
+        balanceRef.current = data.balance as BalanceState;
+        setBalance(data.balance as BalanceState);
+      }
+      if (Array.isArray(data.history)) {
+        historyRef.current = data.history as HistoryMessage[];
+        setHistory(data.history as HistoryMessage[]);
+      }
+      if (Array.isArray(data.memories)) {
+        memoriesRef.current = data.memories as MemoryFact[];
+        setMemories(data.memories as MemoryFact[]);
+      }
+      if (Array.isArray(data.payments)) {
+        paymentsRef.current = data.payments as PaymentHistoryItem[];
+        setPayments(data.payments as PaymentHistoryItem[]);
+      }
+      if (Array.isArray(data.minuteLedger)) {
+        minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
+        setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
+      }
       if (data.lockedLanguage) {
         lockedLanguageRef.current = data.lockedLanguage;
         setLockedLanguage(data.lockedLanguage);
@@ -1823,6 +1911,7 @@ export default function App() {
   ]);
 
   const handleToggleMic = useCallback(() => {
+    if (!balanceLoaded || !stateHydratedRef.current) return;
     if (isMicActive) {
       stopAllAudioPipeline();
     } else if (!canActivateMicrophone(balanceRef.current)) {
@@ -1845,12 +1934,19 @@ export default function App() {
     } else {
       void startVoiceConversation();
     }
-  }, [applyEmotionState, isMicActive, startVoiceConversation, stopAllAudioPipeline, syncStatus]);
+  }, [
+    applyEmotionState,
+    balanceLoaded,
+    isMicActive,
+    startVoiceConversation,
+    stopAllAudioPipeline,
+    syncStatus,
+  ]);
 
   const handleToggleMemory = async (enabled: boolean) => {
     const previous = memoryEnabled;
     setMemoryEnabled(enabled);
-    const { userId, tgInitData, sessionToken } = identityRef.current;
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
@@ -1858,7 +1954,12 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
         },
-        body: JSON.stringify({ userId, tgInitData, memoryEnabled: enabled }),
+        body: JSON.stringify({
+          userId,
+          telegram_user_id: telegramUserId,
+          tgInitData,
+          memoryEnabled: enabled,
+        }),
       });
       if (!res.ok) throw new Error('Failed to save setting');
     } catch {
@@ -1870,7 +1971,7 @@ export default function App() {
   const handleToggleSubtitles = async (enabled: boolean) => {
     const previous = subtitlesEnabled;
     setSubtitlesEnabled(enabled);
-    const { userId, tgInitData, sessionToken } = identityRef.current;
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
@@ -1878,7 +1979,12 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
         },
-        body: JSON.stringify({ userId, tgInitData, subtitlesEnabled: enabled }),
+        body: JSON.stringify({
+          userId,
+          telegram_user_id: telegramUserId,
+          tgInitData,
+          subtitlesEnabled: enabled,
+        }),
       });
       if (!res.ok) throw new Error('Failed to save setting');
     } catch {
@@ -1897,7 +2003,7 @@ export default function App() {
       applyEmotionState(spec.idleEmotion);
     }
 
-    const { userId, tgInitData, sessionToken } = identityRef.current;
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
@@ -1905,7 +2011,12 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
         },
-        body: JSON.stringify({ userId, tgInitData, personalityArchetype: archetypeId }),
+        body: JSON.stringify({
+          userId,
+          telegram_user_id: telegramUserId,
+          tgInitData,
+          personalityArchetype: archetypeId,
+        }),
       });
       if (!res.ok) throw new Error('Failed to save personality style');
       const data = await res.json();
@@ -1927,7 +2038,7 @@ export default function App() {
   const handleResetPersonality = async () => {
     const previousTraits = personalityTraits;
     setPersonalityTraits({ ...DEFAULT_PERSONALITY_TRAITS });
-    const { userId, tgInitData, sessionToken } = identityRef.current;
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
@@ -1935,7 +2046,12 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
         },
-        body: JSON.stringify({ userId, tgInitData, resetPersonalityTraits: true }),
+        body: JSON.stringify({
+          userId,
+          telegram_user_id: telegramUserId,
+          tgInitData,
+          resetPersonalityTraits: true,
+        }),
       });
       if (!res.ok) throw new Error('Failed to reset personality traits');
       const data = await res.json();
@@ -1949,7 +2065,7 @@ export default function App() {
   };
 
   const handleDeleteHistory = async () => {
-    const { userId, tgInitData, sessionToken } = identityRef.current;
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
       const res = await fetch('/api/history', {
         method: 'DELETE',
@@ -1957,17 +2073,23 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
         },
-        body: JSON.stringify({ userId, tgInitData }),
+        body: JSON.stringify({ userId, telegram_user_id: telegramUserId, tgInitData }),
       });
       if (!res.ok) {
         throw new Error('Unable to delete history');
       }
+      const data = (await res.json().catch(() => ({}))) as {
+        payments?: PaymentHistoryItem[];
+        minuteLedger?: MinuteLedgerItem[];
+      };
       hasGreetedRef.current = false;
       speechSyncRef.current.cancelSynthesis();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
       setHistory([]);
       setMemories([]);
+      if (Array.isArray(data.payments)) setPayments(data.payments);
+      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
       setSubtitleText('');
       lockedLanguageRef.current = null;
       setLockedLanguage(null);
@@ -2057,7 +2179,7 @@ export default function App() {
       setSpeakingMessageId(msg.id);
       syncStatus('speaking');
 
-      const { userId, tgInitData, sessionToken } = identityRef.current;
+      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
 
       let lastCueIdx = 0;
       const applyListenCueProgress = (progress: number) => {
@@ -2083,6 +2205,7 @@ export default function App() {
             signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               userId,
+              telegram_user_id: telegramUserId,
               tgInitData,
               text: msg.content,
               language: targetLang,
@@ -2150,13 +2273,25 @@ export default function App() {
   );
 
   const mode: NovaMode = resolveNovaMode(balance);
-  const timeExhausted = mode === 'TEXT_ONLY';
+  const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
   const handlePaymentConfirmed = useCallback(
-    (nextBalance: BalanceState, nextHistory?: HistoryMessage[]) => {
+    (
+      nextBalance: BalanceState,
+      nextHistory?: HistoryMessage[],
+      nextPayments?: PaymentHistoryItem[],
+      nextMinuteLedger?: MinuteLedgerItem[]
+    ) => {
+      balanceRef.current = nextBalance;
       setBalance(nextBalance);
       if (Array.isArray(nextHistory)) {
         setHistory(nextHistory);
+      }
+      if (Array.isArray(nextPayments)) {
+        setPayments(nextPayments);
+      }
+      if (Array.isArray(nextMinuteLedger)) {
+        setMinuteLedger(nextMinuteLedger);
       }
       void refreshHistoryFromServer();
       setStarsModalOpen(false);
@@ -2169,6 +2304,7 @@ export default function App() {
     <main
       className="relative w-full h-[100dvh] overflow-hidden bg-[#05070a]"
       data-mode={mode}
+      data-balance-loaded={String(balanceLoaded)}
       data-mic-locked={String(timeExhausted)}
       data-voice-status={status}
       data-voice-init-phase={voiceInitPhase}
@@ -2199,6 +2335,7 @@ export default function App() {
         totalSecondsRemaining={balance.totalSecondsRemaining}
         nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
+        isLoadingBalance={!balanceLoaded}
         onDailyResetReached={() => void refreshHistoryFromServer()}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
@@ -2237,7 +2374,7 @@ export default function App() {
           audioLevel={audioLevel}
           subtitleText={subtitleText}
           showSubtitles={subtitlesEnabled}
-          disabled={false}
+          disabled={!balanceLoaded}
           onToggleMic={handleToggleMic}
         />
       )}

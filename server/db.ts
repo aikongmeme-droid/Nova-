@@ -183,13 +183,17 @@ export function userExistsInDb(userId: string): boolean {
   return Boolean(row?.found);
 }
 
-export function getOrRefreshUserBalance(
+export function getOrRefreshUserBalanceWithMeta(
   userId: string,
   tzOffsetMinutes = 0
-): UsageBalanceState & {
-  totalSecondsRemaining: number;
-  nextFreeResetAt: number;
-  secondsUntilDailyReset: number;
+): {
+  balance: UsageBalanceState & {
+    totalSecondsRemaining: number;
+    nextFreeResetAt: number;
+    secondsUntilDailyReset: number;
+  };
+  isNewUser: boolean;
+  didDailyReset: boolean;
 } {
   const now = Date.now();
   const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
@@ -227,16 +231,20 @@ export function getOrRefreshUserBalance(
       now
     );
 
-    return enrichBalanceState(
-      {
-        userId,
-        lastResetDate: dateKey,
-        freeSecondsRemaining: DAILY_FREE_SECONDS,
-        paidSecondsRemaining: 0,
-        nextFreeResetAt,
-      },
-      now
-    );
+    return {
+      balance: enrichBalanceState(
+        {
+          userId,
+          lastResetDate: dateKey,
+          freeSecondsRemaining: DAILY_FREE_SECONDS,
+          paidSecondsRemaining: 0,
+          nextFreeResetAt,
+        },
+        now
+      ),
+      isNewUser: true,
+      didDailyReset: false,
+    };
   }
 
   const currentState: UsageBalanceState = {
@@ -291,7 +299,22 @@ export function getOrRefreshUserBalance(
     }
   }
 
-  return enrichBalanceState(refreshed, now);
+  return {
+    balance: enrichBalanceState(refreshed, now),
+    isNewUser: false,
+    didDailyReset: Boolean(didRenewFreeAllowance),
+  };
+}
+
+export function getOrRefreshUserBalance(
+  userId: string,
+  tzOffsetMinutes = 0
+): UsageBalanceState & {
+  totalSecondsRemaining: number;
+  nextFreeResetAt: number;
+  secondsUntilDailyReset: number;
+} {
+  return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
 }
 
 export function applyUsageTick(
@@ -491,7 +514,7 @@ export function appendMessage(
   };
 }
 
-export function getRecentMessages(userId: string, limit = 30): StoredMessage[] {
+export function getRecentMessages(userId: string, limit = 1500): StoredMessage[] {
   const rows = db
     .prepare(
       `SELECT id, user_id, role, content, language, emotion, created_at
@@ -637,7 +660,7 @@ export function getPaymentOrder(orderId: string): PaymentOrder | null {
   };
 }
 
-export function getPaidOrdersForUser(userId: string, limit = 50): PaymentOrder[] {
+export function getPaidOrdersForUser(userId: string, limit = 300): PaymentOrder[] {
   const rows = db
     .prepare(
       `SELECT * FROM payment_orders
@@ -674,7 +697,7 @@ export function getPaidOrdersForUser(userId: string, limit = 50): PaymentOrder[]
 
 export function getAllPaymentOrdersForUser(
   userId: string,
-  limit = 100
+  limit = 300
 ): PaymentHistoryItem[] {
   const rows = db
     .prepare(
@@ -707,7 +730,7 @@ export function getAllPaymentOrdersForUser(
   }));
 }
 
-export function getMinuteLedger(userId: string, limit = 200): MinuteLedgerItem[] {
+export function getMinuteLedger(userId: string, limit = 500): MinuteLedgerItem[] {
   const rows = db
     .prepare(
       `SELECT id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at
@@ -745,7 +768,7 @@ export function syncOfflineHistoryMessages(
   userId: string,
   items: unknown[]
 ): void {
-  const existing = getRecentMessages(userId, 250);
+  const existing = getRecentMessages(userId, 1500);
   const existingKeys = new Set(
     existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1000)}`)
   );
@@ -754,7 +777,7 @@ export function syncOfflineHistoryMessages(
      VALUES (?, ?, ?, ?, ?, ?)`
   );
 
-  for (const rawItem of items.slice(-100)) {
+  for (const rawItem of items.slice(-500)) {
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
     const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
