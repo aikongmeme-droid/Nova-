@@ -68,6 +68,10 @@ import { getSafeViteGeminiApiKey } from './utils/clientEnv';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
 import { loadLocalUserState, saveLocalUserState } from './utils/userStateStorage';
 import { SILENCE_AUTO_STOP_MS, SilenceAutoStopTracker } from './utils/silenceTimeout';
+import {
+  buildKeepaliveUserStateBody,
+  dispatchUserStateFlush,
+} from './utils/unloadFlush';
 
 interface BalanceState {
   freeSecondsRemaining: number;
@@ -162,6 +166,7 @@ export default function App() {
   const liveReadyTimeoutRef = useRef<number | null>(null);
   const sessionReadyPromiseRef = useRef<Promise<void> | null>(null);
   const silenceTrackerRef = useRef<SilenceAutoStopTracker>(new SilenceAutoStopTracker());
+  const hasFlushedUnloadRef = useRef<boolean>(false);
 
   useEffect(() => {
     statusRef.current = status;
@@ -276,13 +281,19 @@ export default function App() {
     setAudioNodesStatus('none');
   }, []);
 
-  const stopAllAudioPipeline = useCallback(() => {
+  const stopAllAudioPipeline = useCallback((options?: { isUnloading?: boolean }) => {
+    const isUnloading = Boolean(options?.isUnloading);
     const wasActiveSession =
       isActiveRef.current ||
       usingFallbackRef.current ||
-      Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+      Boolean(wsRef.current) ||
+      Boolean(mediaStreamRef.current) ||
+      Boolean(mediaRecorderRef.current) ||
+      Boolean(inputAudioCtxRef.current);
 
-    setVoiceInitPhase('stopping');
+    if (!isUnloading) {
+      setVoiceInitPhase('stopping');
+    }
     isActiveRef.current = false;
     statusRef.current = 'paused';
     voiceSessionSeqRef.current += 1;
@@ -336,6 +347,7 @@ export default function App() {
     }
 
     const wasFallback = usingFallbackRef.current;
+    usingFallbackRef.current = false;
     const oldWs = wsRef.current;
     wsRef.current = null;
     const hadOpenLiveWs = Boolean(oldWs && oldWs.readyState === WebSocket.OPEN);
@@ -350,13 +362,21 @@ export default function App() {
         } catch {
           // ignore send errors on closing socket
         }
-        window.setTimeout(() => {
+        if (isUnloading) {
           try {
             oldWs.close();
           } catch {
             // ignore
           }
-        }, 120);
+        } else {
+          window.setTimeout(() => {
+            try {
+              oldWs.close();
+            } catch {
+              // ignore
+            }
+          }, 120);
+        }
       } else {
         try {
           oldWs.close();
@@ -370,12 +390,16 @@ export default function App() {
     speechSyncRef.current.cancelSynthesis();
     playerRef.current?.stop();
     speakingMessageIdRef.current = null;
-    setSpeakingMessageId(null);
     inFlightFallbackTurnRef.current = false;
-    setAudioLevel(0);
-    setStatus('paused');
-    setVoiceInitPhase('idle');
-    applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+
+    if (!isUnloading) {
+      setSpeakingMessageId(null);
+      setAudioLevel(0);
+      setStatus('paused');
+      setVoiceInitPhase('idle');
+      applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+    }
+
     const id = identityRef.current;
     const mergeServerBalanceOnStop = (serverBalance: BalanceState) => {
       setBalance((prev) => {
@@ -401,6 +425,27 @@ export default function App() {
           : 0;
       pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
 
+      const flushPayload = {
+        userId: id.userId,
+        telegramUserId: id.telegramUserId,
+        tgInitData: id.tgInitData,
+        sessionToken: id.sessionToken,
+        tzOffsetMinutes: id.tzOffsetMinutes,
+        remainingSeconds: balanceRef.current.totalSecondsRemaining,
+        elapsedSeconds: pendingSec,
+        history: historyRef.current,
+      };
+
+      if (isUnloading) {
+        hasFlushedUnloadRef.current = true;
+        persistLocalSnapshot();
+        dispatchUserStateFlush({
+          payload: flushPayload,
+          preferBeacon: true,
+        });
+        return;
+      }
+
       void fetch('/api/user-state', {
         method: 'POST',
         keepalive: true,
@@ -408,15 +453,7 @@ export default function App() {
           'Content-Type': 'application/json',
           ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
         },
-        body: JSON.stringify({
-          userId: id.userId,
-          telegram_user_id: id.telegramUserId,
-          tgInitData: id.tgInitData,
-          tzOffsetMinutes: id.tzOffsetMinutes,
-          remainingSeconds: balanceRef.current.totalSecondsRemaining,
-          elapsedSeconds: pendingSec,
-          ...(historyRef.current.length > 0 ? { history: historyRef.current.slice(-50) } : {}),
-        }),
+        body: buildKeepaliveUserStateBody(flushPayload),
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
@@ -456,7 +493,7 @@ export default function App() {
         }, 320);
       }
     }
-  }, [applyEmotionState, releaseAudioNodes]);
+  }, [applyEmotionState, persistLocalSnapshot, releaseAudioNodes]);
 
   const syncStatus = useCallback(
     (next: NovaVoiceStatus | ((prev: NovaVoiceStatus) => NovaVoiceStatus)) => {
@@ -714,55 +751,81 @@ export default function App() {
     sessionReadyPromiseRef.current = sessionPromise;
 
     return () => {
-      stopAllAudioPipeline();
+      stopAllAudioPipeline({ isUnloading: true });
       player.dispose();
     };
   }, [applyEmotionState, stopAllAudioPipeline, syncStatus]);
 
-  // Pause conversation and persist current remainingSeconds if app goes to background, closes, or hides
+  // Automatically disconnect microphone and persist remainingSeconds if user refreshes, closes, hides, or reloads page without tapping Stop Mic
   useEffect(() => {
-    const flushRemainingOnHide = () => {
-      if (!stateHydratedRef.current) return;
-      if (isActiveRef.current) {
-        stopAllAudioPipeline();
+    const hasOpenMicHardware = () =>
+      isActiveRef.current ||
+      usingFallbackRef.current ||
+      Boolean(wsRef.current) ||
+      Boolean(mediaStreamRef.current) ||
+      Boolean(mediaRecorderRef.current) ||
+      Boolean(inputAudioCtxRef.current);
+
+    const flushAndStopMic = (isUnloading: boolean) => {
+      if (isUnloading && hasFlushedUnloadRef.current) {
         return;
       }
+      if (hasOpenMicHardware()) {
+        stopAllAudioPipeline({ isUnloading });
+        return;
+      }
+      if (!stateHydratedRef.current) return;
       const id = identityRef.current;
       if (!id.sessionToken && !id.tgInitData && !id.telegramUserId) return;
-      void fetch('/api/user-state', {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-        },
-        body: JSON.stringify({
+      if (isUnloading) {
+        hasFlushedUnloadRef.current = true;
+      }
+      persistLocalSnapshot();
+      dispatchUserStateFlush({
+        payload: {
           userId: id.userId,
-          telegram_user_id: id.telegramUserId,
+          telegramUserId: id.telegramUserId,
           tgInitData: id.tgInitData,
+          sessionToken: id.sessionToken,
           tzOffsetMinutes: id.tzOffsetMinutes,
           remainingSeconds: balanceRef.current.totalSecondsRemaining,
           elapsedSeconds: 0,
-          ...(historyRef.current.length > 0 ? { history: historyRef.current.slice(-50) } : {}),
-        }),
-      }).catch(() => {});
+          history: historyRef.current,
+        },
+        preferBeacon: isUnloading,
+      });
     };
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        flushRemainingOnHide();
+        flushAndStopMic(false);
+      } else {
+        hasFlushedUnloadRef.current = false;
       }
     };
-    const onPageHide = () => {
-      flushRemainingOnHide();
+    const onUnloadOrRefresh = () => {
+      flushAndStopMic(true);
     };
+    const onPageShow = () => {
+      hasFlushedUnloadRef.current = false;
+    };
+
     document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('freeze', onUnloadOrRefresh);
+    window.addEventListener('beforeunload', onUnloadOrRefresh);
+    window.addEventListener('pagehide', onUnloadOrRefresh);
+    window.addEventListener('unload', onUnloadOrRefresh);
+    window.addEventListener('pageshow', onPageShow);
+
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('freeze', onUnloadOrRefresh);
+      window.removeEventListener('beforeunload', onUnloadOrRefresh);
+      window.removeEventListener('pagehide', onUnloadOrRefresh);
+      window.removeEventListener('unload', onUnloadOrRefresh);
+      window.removeEventListener('pageshow', onPageShow);
     };
-  }, [stopAllAudioPipeline]);
+  }, [persistLocalSnapshot, stopAllAudioPipeline]);
 
   // Local 1-second smooth countdown ONLY while microphone voice session is actively running
   const isMicActive =
@@ -1505,6 +1568,7 @@ export default function App() {
     }
 
     const mySeq = ++voiceSessionSeqRef.current;
+    hasFlushedUnloadRef.current = false;
     isActiveRef.current = true;
     usingFallbackRef.current = false;
     silenceTrackerRef.current.reset();
