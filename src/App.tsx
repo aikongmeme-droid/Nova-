@@ -67,6 +67,7 @@ import {
 import { getSafeViteGeminiApiKey } from './utils/clientEnv';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
 import { loadLocalUserState, saveLocalUserState } from './utils/userStateStorage';
+import { SILENCE_AUTO_STOP_MS, SilenceAutoStopTracker } from './utils/silenceTimeout';
 
 interface BalanceState {
   freeSecondsRemaining: number;
@@ -160,6 +161,7 @@ export default function App() {
   const secondaryEmotionTimerRef = useRef<number | null>(null);
   const liveReadyTimeoutRef = useRef<number | null>(null);
   const sessionReadyPromiseRef = useRef<Promise<void> | null>(null);
+  const silenceTrackerRef = useRef<SilenceAutoStopTracker>(new SilenceAutoStopTracker());
 
   useEffect(() => {
     statusRef.current = status;
@@ -284,6 +286,7 @@ export default function App() {
     isActiveRef.current = false;
     statusRef.current = 'paused';
     voiceSessionSeqRef.current += 1;
+    silenceTrackerRef.current.reset();
 
     if (liveReadyTimeoutRef.current !== null) {
       window.clearTimeout(liveReadyTimeoutRef.current);
@@ -461,10 +464,16 @@ export default function App() {
         setStatus((prev) => {
           const resolved = next(prev);
           statusRef.current = resolved;
+          if (resolved !== 'listening') {
+            silenceTrackerRef.current.reset();
+          }
           return resolved;
         });
       } else {
         statusRef.current = next;
+        if (next !== 'listening') {
+          silenceTrackerRef.current.reset();
+        }
         setStatus(next);
       }
     },
@@ -806,6 +815,29 @@ export default function App() {
     setAutoCheckoutPackageId(null);
     setStarsModalOpen(true);
   }, [balanceLoaded, balance.totalSecondsRemaining, stopAllAudioPipeline]);
+
+  // Automatically disconnect microphone if user remains silent for more than 30 seconds while listening
+  useEffect(() => {
+    if (!isMicActive) {
+      silenceTrackerRef.current.reset();
+      return;
+    }
+
+    const silenceCheckInterval = window.setInterval(() => {
+      if (!isActiveRef.current) return;
+      if (
+        silenceTrackerRef.current.checkElapsed({
+          status: statusRef.current,
+          nowMs: Date.now(),
+          timeoutMs: SILENCE_AUTO_STOP_MS,
+        })
+      ) {
+        stopAllAudioPipeline();
+      }
+    }, 500);
+
+    return () => window.clearInterval(silenceCheckInterval);
+  }, [isMicActive, stopAllAudioPipeline]);
 
   // Server heartbeat saving remainingSeconds via POST /api/user-state every 5s in turn-based fallback mode
   useEffect(() => {
@@ -1389,6 +1421,18 @@ export default function App() {
           setAudioLevel(rms);
 
           const now = Date.now();
+          const silenceEval = silenceTrackerRef.current.evaluateSample({
+            status: statusRef.current,
+            rms,
+            nowMs: now,
+            timeoutMs: SILENCE_AUTO_STOP_MS,
+          });
+          if (silenceEval.shouldStop) {
+            discardSilentRoll = true;
+            stopAllAudioPipeline();
+            return;
+          }
+
           if (rms > 0.022) {
             if (!isRecordingSpeech) {
               isRecordingSpeech = true;
@@ -1463,6 +1507,7 @@ export default function App() {
     const mySeq = ++voiceSessionSeqRef.current;
     isActiveRef.current = true;
     usingFallbackRef.current = false;
+    silenceTrackerRef.current.reset();
     setErrorBanner('');
     syncStatus('connecting');
     setVoiceInitPhase('requesting_mic');
@@ -1720,6 +1765,18 @@ export default function App() {
         const rms = computeRmsLevel(raw);
         if (statusRef.current === 'listening') {
           setAudioLevel(rms);
+          const silenceEval = silenceTrackerRef.current.evaluateSample({
+            status: statusRef.current,
+            rms,
+            nowMs: Date.now(),
+            timeoutMs: SILENCE_AUTO_STOP_MS,
+          });
+          if (silenceEval.shouldStop) {
+            stopAllAudioPipeline();
+            return;
+          }
+        } else {
+          silenceTrackerRef.current.reset();
         }
         if (ws.bufferedAmount > 512 * 1024) return;
         const pcm16k = downsampleTo16k(raw, inputCtx.sampleRate);
@@ -1825,6 +1882,7 @@ export default function App() {
         } else if (msg.type === 'user_transcript' && msg.text) {
           const { valid, cleanText } = sanitizeUserMessage(msg.text);
           if (valid) {
+            silenceTrackerRef.current.onVoiceActivity();
             setSubtitleText(cleanText);
           }
         } else if (msg.type === 'assistant_transcript' && msg.text) {
