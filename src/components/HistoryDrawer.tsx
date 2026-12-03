@@ -11,6 +11,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { format24hCountdown, getSecondsUntilDailyReset } from '../shared/billing';
 import { sanitizeUserMessage } from '../shared/inputFilter';
 import { getLanguageSpec } from '../shared/languageLock';
 import {
@@ -47,6 +48,7 @@ interface HistoryDrawerProps {
     freeSecondsRemaining: number;
     paidSecondsRemaining: number;
     totalSecondsRemaining: number;
+    nextFreeResetAt?: number;
   };
   payments?: PaymentHistoryItem[];
   minuteLedger?: MinuteLedgerItem[];
@@ -142,7 +144,17 @@ export function HistoryDrawer({
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -401,12 +413,25 @@ export function HistoryDrawer({
                 className="pt-2 border-t border-white/10 space-y-2"
                 data-testid="minutes-stars-history"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-amber-300">
-                    Minutes & Stars History
-                  </span>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-medium text-amber-300">
+                      Minutes & Stars History
+                    </span>
+                    {balance && (
+                      <div className="text-[10px] text-white/55 tabular-nums mt-0.5">
+                        Daily +30m reset in{' '}
+                        {format24hCountdown(
+                          getSecondsUntilDailyReset(
+                            { nextFreeResetAt: balance.nextFreeResetAt },
+                            nowMs
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
                   {balance && (
-                    <span className="text-[11px] text-white/75 tabular-nums">
+                    <span className="text-[11px] text-white/75 tabular-nums shrink-0">
                       Free {Math.floor(balance.freeSecondsRemaining / 60)}m · Paid{' '}
                       {Math.floor(balance.paidSecondsRemaining / 60)}m
                     </span>
@@ -522,7 +547,7 @@ export function HistoryDrawer({
             <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10">
               <div className="px-4 py-2.5 rounded-2xl bg-[#182533]/90 border border-white/[0.07] text-xs sm:text-sm text-[#98b4cc] max-w-xs leading-relaxed">
                 {micLocked
-                  ? 'Your 30 free voice minutes have ended. You can keep chatting with NOVA right here.'
+                  ? 'Daily 30m voice ended — buy Stars or wait for your 24h reset, or keep chatting in text anytime.'
                   : 'Tap Mic and speak in any language in the world, or type a message below to start chatting.'}
               </div>
             </div>
@@ -626,7 +651,7 @@ export function HistoryDrawer({
         <div className="px-3.5 py-3 bg-[#17212b] border-t border-white/[0.08] space-y-2 shrink-0">
           {micLocked && (
             <p className="text-[11px] text-[#8ab4d8] text-center">
-              30 free voice minutes ended — continue chatting in Telegram text mode anytime.
+              Daily 30m voice ended — buy +50m / +100m Stars or wait for your 24h reset. Text chat stays open anytime.
             </p>
           )}
           <form onSubmit={(e) => void handleSubmit(e)} className="flex items-center gap-2">

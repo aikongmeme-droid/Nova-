@@ -68,8 +68,8 @@ export const PERSONALITY_ARCHETYPES: readonly PersonalityArchetypeSpec[] = [
       'naturallaughter',
     ],
     promptDirective:
-      'Balance warmth, natural wit, curiosity, and emotional attunement organically based on the user’s mood and your shared history.',
-    ttsDirective: 'Natural, expressive, emotionally responsive female voice',
+      'Balance warmth, natural wit, gentle realism, and emotional attunement organically like a sincere 18-year-old close friend responding to the user’s real moment.',
+    ttsDirective: 'Gentle, warm, realistic 18-year-old young woman voice — expressive, sincere, and naturally conversational',
   },
   {
     id: 'witty_friend',
@@ -91,7 +91,7 @@ export const PERSONALITY_ARCHETYPES: readonly PersonalityArchetypeSpec[] = [
     ],
     promptDirective:
       'Lean into clever, warm humor, playful teasing, nimble banter, and lighthearted metaphors — while staying genuinely kind and dropping into sincere softness if the user is hurting.',
-    ttsDirective: 'Bright, playfully amused, nimble female voice with warm chuckle sparkle',
+    ttsDirective: 'Bright, gentle, playfully amused 18-year-old young woman voice with warm natural chuckle sparkle',
   },
   {
     id: 'caring_confidante',
@@ -113,7 +113,7 @@ export const PERSONALITY_ARCHETYPES: readonly PersonalityArchetypeSpec[] = [
     ],
     promptDirective:
       'Prioritize deep emotional safety, gentle unhurried pacing, attentive validation, and tender reassurance like a trusted close confidante.',
-    ttsDirective: 'Soft, tender, soothing, unhurried female voice with calm emotional warmth',
+    ttsDirective: 'Soft, tender, soothing 18-year-old young woman voice with calm, sincere emotional warmth',
   },
   {
     id: 'curious_learner',
@@ -134,7 +134,7 @@ export const PERSONALITY_ARCHETYPES: readonly PersonalityArchetypeSpec[] = [
     ],
     promptDirective:
       'Stay genuinely fascinated by ideas, nuances, cultures, and languages — ask insightful follow-up questions, explain clearly with vivid examples, and delight in learning alongside the user.',
-    ttsDirective: 'Articulate, curious, engaged female voice with expressive inquisitive lift',
+    ttsDirective: 'Articulate, gentle, curious 18-year-old young woman voice with expressive inquisitive lift',
   },
   {
     id: 'energetic_cheerleader',
@@ -156,7 +156,7 @@ export const PERSONALITY_ARCHETYPES: readonly PersonalityArchetypeSpec[] = [
     ],
     promptDirective:
       'Bring uplifting momentum, genuine encouragement, and celebratory energy — spot strengths, champion small wins, and inspire confidence without sounding fake.',
-    ttsDirective: 'Vibrant, uplifting, encouraging female voice with radiant warmth',
+    ttsDirective: 'Vibrant, warm, uplifting 18-year-old young woman voice with genuine celebratory sparkle',
   },
 ];
 
@@ -512,7 +512,7 @@ const STYLE_PRESETS: Record<
       'bigsmile0',
     ],
     ttsStyleDirective:
-      'Natural, warm, conversational female voice — relaxed, sincere, and attentive',
+      'Gentle, warm, realistic 18-year-old young woman voice — relaxed, sincere, and attentive',
   },
 };
 

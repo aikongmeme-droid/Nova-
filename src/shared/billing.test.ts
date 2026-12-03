@@ -1,37 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DAILY_FREE_RESET_INTERVAL_MS,
   DAILY_FREE_SECONDS,
   STAR_PACKAGES,
   canActivateMicrophone,
   deductUsageSeconds,
+  enrichBalanceState,
+  format24hCountdown,
   formatCountdownSeconds,
   getLocalDateKey,
+  getSecondsUntilDailyReset,
   getStarPackage,
   refreshDailyAllowance,
   resolveNovaMode,
 } from './billing';
 
-test('one-time 30-minute free allowance never resets automatically on a new day', () => {
+test('daily 30-minute free allowance resets every 24 hours while preserving paid minutes', () => {
   assert.equal(DAILY_FREE_SECONDS, 1800);
+  const t0 = 1_760_000_000_000;
   const exhausted = {
     userId: 'u1',
     lastResetDate: '2026-11-15',
     freeSecondsRemaining: 0,
-    paidSecondsRemaining: 0,
+    paidSecondsRemaining: 1200,
+    nextFreeResetAt: t0 + DAILY_FREE_RESET_INTERVAL_MS,
   };
 
-  const nextDay = refreshDailyAllowance(exhausted, '2026-11-16');
-  assert.equal(nextDay.freeSecondsRemaining, 0);
-  assert.equal(nextDay.paidSecondsRemaining, 0);
-  assert.equal(canActivateMicrophone(nextDay), false);
+  // Before 24h completes: free remains 0, paid remains intact, 24h countdown ticks down
+  const before24h = refreshDailyAllowance(exhausted, '2026-11-16', t0 + 3_600_000);
+  assert.equal(before24h.freeSecondsRemaining, 0);
+  assert.equal(before24h.paidSecondsRemaining, 1200);
+  assert.equal(getSecondsUntilDailyReset(before24h, t0 + 3_600_000), 23 * 3600);
+  assert.equal(format24hCountdown(23 * 3600), '23:00:00');
 
-  const afterPayment = {
-    ...nextDay,
-    paidSecondsRemaining: 3000,
-  };
-  assert.equal(canActivateMicrophone(afterPayment), true);
-  assert.equal(resolveNovaMode(afterPayment), 'VOICE_PAID');
+  // After 24h completes: 30 free minutes (1800s) credit again, paid minutes untouched, new 24h cycle begins
+  const after24h = refreshDailyAllowance(
+    exhausted,
+    '2026-11-16',
+    t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000
+  );
+  assert.equal(after24h.freeSecondsRemaining, 1800);
+  assert.equal(after24h.paidSecondsRemaining, 1200);
+  assert.equal(canActivateMicrophone(after24h), true);
+  assert.equal(resolveNovaMode(after24h), 'VOICE_FREE');
+  assert.equal(
+    enrichBalanceState(after24h, t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000).totalSecondsRemaining,
+    3000
+  );
 });
 
 test('deductUsageSeconds consumes free seconds first, then paid seconds, and never goes negative', () => {

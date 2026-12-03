@@ -1,20 +1,54 @@
+import { useEffect, useRef, useState } from 'react';
 import { History, Sparkles } from 'lucide-react';
-import { formatCountdownSeconds } from '../shared/billing';
+import {
+  format24hCountdown,
+  formatCountdownSeconds,
+  getSecondsUntilDailyReset,
+} from '../shared/billing';
 
 interface TopTimerBarProps {
   totalSecondsRemaining: number;
+  nextFreeResetAt?: number;
   isMicActive: boolean;
+  onDailyResetReached?: () => void;
   onOpenBuyModal: () => void;
   onOpenHistoryDrawer: () => void;
 }
 
 export function TopTimerBar({
   totalSecondsRemaining,
+  nextFreeResetAt,
   isMicActive,
+  onDailyResetReached,
   onOpenBuyModal,
   onOpenHistoryDrawer,
 }: TopTimerBarProps) {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const triggeredResetAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (
+      typeof nextFreeResetAt === 'number' &&
+      Number.isFinite(nextFreeResetAt) &&
+      nextFreeResetAt > 0 &&
+      nowMs >= nextFreeResetAt &&
+      triggeredResetAtRef.current !== nextFreeResetAt
+    ) {
+      triggeredResetAtRef.current = nextFreeResetAt;
+      onDailyResetReached?.();
+    }
+  }, [nextFreeResetAt, nowMs, onDailyResetReached]);
+
   const formatted = formatCountdownSeconds(totalSecondsRemaining);
+  const dailyResetSeconds = getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs);
+  const dailyResetFormatted = format24hCountdown(dailyResetSeconds);
   const timerColorClass =
     totalSecondsRemaining <= 0
       ? 'nova-timer-zero'
@@ -23,23 +57,31 @@ export function TopTimerBar({
         : 'nova-timer-glow';
 
   return (
-    <header className="fixed inset-x-0 top-0 z-20 flex items-center justify-between px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 pointer-events-none">
-      {/* Top-Left Corner: Large, crisp, bright-green countdown timer digits */}
-      <div
-        className="pointer-events-auto flex items-center gap-2 select-none"
-        aria-label={`Remaining conversation time ${formatted}`}
-      >
-        {isMicActive && totalSecondsRemaining > 0 && (
-          <span
-            className="h-2.5 w-2.5 rounded-full bg-[#24ff82] shadow-[0_0_6px_#24ff82] animate-pulse shrink-0"
-            aria-hidden="true"
-          />
-        )}
-        <span
-          data-testid="countdown-timer"
-          className={`font-timer text-4xl sm:text-5xl font-bold tracking-tight leading-none ${timerColorClass}`}
+    <header className="fixed inset-x-0 top-0 z-20 flex items-start justify-between px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 pointer-events-none">
+      {/* Top-Left Corner: Large, crisp, bright-green countdown timer digits + 24h free reset timer */}
+      <div className="pointer-events-auto flex flex-col items-start select-none">
+        <div
+          className="flex items-center gap-2"
+          aria-label={`Remaining conversation time ${formatted}`}
         >
-          {formatted}
+          {isMicActive && totalSecondsRemaining > 0 && (
+            <span
+              className="h-2.5 w-2.5 rounded-full bg-[#24ff82] shadow-[0_0_6px_#24ff82] animate-pulse shrink-0"
+              aria-hidden="true"
+            />
+          )}
+          <span
+            data-testid="countdown-timer"
+            className={`font-timer text-4xl sm:text-5xl font-bold tracking-tight leading-none ${timerColorClass}`}
+          >
+            {formatted}
+          </span>
+        </div>
+        <span
+          data-testid="daily-reset-countdown"
+          className="mt-1 text-[11px] font-medium text-white/70 tabular-nums tracking-wide drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+        >
+          24h free reset · {dailyResetFormatted}
         </span>
       </div>
 

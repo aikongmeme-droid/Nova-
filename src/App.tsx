@@ -69,16 +69,20 @@ interface BalanceState {
   freeSecondsRemaining: number;
   paidSecondsRemaining: number;
   totalSecondsRemaining: number;
+  nextFreeResetAt?: number;
+  secondsUntilDailyReset?: number;
 }
 
 export default function App() {
   const identityRef = useRef(getClientIdentity());
 
-  const [balance, setBalance] = useState<BalanceState>({
+  const [balance, setBalance] = useState<BalanceState>(() => ({
     freeSecondsRemaining: 1800,
     paidSecondsRemaining: 0,
     totalSecondsRemaining: 1800,
-  });
+    nextFreeResetAt: Date.now() + 24 * 60 * 60 * 1000,
+    secondsUntilDailyReset: 24 * 60 * 60,
+  }));
   const balanceRef = useRef<BalanceState>(balance);
   const [starPackages, setStarPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
   const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
@@ -632,6 +636,7 @@ export default function App() {
       setBalance((prev) => {
         if (prev.totalSecondsRemaining <= 1) {
           return {
+            ...prev,
             freeSecondsRemaining: 0,
             paidSecondsRemaining: 0,
             totalSecondsRemaining: 0,
@@ -645,6 +650,7 @@ export default function App() {
             ? prev.paidSecondsRemaining
             : Math.max(0, prev.paidSecondsRemaining - 1);
         return {
+          ...prev,
           freeSecondsRemaining: nextFree,
           paidSecondsRemaining: nextPaid,
           totalSecondsRemaining: nextTotal,
@@ -2088,7 +2094,9 @@ export default function App() {
       {/* Top-left large bright green timer + top-right Buy Minutes button */}
       <TopTimerBar
         totalSecondsRemaining={balance.totalSecondsRemaining}
+        nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
+        onDailyResetReached={() => void refreshHistoryFromServer()}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);
@@ -2161,6 +2169,7 @@ export default function App() {
       {/* TEXT_ONLY Post-30m Voice Lock Bar: locked Mic trigger + Stars packages */}
       <TextFallbackDock
         visible={timeExhausted && !starsModalOpen && !historyDrawerOpen}
+        nextFreeResetAt={balance.nextFreeResetAt}
         packages={starPackages}
         onSelectPackage={(pkgId) => {
           setAutoCheckoutPackageId(pkgId);

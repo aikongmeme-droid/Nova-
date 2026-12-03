@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  DAILY_FREE_RESET_INTERVAL_MS,
   DAILY_FREE_SECONDS,
   UsageBalanceState,
   deductUsageSeconds,
+  enrichBalanceState,
   getLocalDateKey,
   refreshDailyAllowance,
 } from '../src/shared/billing';
@@ -35,6 +37,7 @@ db.exec(`
     last_reset_date TEXT NOT NULL,
     free_seconds_remaining INTEGER NOT NULL,
     paid_seconds_remaining INTEGER NOT NULL,
+    next_free_reset_at INTEGER,
     updated_at INTEGER NOT NULL
   );
 
@@ -108,6 +111,13 @@ db.exec(`
     ON minute_ledger(user_id, created_at DESC);
 `);
 
+const balanceColumns = db
+  .prepare(`PRAGMA table_info(user_balances)`)
+  .all() as Array<{ name: string }>;
+if (!balanceColumns.some((c) => c.name === 'next_free_reset_at')) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
+}
+
 // Ensure new settings columns exist for pre-existing databases
 const settingsColumns = db
   .prepare(`PRAGMA table_info(user_settings)`)
@@ -176,11 +186,16 @@ export function userExistsInDb(userId: string): boolean {
 export function getOrRefreshUserBalance(
   userId: string,
   tzOffsetMinutes = 0
-): UsageBalanceState & { totalSecondsRemaining: number } {
-  const dateKey = getLocalDateKey(tzOffsetMinutes);
+): UsageBalanceState & {
+  totalSecondsRemaining: number;
+  nextFreeResetAt: number;
+  secondsUntilDailyReset: number;
+} {
+  const now = Date.now();
+  const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
   const existing = db
     .prepare(
-      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining
+      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at
        FROM user_balances WHERE user_id = ?`
     )
     .get(userId) as
@@ -189,15 +204,16 @@ export function getOrRefreshUserBalance(
         last_reset_date: string;
         free_seconds_remaining: number;
         paid_seconds_remaining: number;
+        next_free_reset_at: number | null;
       }
     | undefined;
 
   if (!existing) {
-    const now = Date.now();
+    const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, updated_at)
-       VALUES (?, ?, ?, 0, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, now);
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?)`
+    ).run(userId, dateKey, DAILY_FREE_SECONDS, nextFreeResetAt, now);
 
     db.prepare(
       `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
@@ -207,17 +223,20 @@ export function getOrRefreshUserBalance(
       userId,
       DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
-      'Free 30-minute starter balance',
+      'Free 30-minute daily balance',
       now
     );
 
-    return {
-      userId,
-      lastResetDate: dateKey,
-      freeSecondsRemaining: DAILY_FREE_SECONDS,
-      paidSecondsRemaining: 0,
-      totalSecondsRemaining: DAILY_FREE_SECONDS,
-    };
+    return enrichBalanceState(
+      {
+        userId,
+        lastResetDate: dateKey,
+        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        paidSecondsRemaining: 0,
+        nextFreeResetAt,
+      },
+      now
+    );
   }
 
   const currentState: UsageBalanceState = {
@@ -225,44 +244,56 @@ export function getOrRefreshUserBalance(
     lastResetDate: existing.last_reset_date,
     freeSecondsRemaining: existing.free_seconds_remaining,
     paidSecondsRemaining: existing.paid_seconds_remaining,
+    nextFreeResetAt: existing.next_free_reset_at ?? undefined,
   };
 
-  const refreshed = refreshDailyAllowance(currentState, dateKey);
-  if (
-    refreshed.lastResetDate !== currentState.lastResetDate ||
-    refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining
-  ) {
-    const resetNow = Date.now();
+  const refreshed = refreshDailyAllowance(currentState, dateKey, now);
+  const didRenewFreeAllowance =
+    refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining ||
+    refreshed.lastResetDate !== currentState.lastResetDate;
+  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;
+
+  if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
       `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, updated_at = ?
+       SET last_reset_date = ?, free_seconds_remaining = ?, next_free_reset_at = ?, updated_at = ?
        WHERE user_id = ?`
-    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, resetNow, userId);
-
-    db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
     ).run(
-      `grant_${resetNow}_${Math.random().toString(36).slice(2, 6)}`,
-      userId,
-      DAILY_FREE_SECONDS,
-      refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-      `Daily free 30m allowance (${dateKey})`,
-      resetNow
+      refreshed.lastResetDate,
+      refreshed.freeSecondsRemaining,
+      refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
+      now,
+      userId
     );
+
+    if (didRenewFreeAllowance) {
+      db.prepare(
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+      ).run(
+        `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        DAILY_FREE_SECONDS,
+        refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+        `Daily 24h free 30m renewal (${dateKey})`,
+        now
+      );
+    }
   }
 
-  return {
-    ...refreshed,
-    totalSecondsRemaining: refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-  };
+  return enrichBalanceState(refreshed, now);
 }
 
 export function applyUsageTick(
   userId: string,
   elapsedSeconds: number,
   tzOffsetMinutes = 0
-): UsageBalanceState & { totalSecondsRemaining: number; exhausted: boolean } {
+): UsageBalanceState & {
+  totalSecondsRemaining: number;
+  nextFreeResetAt: number;
+  secondsUntilDailyReset: number;
+  exhausted: boolean;
+} {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
   const { nextBalance, deductedSeconds, exhausted } = deductUsageSeconds(
     current,
@@ -334,8 +365,7 @@ export function applyUsageTick(
   }
 
   return {
-    ...nextBalance,
-    totalSecondsRemaining: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
+    ...enrichBalanceState(nextBalance, now),
     exhausted,
   };
 }

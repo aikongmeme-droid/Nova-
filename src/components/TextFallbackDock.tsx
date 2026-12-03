@@ -1,8 +1,15 @@
+import { useEffect, useState } from 'react';
 import { Lock, MicOff, Sparkles } from 'lucide-react';
-import type { StarPackage, StarPackageId } from '../shared/billing';
+import {
+  format24hCountdown,
+  getSecondsUntilDailyReset,
+  type StarPackage,
+  type StarPackageId,
+} from '../shared/billing';
 
 interface TextFallbackDockProps {
   visible: boolean;
+  nextFreeResetAt?: number;
   packages: readonly StarPackage[];
   onSelectPackage: (packageId: StarPackageId) => void;
   onUnlockMic: () => void;
@@ -10,11 +17,27 @@ interface TextFallbackDockProps {
 
 export function TextFallbackDock({
   visible,
+  nextFreeResetAt,
   packages,
   onSelectPackage,
   onUnlockMic,
 }: TextFallbackDockProps) {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!visible) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [visible]);
+
   if (!visible) return null;
+
+  const resetLabel = format24hCountdown(
+    getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs)
+  );
 
   return (
     <section
@@ -36,8 +59,8 @@ export function TextFallbackDock({
             <span>Locked</span>
           </button>
 
-          <p className="text-xs text-white/80 leading-snug">
-            30 free minutes ended. Complete a Stars payment to unlock voice.
+          <p className="text-xs text-white/80 leading-snug tabular-nums">
+            Daily 30m resets in <span className="text-white font-semibold">{resetLabel}</span> · Buy +50m / +100m Stars to unlock voice now.
           </p>
         </div>
 

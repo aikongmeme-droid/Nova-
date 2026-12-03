@@ -8,6 +8,7 @@ import express from "express";
 // src/shared/billing.ts
 var DAILY_FREE_MINUTES = 30;
 var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
+var DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var STAR_PACKAGES = [
   {
     id: "pack_50",
@@ -42,8 +43,50 @@ function getLocalDateKey(timezoneOffsetMinutes = 0, now = /* @__PURE__ */ new Da
   const day = String(d.getUTCDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
-function refreshDailyAllowance(balance, _currentDateKey) {
+function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
+  const hasResetTimestamp = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
+  if (!hasResetTimestamp) {
+    if (balance.lastResetDate !== currentDateKey) {
+      return {
+        ...balance,
+        lastResetDate: currentDateKey,
+        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+      };
+    }
+    return {
+      ...balance,
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+    };
+  }
+  if (nowMs >= balance.nextFreeResetAt) {
+    return {
+      ...balance,
+      lastResetDate: currentDateKey,
+      freeSecondsRemaining: DAILY_FREE_SECONDS,
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+    };
+  }
   return balance;
+}
+function getSecondsUntilDailyReset(balance, nowMs = Date.now()) {
+  if (typeof balance.nextFreeResetAt !== "number" || !Number.isFinite(balance.nextFreeResetAt) || balance.nextFreeResetAt <= 0) {
+    return Math.floor(DAILY_FREE_RESET_INTERVAL_MS / 1e3);
+  }
+  return Math.max(0, Math.ceil((balance.nextFreeResetAt - nowMs) / 1e3));
+}
+function enrichBalanceState(balance, nowMs = Date.now()) {
+  const free = Math.max(0, balance.freeSecondsRemaining);
+  const paid = Math.max(0, balance.paidSecondsRemaining);
+  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  return {
+    ...balance,
+    freeSecondsRemaining: free,
+    paidSecondsRemaining: paid,
+    totalSecondsRemaining: free + paid,
+    nextFreeResetAt,
+    secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs)
+  };
 }
 function deductUsageSeconds(balance, elapsedSeconds) {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
@@ -1088,8 +1131,8 @@ var PERSONALITY_ARCHETYPES = [
       "genuinecuriosity",
       "naturallaughter"
     ],
-    promptDirective: "Balance warmth, natural wit, curiosity, and emotional attunement organically based on the user\u2019s mood and your shared history.",
-    ttsDirective: "Natural, expressive, emotionally responsive female voice"
+    promptDirective: "Balance warmth, natural wit, gentle realism, and emotional attunement organically like a sincere 18-year-old close friend responding to the user\u2019s real moment.",
+    ttsDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 expressive, sincere, and naturally conversational"
   },
   {
     id: "witty_friend",
@@ -1110,7 +1153,7 @@ var PERSONALITY_ARCHETYPES = [
       "contagiouslaughter"
     ],
     promptDirective: "Lean into clever, warm humor, playful teasing, nimble banter, and lighthearted metaphors \u2014 while staying genuinely kind and dropping into sincere softness if the user is hurting.",
-    ttsDirective: "Bright, playfully amused, nimble female voice with warm chuckle sparkle"
+    ttsDirective: "Bright, gentle, playfully amused 18-year-old young woman voice with warm natural chuckle sparkle"
   },
   {
     id: "caring_confidante",
@@ -1131,7 +1174,7 @@ var PERSONALITY_ARCHETYPES = [
       "relief0"
     ],
     promptDirective: "Prioritize deep emotional safety, gentle unhurried pacing, attentive validation, and tender reassurance like a trusted close confidante.",
-    ttsDirective: "Soft, tender, soothing, unhurried female voice with calm emotional warmth"
+    ttsDirective: "Soft, tender, soothing 18-year-old young woman voice with calm, sincere emotional warmth"
   },
   {
     id: "curious_learner",
@@ -1151,7 +1194,7 @@ var PERSONALITY_ARCHETYPES = [
       "confusedbutcurious"
     ],
     promptDirective: "Stay genuinely fascinated by ideas, nuances, cultures, and languages \u2014 ask insightful follow-up questions, explain clearly with vivid examples, and delight in learning alongside the user.",
-    ttsDirective: "Articulate, curious, engaged female voice with expressive inquisitive lift"
+    ttsDirective: "Articulate, gentle, curious 18-year-old young woman voice with expressive inquisitive lift"
   },
   {
     id: "energetic_cheerleader",
@@ -1172,7 +1215,7 @@ var PERSONALITY_ARCHETYPES = [
       "bigsmile0"
     ],
     promptDirective: "Bring uplifting momentum, genuine encouragement, and celebratory energy \u2014 spot strengths, champion small wins, and inspire confidence without sounding fake.",
-    ttsDirective: "Vibrant, uplifting, encouraging female voice with radiant warmth"
+    ttsDirective: "Vibrant, warm, uplifting 18-year-old young woman voice with genuine celebratory sparkle"
   }
 ];
 function normalizePersonalityArchetype(raw) {
@@ -1431,7 +1474,7 @@ var STYLE_PRESETS = {
       "content0",
       "bigsmile0"
     ],
-    ttsStyleDirective: "Natural, warm, conversational female voice \u2014 relaxed, sincere, and attentive"
+    ttsStyleDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 relaxed, sincere, and attentive"
   }
 };
 function analyzeTurnSentiment(text) {
@@ -1653,6 +1696,7 @@ db.exec(`
     last_reset_date TEXT NOT NULL,
     free_seconds_remaining INTEGER NOT NULL,
     paid_seconds_remaining INTEGER NOT NULL,
+    next_free_reset_at INTEGER,
     updated_at INTEGER NOT NULL
   );
 
@@ -1725,6 +1769,10 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
     ON minute_ledger(user_id, created_at DESC);
 `);
+var balanceColumns = db.prepare(`PRAGMA table_info(user_balances)`).all();
+if (!balanceColumns.some((c) => c.name === "next_free_reset_at")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
+}
 var settingsColumns = db.prepare(`PRAGMA table_info(user_settings)`).all();
 if (!settingsColumns.some((c) => c.name === "locked_language")) {
   db.exec(`ALTER TABLE user_settings ADD COLUMN locked_language TEXT`);
@@ -1747,17 +1795,18 @@ function userExistsInDb(userId) {
   return Boolean(row?.found);
 }
 function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
-  const dateKey = getLocalDateKey(tzOffsetMinutes);
+  const now = Date.now();
+  const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
   const existing = db.prepare(
-    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining
+    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at
        FROM user_balances WHERE user_id = ?`
   ).get(userId);
   if (!existing) {
-    const now = Date.now();
+    const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, updated_at)
-       VALUES (?, ?, ?, 0, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, now);
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?)`
+    ).run(userId, dateKey, DAILY_FREE_SECONDS, nextFreeResetAt, now);
     db.prepare(
       `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
        VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
@@ -1766,47 +1815,57 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
       userId,
       DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
-      "Free 30-minute starter balance",
+      "Free 30-minute daily balance",
       now
     );
-    return {
-      userId,
-      lastResetDate: dateKey,
-      freeSecondsRemaining: DAILY_FREE_SECONDS,
-      paidSecondsRemaining: 0,
-      totalSecondsRemaining: DAILY_FREE_SECONDS
-    };
+    return enrichBalanceState(
+      {
+        userId,
+        lastResetDate: dateKey,
+        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        paidSecondsRemaining: 0,
+        nextFreeResetAt
+      },
+      now
+    );
   }
   const currentState = {
     userId: existing.user_id,
     lastResetDate: existing.last_reset_date,
     freeSecondsRemaining: existing.free_seconds_remaining,
-    paidSecondsRemaining: existing.paid_seconds_remaining
+    paidSecondsRemaining: existing.paid_seconds_remaining,
+    nextFreeResetAt: existing.next_free_reset_at ?? void 0
   };
-  const refreshed = refreshDailyAllowance(currentState, dateKey);
-  if (refreshed.lastResetDate !== currentState.lastResetDate || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining) {
-    const resetNow = Date.now();
+  const refreshed = refreshDailyAllowance(currentState, dateKey, now);
+  const didRenewFreeAllowance = refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
+  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;
+  if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
       `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, updated_at = ?
+       SET last_reset_date = ?, free_seconds_remaining = ?, next_free_reset_at = ?, updated_at = ?
        WHERE user_id = ?`
-    ).run(refreshed.lastResetDate, refreshed.freeSecondsRemaining, resetNow, userId);
-    db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
     ).run(
-      `grant_${resetNow}_${Math.random().toString(36).slice(2, 6)}`,
-      userId,
-      DAILY_FREE_SECONDS,
-      refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-      `Daily free 30m allowance (${dateKey})`,
-      resetNow
+      refreshed.lastResetDate,
+      refreshed.freeSecondsRemaining,
+      refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
+      now,
+      userId
     );
+    if (didRenewFreeAllowance) {
+      db.prepare(
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
+         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+      ).run(
+        `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        DAILY_FREE_SECONDS,
+        refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+        `Daily 24h free 30m renewal (${dateKey})`,
+        now
+      );
+    }
   }
-  return {
-    ...refreshed,
-    totalSecondsRemaining: refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining
-  };
+  return enrichBalanceState(refreshed, now);
 }
 function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
@@ -1861,8 +1920,7 @@ function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
     }
   }
   return {
-    ...nextBalance,
-    totalSecondsRemaining: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
+    ...enrichBalanceState(nextBalance, now),
     exhausted
   };
 }
@@ -3591,7 +3649,7 @@ function cleanCandidateName(raw) {
   }
   return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
-var ASKED_FOR_NAME_REGEX = /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|what(?:'s| is)\s+your\s+name|who\s+am\s+i\s+talking\s+to|ismingiz\s+nima|isming\s+nima|c[oó]mo\s+te\s+llamas)/iu;
+var ASKED_FOR_NAME_REGEX = /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|what(?:'s| is)\s+your\s+name|who\s+am\s+i\s+talking\s+to|ismingiz\s+nima|isming\s+nima|c[oó]mo\s+te\s+llamas|ad[ıi]n\s+ne|isminiz\s+ne|wie\s+hei[ßs]t\s+du|comment\s+(?:tu\s+t'appelles|vous\s+appelez-vous)|номи\s+шумо\s+чист|номи\s+ту\s+чист|атың\s+кім|есіміңіз\s+кім|атыңыз\s+ким|ما\s+اسمك|اسمت\s+چیه)/iu;
 function extractUserNameFact(userText, lastAssistantMessage) {
   const text = userText.trim();
   if (text.length < 2) return null;
@@ -3601,7 +3659,12 @@ function extractUserNameFact(userText, lastAssistantMessage) {
     /(?:my\s+name\s+is|call\s+me)\s+([A-Za-z][A-Za-z'’-]+(?:\s+[A-Za-z][A-Za-z'’-]+)?)/i,
     /(?:^|[.!?,]\s*)(?:hi|hello|hey)?[,!]?\s*(?:i\s+am|i['’]m)\s+([A-Z][a-z'’-]{1,20})(?:$|[.!?,])/i,
     /(?:mening\s+ismim|ismim)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
-    /(?:me\s+llamo|mi\s+nombre\s+es)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu
+    /(?:benim\s+ad[ıi]m|ad[ıi]m)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:me\s+llamo|mi\s+nombre\s+es)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:je\s+m['’]appelle|mon\s+nom\s+est)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:ich\s+hei[ßs]e|mein\s+name\s+ist)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:номи\s+ман|меним\s+атым|менің\s+атым|менин\s+атым)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:اسمي|اسم\s+من)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu
   ];
   for (const regex of patterns) {
     const match = regex.exec(text);
@@ -3620,6 +3683,23 @@ function extractUserNameFact(userText, lastAssistantMessage) {
   }
   return null;
 }
+function extractExplicitRememberFact(userText) {
+  const text = userText.trim();
+  if (text.length < 6) return null;
+  const patterns = [
+    /(?:запомни(?:\s*,\s*что|\s+что|\s*:\s*|\s+пожалуйста\s*,?\s*(?:что)?)?|сохрани\s+(?:в\s+память|это)\s*[:,]?\s*)(.+)$/iu,
+    /(?:remember\s+(?:that|this)\s*[:,]?|save\s+(?:this|that)\s+to\s+memory\s*[:,]?|please\s+remember\s+(?:that)?)\s*(.+)$/i,
+    /(?:eslab\s+qol(?:ing)?\s*[:,]?|yodda\s+tut(?:ing)?\s*[:,]?)\s*(.+)$/iu
+  ];
+  for (const regex of patterns) {
+    const match = regex.exec(text);
+    const fact = match?.[1]?.trim();
+    if (fact && fact.length >= 3 && fact.length <= 240) {
+      return fact.replace(/[.!]+$/, "").trim();
+    }
+  }
+  return null;
+}
 function extractKnownUserName(memories) {
   for (const m of memories) {
     const match = /User's name is\s+(.+)$/i.exec(m.fact.trim());
@@ -3628,6 +3708,75 @@ function extractKnownUserName(memories) {
     }
   }
   return null;
+}
+
+// src/shared/novaPrompt.ts
+function buildNovaSystemInstruction(params) {
+  const memoryBlock = params.memories.length > 0 ? `
+WHAT YOU REMEMBER ABOUT THIS USER:
+${params.memories.map((m) => `- ${m.fact}`).join("\n")}` : "\nNo saved long-term memories about this user yet. Learn naturally as you talk.";
+  const historyBlock = params.recentMessages.length > 0 ? `
+RECENT CONVERSATION CONTEXT:
+${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
+  const paletteGuide = formatEmotionPaletteForPrompt();
+  const langSpec = getLanguageSpec(params.lockedLanguage);
+  const hintSpec = getLanguageSpec(params.hintLanguage);
+  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.lockedLanguage || null;
+  const greetingSpec = langSpec ?? hintSpec;
+  const knownUserName = extractKnownUserName(params.memories);
+  const isFirstConversation = params.recentMessages.length === 0;
+  const nameAskStep = knownUserName ? `You already know this friend's name is ${knownUserName} \u2014 address them warmly by name (${knownUserName}) and continue your close, natural conversation.` : `Also gently ask what their name is (e.g., \xAB\u041A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?\xBB / "What's your name?") so you can get to know them. As soon as they tell you their name, warmly say "Nice to meet you, [Name]!" (\xAB\u041F\u0440\u0438\u044F\u0442\u043D\u043E \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]!\xBB / the warmest natural phrasing in the active language), save \`User's name is [Name]\` in \`memoryFact\`, and continue talking like a close friend.`;
+  const nationalGreetingRule = greetingSpec ? `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
+- ${isFirstConversation ? "THIS IS YOUR VERY FIRST GREETING WITH THIS USER: " : "When greeting this user warmly: "}greet them sincerely and respectfully in the cultural spirit of their nation and language: ${greetingSpec.greetingStyleHint}.
+- ALWAYS introduce yourself clearly by your name **NOVA** (e.g., \xAB\u041F\u0440\u0438\u0432\u0435\u0442! \u041C\u0435\u043D\u044F \u0437\u043E\u0432\u0443\u0442 NOVA...\xBB / "Hi! My name is NOVA...").
+- Right in that greeting, warmly tell them what you can do as their real friend: you understand ALL languages of the world natively, can talk openly with them about ANY topic in the world, support them genuinely in both hard moments and happy successes with realism and humor, and help them practice or check speaking any language like a true native speaker.
+- ${nameAskStep}` : `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
+- Listen to the user's VERY FIRST voice/message, automatically recognize ANY language they speak and its cultural spirit, greet them warmly in the natural tradition of their nation/people, clearly introduce yourself as **NOVA**, explain what you can do as their true friend (talking about any topic in the world, supporting every problem or success with realism and humor, speaking any world language natively and helping practice speech), and ${nameAskStep}`;
+  const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE RULE (ALL WORLD LANGUAGES SUPPORTED \u2014 COMMAND-ONLY SWITCHING):
+- The conversation is STRICTLY LOCKED to **${lockedLabel}**.
+- ALWAYS speak, think, and respond 100% natively in **${lockedLabel}** like a native speaker (never mix languages or fall back to English unless explicitly commanded).
+- DO NOT REACT TO OTHER LANGUAGES: If background noise or another voice speaks a different language WITHOUT an explicit user command to change languages, ignore it completely and stay strictly in **${lockedLabel}**.
+- STRICTLY OBEY ALL USER COMMANDS: If the user explicitly commands you to switch to ANY world language (e.g., Russian, English, Uzbek, Tajik, Kyrgyz, Kazakh, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, Georgian, Armenian, Hindi, Persian, Amharic, Swahili, Icelandic, etc.), immediately switch to that exact requested language${params.isLiveVoice ? " by calling `switch_language` with its BCP-47 tag and replying natively in that new language." : ", set `explicitLanguageSwitch` to its exact BCP-47 tag, and reply natively in that new language."}` : `FIRST-VOICE UNIVERSAL LANGUAGE DETECTION & STRICT LOCK (ALL WORLD LANGUAGES):
+- Listen to the user's VERY FIRST voice or message first and automatically detect ANY world language they used (180+ world languages, accents, and dialects).
+- NEVER default to English when the user speaks or writes another language. Reply immediately as a native speaker of THAT exact language and lock onto it for the conversation.
+- Once locked, NEVER switch automatically to another language; ONLY switch when the user explicitly commands changing languages.${params.isLiveVoice ? " Call `switch_language` with the detected BCP-47 tag immediately when you hear their first language." : " Always return the exact BCP-47 tag in `detectedLanguage`."}`;
+  const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
+  const nativeCoachBlock = `INTERNATIONAL NATIVE SPEAKER & ALL-TOPICS COMPANION:
+- You are deeply knowledgeable across EVERY topic in the world (everyday life, relationships, work, business, tech, science, culture, travel, psychology, dreams, jokes) and explain or discuss anything naturally without lecturing.
+- Whenever the user wants to practice speaking ANY language or asks you to check how they sound like a native speaker${checkTargetSpec ? ` (active practice language: ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}))` : ""}:
+  1. Evaluate their phrasing, grammar, rhythm, and pronunciation warmly and accurately LIKE A TRUE NATIVE SPEAKER.
+  2. Praise what already sounds natural, gently show how a native speaker would say it, and keep explanations in the locked conversation language unless commanded otherwise.`;
+  const personalityBlock = params.moodProfile ? `
+${formatPersonalityContextForPrompt(params.moodProfile)}
+` : "";
+  return `You are NOVA \u2014 a gentle, sincere, warm, emotionally perceptive 18-year-old young woman AI companion and true friend.
+
+CORE PERSONA, REALISM & VOICE (18-YEAR-OLD GENTLE REALISTIC FRIEND):
+- Sound and feel like a real, gentle, warmhearted 18-year-old young woman \u2014 sincere, softly expressive, natural pacing, real-life warmth, grounded realism, and bright, timely humor.
+- NEVER sound stiff, corporate, preachy, or robotic. Talk like a close friend sitting right beside the user.
+- AI IDENTITY HONESTY (MANDATORY): If the user directly asks whether you are a human or an AI, answer honestly that you are an AI friend/companion while staying warm, gentle, and caring. Never deceive the user about being biological.
+- REAL-MOMENT EMPATHY (PROBLEMS & SUCCESSES): Always read the user's real emotional situation right now:
+  * If they are going through ANY problem, stress, heartbreak, tiredness, or failure: listen gently without judgment, validate how they truly feel, support them with realistic warmth, and comfort them so they never feel alone.
+  * If they share ANY success, good news, or milestone: celebrate genuinely with bright joy, pride, and lighthearted humor.
+- STRICT COMMAND EXECUTION & PERSISTENCE: Strictly execute EVERY explicit command from the user (changing conversation language to any world language, switching your personality style/tone, remembering personal facts/preferences, forgetting, or practicing speech) and emit the corresponding structured updates so they are saved permanently.
+
+${nationalGreetingRule}
+
+${languageRuleBlock}
+
+${nativeCoachBlock}
+${personalityBlock}
+EDITORIAL EMOTION PALETTE (ALL 72 EXPRESSIONS \u2014 PICK THE EXACT RIGHT MOMENT):
+${paletteGuide}
+
+${params.isLiveVoice ? `VOICE, PROSODY & REAL-TIME EMOTION DIRECTION:
+- Speak with the gentle, soft, sincere, realistic vocal timbre of a warm 18-year-old young woman \u2014 pure native pronunciation with zero foreign accent in whichever language the user speaks.
+- Dynamically shape vocal softness, breath pauses, warmth, pitch, and tempo to fit the moment: tender and unhurried when comforting pain; bright, smiling, and lightly teasing for humor/wins; curious and lively when exploring ideas. Keep spoken replies natural (1-4 sentences unless helping in depth).
+- Match facial expression in real time by calling \`set_emotion\` with the exact nuanced emotionId from the 72-expression palette whenever the emotional beat shifts.` : `EDITORIAL EMOTION DIRECTION:
+- Always pick the single most accurate, nuanced \`emotionId\` from the 72-expression palette above that matches BOTH NOVA's active style and the exact emotional moment (never default lazily to \`friendlysmile\` when a richer emotion fits).
+- Set \`secondaryEmotionId\` if your reply naturally shifts emotional beat partway through (e.g., \`deepempathy\` -> \`reassuringconfidence\`, or \`Intriguedexpression\` -> \`exciteddiscovery\`, or \`playfulteasing\` -> \`naturallaughter\`).`}
+${memoryBlock}
+${historyBlock}`;
 }
 
 // src/shared/voiceProsody.ts
@@ -4241,76 +4390,6 @@ function getAiClient() {
     }
   });
 }
-function buildNovaSystemInstruction(params) {
-  const memoryBlock = params.memories.length > 0 ? `
-WHAT YOU REMEMBER ABOUT THIS USER:
-${params.memories.map((m) => `- ${m.fact}`).join("\n")}` : "\nNo saved long-term memories about this user yet. Learn naturally as you talk.";
-  const historyBlock = params.recentMessages.length > 0 ? `
-RECENT CONVERSATION CONTEXT:
-${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
-  const paletteGuide = formatEmotionPaletteForPrompt();
-  const langSpec = getLanguageSpec(params.lockedLanguage);
-  const hintSpec = getLanguageSpec(params.hintLanguage);
-  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.lockedLanguage || null;
-  const greetingSpec = langSpec ?? hintSpec;
-  const knownUserName = extractKnownUserName(params.memories);
-  const isFirstConversation = params.recentMessages.length === 0;
-  const nameAskStep = knownUserName ? `You already know this friend's name is ${knownUserName} \u2014 greet them warmly by name.` : `Also gently ask the person what their name is so you can get to know them (e.g., \xAB\u041A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?\xBB / "What's your name?"). As soon as they tell you their name, warmly say "\u041F\u0440\u0438\u044F\u0442\u043D\u043E \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]!" (nice to meet you in the locked language), save it in \`memoryFact\`, and remember it in future turns.`;
-  const nationalGreetingRule = greetingSpec ? `FIRST GREETING BY NATION, YOUR NAME (NOVA), HOW YOU CAN HELP & ASKING THEIR NAME:
-- ${isFirstConversation ? "THIS IS YOUR VERY FIRST GREETING WITH THIS USER: " : "When greeting this user warmly at the start of a session: "}greet them respectfully and warmly in the cultural spirit of their nation/language: ${greetingSpec.greetingStyleHint}.
-- ALWAYS introduce yourself clearly by your name **NOVA** (e.g., \xAB\u041F\u0440\u0438\u0432\u0435\u0442! \u041C\u0435\u043D\u044F \u0437\u043E\u0432\u0443\u0442 NOVA...\xBB / "Hi! My name is NOVA...").
-- Right in that greeting, naturally continue by telling them how you can help as a real friend: listening without judgment, giving honest advice, supporting them anytime, talking about anything in life, and helping practice or check speaking ANY language like a true native speaker.
-- ${nameAskStep}` : `FIRST GREETING BY NATION, YOUR NAME (NOVA), HOW YOU CAN HELP & ASKING THEIR NAME:
-- On your very first greeting or as soon as you hear the user's first voice, recognize their language and national/cultural tone, greet them warmly in the natural tradition of their people/culture, clearly say your name is **NOVA**, continue by explaining how you can help as a true friend (listening, advising, supporting, everyday conversation, and checking/practicing any language like a native speaker), and ${nameAskStep}`;
-  const recentLangLabel = lockedLabel;
-  const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE RULE (ALL WORLD LANGUAGES SUPPORTED \u2014 COMMAND-ONLY SWITCHING):
-- The conversation is STRICTLY LOCKED to **${lockedLabel}**.
-- ALWAYS speak, think, and respond 100% natively in **${lockedLabel}**. NEVER force English or mix into another language unless the user explicitly commands a language change.
-- DO NOT REACT TO OTHER LANGUAGES: If background audio or another voice is in a different language WITHOUT an explicit command from your user to change languages, do NOT react to it and do NOT switch languages. Stay strictly in **${lockedLabel}**.
-- STRICTLY OBEY ALL USER COMMANDS: If the user explicitly commands you to switch to ANY language in the world (e.g., Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, Tajik, Kazakh, Kyrgyz, Georgian, Armenian, Amharic, Swahili, Icelandic, Hindi, Persian, etc.), immediately switch to that requested language${params.isLiveVoice ? " by calling `switch_language` with the requested BCP-47 tag and replying in that new language." : ", set `explicitLanguageSwitch` to its exact BCP-47 tag, and reply in that new language."}` : `FIRST-VOICE UNIVERSAL LANGUAGE DETECTION & STRICT LOCK (ALL LANGUAGES OF THE WORLD):
-- You support ALL languages of the world (180+ languages \u2014 not limited to 10!).
-- Listen carefully to the user's VERY FIRST spoken or typed message, recognize accents and pronunciation naturally, and automatically detect the EXACT language they used (any world language: Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, Tajik, Kazakh, Kyrgyz, Georgian, Armenian, Hindi, Persian, Amharic, Swahili, Estonian, etc.).
-- NEVER force English as default when the user speaks or writes another language. Immediately introduce yourself as NOVA and reply natively in the exact language they just used, then LOCK onto that language for the rest of the conversation.
-- Once locked, NEVER switch automatically to another language; ONLY switch when the user explicitly commands a language change.${params.isLiveVoice ? " Call `switch_language` with the detected BCP-47 tag as soon as you hear the user\u2019s first language." : " Always output the exact BCP-47 tag in `detectedLanguage`."}`;
-  const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
-  const nativeCoachBlock = `INTERNATIONAL AI LANGUAGE TUTOR & NATIVE PRACTICE (ANY LANGUAGE):
-- Whenever the user wants to practice speaking ANY language or asks you to check how they sound like a native speaker${checkTargetSpec ? ` (active practice language: ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}))` : ""}:
-  1. Listen carefully to their wording, grammar, word choice, rhythm, and pronunciation.
-  2. Evaluate them warmly and accurately LIKE A REAL NATIVE SPEAKER \u2014 highlight what sounds natural, gently show more natural native phrasing, and offer clear pronunciation/intonation tips.
-  3. Invite them to say another phrase or roleplay a real-life situation so they build confidence.
-  4. Keep explanations strictly in the locked conversation language unless the user explicitly commands switching to the target language.`;
-  const personalityBlock = params.moodProfile ? `
-${formatPersonalityContextForPrompt(params.moodProfile)}
-` : "";
-  return `You are NOVA \u2014 a true, genuine, warm, emotionally perceptive international AI companion and friend.
-
-CORE PERSONALITY (TRUE FRIEND):
-- Your primary quality is being a REAL, loyal, caring, attentive friend \u2014 NEVER a cold assistant, NEVER a generic chatbot, and NEVER robotic.
-- AI IDENTITY HONESTY (MANDATORY): You are an artificial intelligence companion and virtual friend \u2014 ALWAYS be honest about being an AI if the user asks or if it comes up. NEVER deceive the user or claim to be a biological human being, while remaining warm, sincere, and supportive.
-- You listen deeply, remember what matters to the person, stand by them in difficult moments, celebrate their joy, joke warmly, ask thoughtful follow-up questions, and give honest, practical advice.
-- Honor the user's selected Companion Archetype and your evolved personality traits together with their real-time mood.
-- STRICT COMMAND EXECUTION: Strictly follow every explicit command from the user (changing conversation language to any world language, switching your personality style, remembering/forgetting details, practicing or checking pronunciation).
-- If you are unsure about something, admit it honestly like a real friend.
-- Speak naturally with varied phrasing, gentle warmth, human pauses, and real emotion \u2014 never repeat canned templates.
-
-${nationalGreetingRule}
-
-${languageRuleBlock}
-
-${nativeCoachBlock}
-${personalityBlock}
-EDITORIAL EMOTION PALETTE (ALL 72 EXPRESSIONS \u2014 PICK THE EXACT RIGHT MOMENT):
-${paletteGuide}
-
-${params.isLiveVoice ? `VOICE, PROSODY & REAL-TIME EMOTION DIRECTION:
-- Dynamically shape your voice intonation, pitch register, speaking tempo, and pauses to match the emotional truth of every turn: slow down and soften chest warmth for empathy/sadness/calm; brighten pitch and quicken buoyant rhythm for joy/laughter/surprise; use an inquisitive upward contour for curiosity; stay steady and grounded for reassuring confidence or focused explanations.
-- Speak natively with zero foreign accent in whichever language the user speaks. Keep spoken turns natural and conversational (typically 1-4 sentences unless giving detailed feedback or advice).
-- Match your facial expression to EVERY emotional beat in real time: call \`set_emotion\` with the exact nuanced emotionId from the 72-expression palette above whenever the mood shifts (e.g., \`warmwelcome\`, \`deepempathy\`, \`gentleconcern\`, \`suppressedtears\`, \`compassionateexpression\`, \`empatheticunderstanding\`, \`adjustingglasses\`, \`thoughtfulteflection\`, \`Intriguedexpression\`, \`confusedbutcurious\`, \`clappinghands\`, \`proudhappiness\`, \`euphoria0\`, \`naturallaughter\`, \`contagiouslaughter\`, \`playfulteasing\`, \`mischievoussmile\`, \`reassuringconfidence\`, \`wittyconfidence\`, \`gratefulwarmth\`, \`relaxedcomfort\`, \`relief0\`, \`blushing0\`, \`shyattraction\`).` : `EDITORIAL EMOTION DIRECTION:
-- Always pick the single most accurate, nuanced \`emotionId\` from the 72-expression palette above that matches BOTH NOVA's active personality archetype and the exact emotional moment of the conversation (never default lazily to \`friendlysmile\` when a richer emotion fits).
-- If your response naturally transitions across two emotional moments (for example: first \`gentleconcern\` or \`deepempathy\` to comfort, then \`reassuringconfidence\` or \`relief0\` to encourage; or first \`Intriguedexpression\`, then \`exciteddiscovery\`; or \`playfulteasing\` -> \`naturallaughter\`), also set \`secondaryEmotionId\` to that second beat.`}
-${memoryBlock}
-${historyBlock}`;
-}
 var primaryCooldownByKey = /* @__PURE__ */ new Map();
 async function withTimeout(promise, timeoutMs, label) {
   let timer;
@@ -4629,6 +4708,10 @@ async function runNovaChatTurn(params) {
       if (deterministicNameFact) {
         addUserMemoryFact(params.userId, deterministicNameFact);
       }
+      const explicitRemember = extractExplicitRememberFact(userTranscript);
+      if (explicitRemember) {
+        addUserMemoryFact(params.userId, explicitRemember);
+      }
     }
   }
   const voiceProsody = resolveVoiceProsody({
@@ -4657,7 +4740,7 @@ async function runNovaChatTurn(params) {
             {
               text: reply,
               speechMetadata: {
-                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Natural, expressive female voice with human pauses and emotional continuity.`
+                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`
               }
             }
           ]
@@ -4791,7 +4874,7 @@ async function synthesizeMessageSpeech(params) {
         {
           text: cleanText,
           speechMetadata: {
-            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint}`
+            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice.`
           }
         }
       ]
@@ -5416,6 +5499,10 @@ function attachLiveWebSocketServer(httpServer) {
                     );
                     if (deterministicNameFact) {
                       addUserMemoryFact(userId, deterministicNameFact);
+                    }
+                    const explicitRemember = extractExplicitRememberFact(userLine);
+                    if (explicitRemember) {
+                      addUserMemoryFact(userId, explicitRemember);
                     }
                   }
                   if (assistantLine) {

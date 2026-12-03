@@ -10,6 +10,8 @@ export interface LocalUserStateSnapshot {
     freeSecondsRemaining: number;
     paidSecondsRemaining: number;
     totalSecondsRemaining: number;
+    nextFreeResetAt?: number;
+    secondsUntilDailyReset?: number;
   };
   history: HistoryMessage[];
   memories: MemoryFact[];
@@ -51,6 +53,16 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
         freeSecondsRemaining: Math.max(0, Number(parsed.balance.freeSecondsRemaining) || 0),
         paidSecondsRemaining: Math.max(0, Number(parsed.balance.paidSecondsRemaining) || 0),
         totalSecondsRemaining: Math.max(0, Number(parsed.balance.totalSecondsRemaining) || 0),
+        nextFreeResetAt:
+          typeof parsed.balance.nextFreeResetAt === 'number' &&
+          Number.isFinite(parsed.balance.nextFreeResetAt)
+            ? parsed.balance.nextFreeResetAt
+            : undefined,
+        secondsUntilDailyReset:
+          typeof parsed.balance.secondsUntilDailyReset === 'number' &&
+          Number.isFinite(parsed.balance.secondsUntilDailyReset)
+            ? Math.max(0, Math.floor(parsed.balance.secondsUntilDailyReset))
+            : undefined,
       },
       history: Array.isArray(parsed.history) ? parsed.history.slice(-250) : [],
       memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
@@ -87,6 +99,8 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
         freeSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.freeSecondsRemaining)),
         paidSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.paidSecondsRemaining)),
         totalSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.totalSecondsRemaining)),
+        nextFreeResetAt: snapshot.balance.nextFreeResetAt,
+        secondsUntilDailyReset: snapshot.balance.secondsUntilDailyReset,
       },
       history: snapshot.history.slice(-250),
       memories: snapshot.memories.slice(0, 100),

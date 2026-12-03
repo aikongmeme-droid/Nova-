@@ -1,31 +1,41 @@
 import {
+  DAILY_FREE_RESET_INTERVAL_MS,
   DAILY_FREE_SECONDS,
   STAR_PACKAGES,
   type StarPackage,
   type UsageBalanceState,
   deductUsageSeconds,
+  enrichBalanceState,
   getLocalDateKey,
   getStarPackage,
   refreshDailyAllowance,
   resolveNovaMode,
 } from './billing';
 import {
-  formatEmotionPaletteForPrompt,
   getEmotionSpec,
   inferEmotionFromText,
 } from './emotions';
 import { sanitizeUserMessage } from './inputFilter';
 import {
   detectExplicitLanguageSwitch,
+  detectNativeCheckRequest,
   getLanguageSpec,
   normalizeToBcp47,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
 } from './languageLock';
 import {
+  extractExplicitRememberFact,
+  extractKnownUserName,
+  extractUserNameFact,
+} from './memoryHelpers';
+import { buildNovaSystemInstruction } from './novaPrompt';
+import {
   DEFAULT_PERSONALITY_TRAITS,
+  type ConversationalStyleProfile,
   type PersonalityArchetypeId,
   type PersonalityTraits,
+  analyzeConversationMoodProfile,
   analyzeTurnSentiment,
   evolvePersonalityTraits,
   getPersonalityArchetypeSpec,
@@ -203,13 +213,29 @@ function chargeKvKey(chargeId: string): string {
   return `charge:${chargeId}`;
 }
 
-function formatBalanceWithTotal(balance: UsageBalanceState) {
-  return {
-    ...balance,
-    totalSecondsRemaining:
-      Math.max(0, balance.freeSecondsRemaining) +
-      Math.max(0, balance.paidSecondsRemaining),
-  };
+function formatBalanceWithTotal(balance: UsageBalanceState, nowMs = Date.now()) {
+  return enrichBalanceState(balance, nowMs);
+}
+
+function appendMemoryFactEdge(record: EdgeUserRecord, rawFact?: string | null): boolean {
+  const trimmed = (rawFact ?? '').trim();
+  if (!trimmed) return false;
+  if (!Array.isArray(record.memories)) {
+    record.memories = [];
+  }
+  const normalizedLower = trimmed.toLowerCase();
+  if (record.memories.some((m) => m.fact.trim().toLowerCase() === normalizedLower)) {
+    return false;
+  }
+  record.memories.unshift({
+    id: Date.now() + Math.floor(Math.random() * 1000),
+    fact: trimmed,
+    createdAt: Date.now(),
+  });
+  if (record.memories.length > 100) {
+    record.memories = record.memories.slice(0, 100);
+  }
+  return true;
 }
 
 function appendMinuteUsageToLedger(
@@ -278,6 +304,7 @@ async function getOrCreateUserRecord(
 
   if (!existing) {
     const now = Date.now();
+    const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     const created: EdgeUserRecord = {
       userId,
       telegramUserId: extractNumericTelegramUserId(userId),
@@ -286,6 +313,7 @@ async function getOrCreateUserRecord(
         lastResetDate: dateKey,
         freeSecondsRemaining: DAILY_FREE_SECONDS,
         paidSecondsRemaining: 0,
+        nextFreeResetAt,
       },
       settings: {
         memoryEnabled: true,
@@ -305,7 +333,7 @@ async function getOrCreateUserRecord(
           deltaSeconds: DAILY_FREE_SECONDS,
           source: 'free',
           balanceAfterSeconds: DAILY_FREE_SECONDS,
-          note: 'Free 30-minute starter balance',
+          note: 'Free 30-minute daily balance',
           createdAt: now,
         },
       ],
@@ -315,31 +343,35 @@ async function getOrCreateUserRecord(
     return created;
   }
 
-  const refreshed = refreshDailyAllowance(existing.balance, dateKey);
+  const refreshNow = Date.now();
+  const refreshed = refreshDailyAllowance(existing.balance, dateKey, refreshNow);
   let dirty = false;
-  if (
-    refreshed.lastResetDate !== existing.balance.lastResetDate ||
-    refreshed.freeSecondsRemaining !== existing.balance.freeSecondsRemaining
-  ) {
+  const didRenewFreeAllowance =
+    refreshed.freeSecondsRemaining !== existing.balance.freeSecondsRemaining ||
+    refreshed.lastResetDate !== existing.balance.lastResetDate;
+  const didChangeSchedule = refreshed.nextFreeResetAt !== existing.balance.nextFreeResetAt;
+
+  if (didRenewFreeAllowance || didChangeSchedule) {
     existing.balance = refreshed;
-    const resetNow = Date.now();
-    if (!Array.isArray(existing.minuteLedger)) {
-      existing.minuteLedger = [];
+    if (didRenewFreeAllowance) {
+      if (!Array.isArray(existing.minuteLedger)) {
+        existing.minuteLedger = [];
+      }
+      existing.minuteLedger.unshift({
+        id: `grant_${refreshNow}`,
+        type: 'daily_free_grant',
+        deltaSeconds: DAILY_FREE_SECONDS,
+        source: 'free',
+        balanceAfterSeconds:
+          refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
+        note: `Daily 24h free 30m renewal (${dateKey})`,
+        createdAt: refreshNow,
+      });
+      if (existing.minuteLedger.length > 200) {
+        existing.minuteLedger = existing.minuteLedger.slice(0, 200);
+      }
     }
-    existing.minuteLedger.unshift({
-      id: `grant_${resetNow}`,
-      type: 'daily_free_grant',
-      deltaSeconds: DAILY_FREE_SECONDS,
-      source: 'free',
-      balanceAfterSeconds:
-        refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
-      note: `Daily free 30m allowance (${dateKey})`,
-      createdAt: resetNow,
-    });
-    if (existing.minuteLedger.length > 200) {
-      existing.minuteLedger = existing.minuteLedger.slice(0, 200);
-    }
-    existing.updatedAt = resetNow;
+    existing.updatedAt = refreshNow;
     dirty = true;
   }
   if (!Array.isArray(existing.operations)) {
@@ -808,6 +840,7 @@ async function callGeminiTtsEdge(params: {
   text: string;
   language: string;
   styleDirective: string;
+  voiceName?: 'Kore' | 'Zephyr' | 'Aoede' | 'Leda';
 }): Promise<string> {
   const candidateModels = Array.from(new Set([params.model, FALLBACK_TTS_MODEL]));
   let res: Response | null = null;
@@ -818,7 +851,7 @@ async function callGeminiTtsEdge(params: {
 
     const langSpec = getLanguageSpec(params.language);
     const langName = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.language;
-    const prompt = `Speak the exact text below naturally as a warm female companion in ${langName}. Vocal direction: ${params.styleDirective}.\n\nText: ${params.text}`;
+    const prompt = `Speak the exact text below cleanly as a native ${langName} speaker with a gentle, warm, realistic 18-year-old young woman voice and natural breathing. Vocal direction: ${params.styleDirective}.\n\nText: ${params.text}`;
 
     const attemptRes = await fetch(endpoint, {
       method: 'POST',
@@ -832,7 +865,7 @@ async function callGeminiTtsEdge(params: {
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Aoede' },
+              prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
             },
           },
         },
@@ -869,6 +902,9 @@ async function callGeminiChatEdge(params: {
   audioMimeType?: string;
   lockedLanguage?: string | null;
   hintLanguage?: string | null;
+  nativeCheckTargetLanguage?: string | null;
+  memories?: Array<{ fact: string }>;
+  moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
 }): Promise<{
@@ -878,32 +914,48 @@ async function callGeminiChatEdge(params: {
   secondaryEmotionId?: string;
   detectedLanguage: string;
   explicitLanguageSwitch?: string | null;
+  requestedArchetype?: string | null;
+  memoryFact?: string | null;
+  userMood?: string | null;
 }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const palette = formatEmotionPaletteForPrompt();
-  const historyBlock =
-    params.recentMessages && params.recentMessages.length > 0
-      ? `\nRecent conversation:\n${params.recentMessages
-          .slice(-12)
-          .map((m) => `${m.role === 'user' ? 'User' : 'NOVA'}: ${m.content}`)
-          .join('\n')}`
-      : '';
-  const sysPrompt = `You are NOVA — a genuine, warm, emotionally perceptive international AI companion and friend (never pretend to be a human if asked directly).
-Active personality archetype: ${archetype.label} — ${archetype.promptDirective}
-Language rule: ${
-    params.lockedLanguage
-      ? `Conversation is locked to ${params.lockedLanguage}. Reply in ${params.lockedLanguage} unless the user explicitly commands switching languages (set explicitLanguageSwitch to the new BCP-47 tag).`
-      : `Automatically detect ANY world language the user spoke/typed (hint: ${params.hintLanguage || 'auto'}), reply natively in that exact language, and output its BCP-47 code in detectedLanguage.`
-  }
-Available emotions:\n${palette}${historyBlock}
-Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string).`;
+  const recentList = (params.recentMessages || []).slice(-14);
+  const memoriesList = params.memories || [];
+  const sysPrompt = `${buildNovaSystemInstruction({
+    memories: memoriesList,
+    recentMessages: recentList,
+    lockedLanguage: params.lockedLanguage,
+    hintLanguage: params.hintLanguage,
+    nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
+    moodProfile: params.moodProfile,
+    isLiveVoice: false,
+  })}
+
+Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
 
   const parts: Array<Record<string, unknown>> = [];
   if (params.audioBase64 && params.audioMimeType) {
     parts.push({ inlineData: { data: params.audioBase64, mimeType: params.audioMimeType } });
-    parts.push({ text: 'Transcribe the user audio verbatim in transcript and respond warmly in JSON.' });
+    parts.push({
+      text:
+        params.textInput?.trim() ||
+        `Listen carefully to the user's voice audio. Transcribe verbatim in transcript (any world language). If the audio is silent or unintelligible (< 2 chars), return empty string "" for transcript and reply. Otherwise reply warmly as NOVA in JSON, identifying detectedLanguage cleanly.`,
+    });
+  } else if (params.textInput?.trim()) {
+    parts.push({ text: params.textInput.trim() });
   } else {
-    parts.push({ text: params.textInput || 'Say a warm greeting as NOVA.' });
+    const greetLang = params.lockedLanguage || params.hintLanguage || 'en-US';
+    const greetSpec = getLanguageSpec(greetLang);
+    const knownName = extractKnownUserName(memoriesList);
+    parts.push({
+      text: `The user just tapped the microphone to start talking with you in ${
+        greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
+      }. Greet them warmly in their national cultural spirit, clearly introduce yourself as NOVA, explain how you can help as a true friend (talking about any topic in the world, supporting every problem or success, speaking any world language natively), and ${
+        knownName
+          ? `welcome ${knownName} warmly by name.`
+          : 'ask for their name so you can get to know them.'
+      }`,
+    });
   }
 
   const candidateModels = Array.from(new Set([params.model, FALLBACK_CHAT_MODEL]));
@@ -961,12 +1013,15 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     secondaryEmotionId?: string;
     detectedLanguage?: string;
     explicitLanguageSwitch?: string | null;
+    requestedArchetype?: string | null;
+    memoryFact?: string | null;
+    userMood?: string | null;
   };
 
-  const reply = (parsed.reply || '').trim() || "I'm here with you. Tell me what's on your mind.";
+  const reply = (parsed.reply || '').trim();
   const emotionId = parsed.emotionId
     ? getEmotionSpec(parsed.emotionId).id
-    : inferEmotionFromText(reply, 'assistant').id;
+    : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
   const detectedLanguage =
     normalizeToBcp47(parsed.detectedLanguage) ||
     normalizeToBcp47(params.lockedLanguage) ||
@@ -975,7 +1030,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
 
   return {
     transcript: (parsed.transcript || params.textInput || '').trim(),
-    reply,
+    reply: reply || (params.audioBase64 && !params.textInput ? '' : "I'm right here with you. Tell me what's on your mind."),
     emotionId,
     secondaryEmotionId: parsed.secondaryEmotionId
       ? getEmotionSpec(parsed.secondaryEmotionId).id
@@ -984,6 +1039,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     explicitLanguageSwitch: parsed.explicitLanguageSwitch
       ? normalizeToBcp47(parsed.explicitLanguageSwitch)
       : null,
+    requestedArchetype: parsed.requestedArchetype?.trim() || null,
+    memoryFact: parsed.memoryFact?.trim() || null,
+    userMood: parsed.userMood?.trim() || null,
   };
 }
 
@@ -1775,12 +1833,14 @@ export async function handleEdgeApiRequest(
     let audioBase64 = '';
     if (env.GEMINI_API_KEY) {
       try {
+        const ttsArchSpec = getPersonalityArchetypeSpec(archetypeId);
         audioBase64 = await callGeminiTtsEdge({
           apiKey: env.GEMINI_API_KEY,
           model: env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL,
           text,
           language,
           styleDirective: prosody.ttsStyleDirective,
+          voiceName: ttsArchSpec.preferredVoice,
         });
       } catch {
         audioBase64 = '';
@@ -1943,6 +2003,16 @@ export async function handleEdgeApiRequest(
     }
 
     try {
+      const memoriesList = record.settings.memoryEnabled ? record.memories : [];
+      const nativeCheckTargetLanguage = cleanText ? detectNativeCheckRequest(cleanText) : null;
+      const preMoodProfile = analyzeConversationMoodProfile({
+        currentUserText: cleanText || undefined,
+        recentMessages: priorHistory,
+        memories: memoriesList,
+        archetypeId,
+        traits: body.personalityTraits || record.settings.personalityTraits,
+      });
+
       const ai = await callGeminiChatEdge({
         apiKey: env.GEMINI_API_KEY,
         model: env.GEMINI_MODEL || DEFAULT_CHAT_MODEL,
@@ -1951,26 +2021,80 @@ export async function handleEdgeApiRequest(
         audioMimeType: body.audioMimeType,
         lockedLanguage: effectiveLockedLang,
         hintLanguage: body.hintLanguage,
+        nativeCheckTargetLanguage,
+        memories: memoriesList,
+        moodProfile: preMoodProfile,
         archetypeId,
         recentMessages: priorHistory,
       });
 
-      const explicitSwitch = detectExplicitLanguageSwitch(ai.transcript || cleanText);
-      const langState = resolveNextConversationLanguage({
-        currentLanguage: effectiveLockedLang || null,
-        userText: ai.transcript || cleanText,
-        modelDetectedLanguage: ai.detectedLanguage,
-        modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
-      });
+      const isAudioOnlyTurn = Boolean(body.audioBase64 && !cleanText);
+      const userMsgText = (cleanText || ai.transcript || '').trim();
+      const transcriptCheck = sanitizeUserMessage(userMsgText);
+      if (isAudioOnlyTurn && (!transcriptCheck.valid || !ai.reply)) {
+        return edgeJsonResponse({
+          ignored: true,
+          reason: 'SHORT_OR_SILENT_AUDIO_IGNORED',
+          mode: resolveNovaMode(record.balance),
+          balance: formatBalanceWithTotal(record.balance),
+          lockedLanguage: record.settings.lockedLanguage,
+          history: record.history,
+          memories: record.memories,
+          payments: record.payments,
+          minuteLedger: record.minuteLedger,
+        });
+      }
 
-      const sentiment = analyzeTurnSentiment(ai.transcript || cleanText);
+      const explicitSwitch = detectExplicitLanguageSwitch(userMsgText);
+      const langState = transcriptCheck.valid
+        ? resolveNextConversationLanguage({
+            currentLanguage: effectiveLockedLang || null,
+            userText: transcriptCheck.cleanText,
+            modelDetectedLanguage: ai.detectedLanguage,
+            modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
+            allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
+          })
+        : {
+            language: effectiveLockedLang || null,
+            lockedLanguage: effectiveLockedLang || null,
+            didSwitch: false,
+            shouldIgnoreForeignSpeech: false,
+          };
+
+      if (isAudioOnlyTurn && langState.shouldIgnoreForeignSpeech) {
+        return edgeJsonResponse({
+          ignored: true,
+          reason: 'FOREIGN_SPEECH_WITHOUT_COMMAND_IGNORED',
+          mode: resolveNovaMode(record.balance),
+          balance: formatBalanceWithTotal(record.balance),
+          lockedLanguage: record.settings.lockedLanguage,
+          history: record.history,
+          memories: record.memories,
+          payments: record.payments,
+          minuteLedger: record.minuteLedger,
+        });
+      }
+
+      const effectiveArchetype = ai.requestedArchetype?.trim()
+        ? normalizePersonalityArchetype(ai.requestedArchetype.trim())
+        : archetypeId;
+      const effectiveArchSpec = getPersonalityArchetypeSpec(effectiveArchetype);
+
+      const sentiment = analyzeTurnSentiment(userMsgText);
       const nextTraits = evolvePersonalityTraits(
         body.personalityTraits || record.settings.personalityTraits || DEFAULT_PERSONALITY_TRAITS,
         sentiment,
-        ai.transcript || cleanText
+        userMsgText
       );
+      const postMoodProfile = analyzeConversationMoodProfile({
+        currentUserText: userMsgText || undefined,
+        recentMessages: priorHistory,
+        memories: memoriesList,
+        archetypeId: effectiveArchetype,
+        traits: nextTraits,
+      });
       const chosenEmotion = selectPersonalityAwareEmotion({
-        archetypeId,
+        archetypeId: effectiveArchetype,
         candidateEmotionId: ai.emotionId,
         replyText: ai.reply,
         userMood: sentiment.mood,
@@ -1978,10 +2102,8 @@ export async function handleEdgeApiRequest(
 
       const voiceProsody = resolveVoiceProsody({
         emotionId: chosenEmotion,
-        userMood: sentiment.mood,
-        valence: sentiment.valence,
-        arousal: sentiment.arousal,
-        archetypeId,
+        profile: postMoodProfile,
+        archetypeId: effectiveArchetype,
         traits: nextTraits,
       });
 
@@ -1989,14 +2111,15 @@ export async function handleEdgeApiRequest(
         replyText: ai.reply,
         primaryEmotionId: chosenEmotion,
         secondaryEmotionId: ai.secondaryEmotionId,
-        archetypeId,
+        profile: postMoodProfile,
+        archetypeId: effectiveArchetype,
       });
 
       const canSpeakVoice =
         Boolean(body.generateVoice) &&
         formatBalanceWithTotal(record.balance).totalSecondsRemaining > 0;
       let audioBase64: string | undefined;
-      if (canSpeakVoice) {
+      if (canSpeakVoice && ai.reply) {
         audioBase64 =
           (await callGeminiTtsEdge({
             apiKey: env.GEMINI_API_KEY,
@@ -2004,34 +2127,49 @@ export async function handleEdgeApiRequest(
             text: ai.reply,
             language: langState.lockedLanguage || ai.detectedLanguage,
             styleDirective: voiceProsody.ttsStyleDirective,
+            voiceName: effectiveArchSpec.preferredVoice,
           })) || undefined;
       }
 
       const now = Date.now();
-      const effectiveLang = langState.lockedLanguage || ai.detectedLanguage;
+      const effectiveLang =
+        langState.lockedLanguage || normalizeToBcp47(ai.detectedLanguage) || 'en-US';
       record.settings.lockedLanguage = effectiveLang;
-      record.settings.personalityArchetype = archetypeId;
+      record.settings.personalityArchetype = effectiveArchetype;
       record.settings.personalityTraits = nextTraits;
 
-      const userMsgText = (ai.transcript || cleanText).trim();
+      if (record.settings.memoryEnabled) {
+        const lastAssistantMsg =
+          [...priorHistory].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+        if (ai.memoryFact) {
+          appendMemoryFactEdge(record, ai.memoryFact);
+        }
+        if (userMsgText) {
+          appendMemoryFactEdge(record, extractUserNameFact(userMsgText, lastAssistantMsg));
+          appendMemoryFactEdge(record, extractExplicitRememberFact(userMsgText));
+        }
+      }
+
       if (userMsgText) {
         record.history.push({
           id: now,
           role: 'user',
           content: userMsgText,
           language: effectiveLang,
-          emotion: chosenEmotion,
+          emotion: inferEmotionFromText(userMsgText, 'user').id,
           createdAt: now,
         });
       }
-      record.history.push({
-        id: now + 1,
-        role: 'assistant',
-        content: ai.reply,
-        language: effectiveLang,
-        emotion: chosenEmotion,
-        createdAt: now + 1,
-      });
+      if (ai.reply) {
+        record.history.push({
+          id: now + 1,
+          role: 'assistant',
+          content: ai.reply,
+          language: effectiveLang,
+          emotion: chosenEmotion,
+          createdAt: now + 1,
+        });
+      }
       if (record.history.length > 250) {
         record.history = record.history.slice(-250);
       }
@@ -2041,14 +2179,16 @@ export async function handleEdgeApiRequest(
       const nextBal = formatBalanceWithTotal(record.balance);
       return edgeJsonResponse({
         transcript: ai.transcript,
+        userTranscript: userMsgText,
         reply: ai.reply,
         emotionId: chosenEmotion,
         secondaryEmotionId: ai.secondaryEmotionId,
         detectedLanguage: ai.detectedLanguage,
         lockedLanguage: effectiveLang,
-        userMood: sentiment.mood,
-        adaptedStyle: archetypeSpec.label,
-        personalityArchetype: archetypeId,
+        languageSwitched: langState.didSwitch,
+        userMood: ai.userMood || sentiment.mood,
+        adaptedStyle: postMoodProfile.styleName,
+        personalityArchetype: effectiveArchetype,
         personalityTraits: nextTraits,
         voiceProsody,
         emotionTimeline,

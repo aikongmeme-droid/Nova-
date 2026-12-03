@@ -323,19 +323,62 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
       env
     );
     const stateAfterJson = (await stateAfterRes!.json()) as {
-      balance: { paidSecondsRemaining: number; totalSecondsRemaining: number };
+      balance: {
+        freeSecondsRemaining: number;
+        paidSecondsRemaining: number;
+        totalSecondsRemaining: number;
+        nextFreeResetAt: number;
+        secondsUntilDailyReset: number;
+      };
       history: Array<{ content: string }>;
       payments: Array<{ minutes: number; starsAmount: number; status: string }>;
       minuteLedger: Array<{ type: string; deltaSeconds: number }>;
     };
     assert.equal(stateAfterJson.balance.paidSecondsRemaining, 3000);
     assert.equal(stateAfterJson.balance.totalSecondsRemaining, 4790);
+    assert.ok(stateAfterJson.balance.nextFreeResetAt > Date.now());
+    assert.ok(stateAfterJson.balance.secondsUntilDailyReset > 86000);
     assert.equal(stateAfterJson.payments.length, 1);
     assert.equal(stateAfterJson.payments[0].status, 'paid');
     assert.equal(stateAfterJson.payments[0].minutes, 50);
     assert.equal(stateAfterJson.minuteLedger[0].type, 'stars_purchase');
     assert.equal(stateAfterJson.minuteLedger[0].deltaSeconds, 3000);
     assert.ok(stateAfterJson.history.some((m) => m.content.includes('+50 minutes credited')));
+
+    // 6b. Verify 24h expiration restores 1800 free seconds while keeping paid 3000s intact
+    const storedRaw = kv.map.get(`user:${tgUserId}`)!;
+    const storedParsed = JSON.parse(storedRaw) as {
+      balance: {
+        freeSecondsRemaining: number;
+        paidSecondsRemaining: number;
+        nextFreeResetAt: number;
+      };
+    };
+    storedParsed.balance.freeSecondsRemaining = 0;
+    storedParsed.balance.nextFreeResetAt = Date.now() - 1000;
+    await kv.put(`user:${tgUserId}`, JSON.stringify(storedParsed));
+
+    const renewedRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'GET',
+        headers: { 'x-nova-session': sessData.sessionToken },
+      }),
+      env
+    );
+    const renewedJson = (await renewedRes!.json()) as {
+      balance: {
+        freeSecondsRemaining: number;
+        paidSecondsRemaining: number;
+        totalSecondsRemaining: number;
+        nextFreeResetAt: number;
+      };
+      minuteLedger: Array<{ type: string; deltaSeconds: number }>;
+    };
+    assert.equal(renewedJson.balance.freeSecondsRemaining, 1800);
+    assert.equal(renewedJson.balance.paidSecondsRemaining, 3000);
+    assert.equal(renewedJson.balance.totalSecondsRemaining, 4800);
+    assert.ok(renewedJson.balance.nextFreeResetAt > Date.now() + 86_000_000);
+    assert.equal(renewedJson.minuteLedger[0].type, 'daily_free_grant');
 
     // 7. Also verify safe fallback when NOVA_KV is NOT bound
     const noKvHealth = await handleEdgeApiRequest(

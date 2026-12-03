@@ -18,6 +18,8 @@ interface TelegramStarsModalProps {
       freeSecondsRemaining: number;
       paidSecondsRemaining: number;
       totalSecondsRemaining: number;
+      nextFreeResetAt?: number;
+      secondsUntilDailyReset?: number;
     },
     history?: Array<{
       id: number;

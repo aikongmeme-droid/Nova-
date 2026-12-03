@@ -95,7 +95,7 @@ function cleanCandidateName(raw: string): string | null {
 }
 
 const ASKED_FOR_NAME_REGEX =
-  /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|what(?:'s| is)\s+your\s+name|who\s+am\s+i\s+talking\s+to|ismingiz\s+nima|isming\s+nima|c[oó]mo\s+te\s+llamas)/iu;
+  /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|what(?:'s| is)\s+your\s+name|who\s+am\s+i\s+talking\s+to|ismingiz\s+nima|isming\s+nima|c[oó]mo\s+te\s+llamas|ad[ıi]n\s+ne|isminiz\s+ne|wie\s+hei[ßs]t\s+du|comment\s+(?:tu\s+t'appelles|vous\s+appelez-vous)|номи\s+шумо\s+чист|номи\s+ту\s+чист|атың\s+кім|есіміңіз\s+кім|атыңыз\s+ким|ما\s+اسمك|اسمت\s+چیه)/iu;
 
 /**
  * Deterministically extracts a user's name when they explicitly introduce themselves
@@ -115,7 +115,12 @@ export function extractUserNameFact(
     /(?:my\s+name\s+is|call\s+me)\s+([A-Za-z][A-Za-z'’-]+(?:\s+[A-Za-z][A-Za-z'’-]+)?)/i,
     /(?:^|[.!?,]\s*)(?:hi|hello|hey)?[,!]?\s*(?:i\s+am|i['’]m)\s+([A-Z][a-z'’-]{1,20})(?:$|[.!?,])/i,
     /(?:mening\s+ismim|ismim)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:benim\s+ad[ıi]m|ad[ıi]m)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
     /(?:me\s+llamo|mi\s+nombre\s+es)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:je\s+m['’]appelle|mon\s+nom\s+est)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:ich\s+hei[ßs]e|mein\s+name\s+ist)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:номи\s+ман|меним\s+атым|менің\s+атым|менин\s+атым)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:اسمي|اسم\s+من)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
   ];
 
   for (const regex of patterns) {
@@ -140,6 +145,29 @@ export function extractUserNameFact(
     }
   }
 
+  return null;
+}
+
+/**
+ * Extracts an explicit "remember this" user command so user instructions are strictly persisted.
+ */
+export function extractExplicitRememberFact(userText: string): string | null {
+  const text = userText.trim();
+  if (text.length < 6) return null;
+
+  const patterns: RegExp[] = [
+    /(?:запомни(?:\s*,\s*что|\s+что|\s*:\s*|\s+пожалуйста\s*,?\s*(?:что)?)?|сохрани\s+(?:в\s+память|это)\s*[:,]?\s*)(.+)$/iu,
+    /(?:remember\s+(?:that|this)\s*[:,]?|save\s+(?:this|that)\s+to\s+memory\s*[:,]?|please\s+remember\s+(?:that)?)\s*(.+)$/i,
+    /(?:eslab\s+qol(?:ing)?\s*[:,]?|yodda\s+tut(?:ing)?\s*[:,]?)\s*(.+)$/iu,
+  ];
+
+  for (const regex of patterns) {
+    const match = regex.exec(text);
+    const fact = match?.[1]?.trim();
+    if (fact && fact.length >= 3 && fact.length <= 240) {
+      return fact.replace(/[.!]+$/, '').trim();
+    }
+  }
   return null;
 }
 

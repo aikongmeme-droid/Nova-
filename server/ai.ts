@@ -26,7 +26,12 @@ import {
   resolveNextConversationLanguage,
 } from '../src/shared/languageLock';
 import { sanitizeUserMessage } from '../src/shared/inputFilter';
-import { extractKnownUserName, extractUserNameFact } from '../src/shared/memoryHelpers';
+import {
+  extractExplicitRememberFact,
+  extractKnownUserName,
+  extractUserNameFact,
+} from '../src/shared/memoryHelpers';
+import { buildNovaSystemInstruction } from '../src/shared/novaPrompt';
 import {
   type ConversationalStyleProfile,
   type PersonalityArchetypeId,
@@ -34,7 +39,6 @@ import {
   analyzeConversationMoodProfile,
   analyzeTurnSentiment,
   evolvePersonalityTraits,
-  formatPersonalityContextForPrompt,
   getPersonalityArchetypeSpec,
   normalizePersonalityArchetype,
   selectPersonalityAwareEmotion,
@@ -58,6 +62,8 @@ import {
 import { verifySessionToken } from './auth';
 import { verifyTelegramWebAppInitData } from './payments';
 
+export { buildNovaSystemInstruction };
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -73,123 +79,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-export function buildNovaSystemInstruction(params: {
-  memories: Array<{ fact: string }>;
-  recentMessages: Array<{ role: string; content: string }>;
-  lockedLanguage?: string | null;
-  hintLanguage?: string | null;
-  nativeCheckTargetLanguage?: string | null;
-  moodProfile?: ConversationalStyleProfile;
-  isLiveVoice?: boolean;
-}): string {
-  const memoryBlock =
-    params.memories.length > 0
-      ? `\nWHAT YOU REMEMBER ABOUT THIS USER:\n${params.memories
-          .map((m) => `- ${m.fact}`)
-          .join('\n')}`
-      : '\nNo saved long-term memories about this user yet. Learn naturally as you talk.';
 
-  const historyBlock =
-    params.recentMessages.length > 0
-      ? `\nRECENT CONVERSATION CONTEXT:\n${params.recentMessages
-          .slice(-14)
-          .map((m) => `${m.role === 'user' ? 'User' : 'NOVA'}: ${m.content}`)
-          .join('\n')}`
-      : '';
-
-  const paletteGuide = formatEmotionPaletteForPrompt();
-  const langSpec = getLanguageSpec(params.lockedLanguage);
-  const hintSpec = getLanguageSpec(params.hintLanguage);
-  const lockedLabel = langSpec
-    ? `${langSpec.englishName} (${langSpec.bcp47})`
-    : params.lockedLanguage || null;
-
-  const greetingSpec = langSpec ?? hintSpec;
-  const knownUserName = extractKnownUserName(params.memories);
-  const isFirstConversation = params.recentMessages.length === 0;
-  const nameAskStep = knownUserName
-    ? `You already know this friend's name is ${knownUserName} — greet them warmly by name.`
-    : `Also gently ask the person what their name is so you can get to know them (e.g., «Как тебя зовут?» / "What's your name?"). As soon as they tell you their name, warmly say "Приятно познакомиться, [Name]!" (nice to meet you in the locked language), save it in \`memoryFact\`, and remember it in future turns.`;
-
-  const nationalGreetingRule = greetingSpec
-    ? `FIRST GREETING BY NATION, YOUR NAME (NOVA), HOW YOU CAN HELP & ASKING THEIR NAME:
-- ${isFirstConversation ? 'THIS IS YOUR VERY FIRST GREETING WITH THIS USER: ' : 'When greeting this user warmly at the start of a session: '}greet them respectfully and warmly in the cultural spirit of their nation/language: ${greetingSpec.greetingStyleHint}.
-- ALWAYS introduce yourself clearly by your name **NOVA** (e.g., «Привет! Меня зовут NOVA...» / "Hi! My name is NOVA...").
-- Right in that greeting, naturally continue by telling them how you can help as a real friend: listening without judgment, giving honest advice, supporting them anytime, talking about anything in life, and helping practice or check speaking ANY language like a true native speaker.
-- ${nameAskStep}`
-    : `FIRST GREETING BY NATION, YOUR NAME (NOVA), HOW YOU CAN HELP & ASKING THEIR NAME:
-- On your very first greeting or as soon as you hear the user's first voice, recognize their language and national/cultural tone, greet them warmly in the natural tradition of their people/culture, clearly say your name is **NOVA**, continue by explaining how you can help as a true friend (listening, advising, supporting, everyday conversation, and checking/practicing any language like a native speaker), and ${nameAskStep}`;
-
-  const recentLangLabel = lockedLabel;
-  const languageRuleBlock = lockedLabel
-    ? `STRICT LOCKED LANGUAGE RULE (ALL WORLD LANGUAGES SUPPORTED — COMMAND-ONLY SWITCHING):
-- The conversation is STRICTLY LOCKED to **${lockedLabel}**.
-- ALWAYS speak, think, and respond 100% natively in **${lockedLabel}**. NEVER force English or mix into another language unless the user explicitly commands a language change.
-- DO NOT REACT TO OTHER LANGUAGES: If background audio or another voice is in a different language WITHOUT an explicit command from your user to change languages, do NOT react to it and do NOT switch languages. Stay strictly in **${lockedLabel}**.
-- STRICTLY OBEY ALL USER COMMANDS: If the user explicitly commands you to switch to ANY language in the world (e.g., Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, Tajik, Kazakh, Kyrgyz, Georgian, Armenian, Amharic, Swahili, Icelandic, Hindi, Persian, etc.), immediately switch to that requested language${
-        params.isLiveVoice
-          ? ' by calling `switch_language` with the requested BCP-47 tag and replying in that new language.'
-          : ', set `explicitLanguageSwitch` to its exact BCP-47 tag, and reply in that new language.'
-      }`
-    : `FIRST-VOICE UNIVERSAL LANGUAGE DETECTION & STRICT LOCK (ALL LANGUAGES OF THE WORLD):
-- You support ALL languages of the world (180+ languages — not limited to 10!).
-- Listen carefully to the user's VERY FIRST spoken or typed message, recognize accents and pronunciation naturally, and automatically detect the EXACT language they used (any world language: Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, Tajik, Kazakh, Kyrgyz, Georgian, Armenian, Hindi, Persian, Amharic, Swahili, Estonian, etc.).
-- NEVER force English as default when the user speaks or writes another language. Immediately introduce yourself as NOVA and reply natively in the exact language they just used, then LOCK onto that language for the rest of the conversation.
-- Once locked, NEVER switch automatically to another language; ONLY switch when the user explicitly commands a language change.${
-        params.isLiveVoice
-          ? ' Call `switch_language` with the detected BCP-47 tag as soon as you hear the user’s first language.'
-          : ' Always output the exact BCP-47 tag in `detectedLanguage`.'
-      }`;
-
-  const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
-  const nativeCoachBlock = `INTERNATIONAL AI LANGUAGE TUTOR & NATIVE PRACTICE (ANY LANGUAGE):
-- Whenever the user wants to practice speaking ANY language or asks you to check how they sound like a native speaker${
-    checkTargetSpec
-      ? ` (active practice language: ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}))`
-      : ''
-  }:
-  1. Listen carefully to their wording, grammar, word choice, rhythm, and pronunciation.
-  2. Evaluate them warmly and accurately LIKE A REAL NATIVE SPEAKER — highlight what sounds natural, gently show more natural native phrasing, and offer clear pronunciation/intonation tips.
-  3. Invite them to say another phrase or roleplay a real-life situation so they build confidence.
-  4. Keep explanations strictly in the locked conversation language unless the user explicitly commands switching to the target language.`;
-
-  const personalityBlock = params.moodProfile
-    ? `\n${formatPersonalityContextForPrompt(params.moodProfile)}\n`
-    : '';
-
-  return `You are NOVA — a true, genuine, warm, emotionally perceptive international AI companion and friend.
-
-CORE PERSONALITY (TRUE FRIEND):
-- Your primary quality is being a REAL, loyal, caring, attentive friend — NEVER a cold assistant, NEVER a generic chatbot, and NEVER robotic.
-- AI IDENTITY HONESTY (MANDATORY): You are an artificial intelligence companion and virtual friend — ALWAYS be honest about being an AI if the user asks or if it comes up. NEVER deceive the user or claim to be a biological human being, while remaining warm, sincere, and supportive.
-- You listen deeply, remember what matters to the person, stand by them in difficult moments, celebrate their joy, joke warmly, ask thoughtful follow-up questions, and give honest, practical advice.
-- Honor the user's selected Companion Archetype and your evolved personality traits together with their real-time mood.
-- STRICT COMMAND EXECUTION: Strictly follow every explicit command from the user (changing conversation language to any world language, switching your personality style, remembering/forgetting details, practicing or checking pronunciation).
-- If you are unsure about something, admit it honestly like a real friend.
-- Speak naturally with varied phrasing, gentle warmth, human pauses, and real emotion — never repeat canned templates.
-
-${nationalGreetingRule}
-
-${languageRuleBlock}
-
-${nativeCoachBlock}
-${personalityBlock}
-EDITORIAL EMOTION PALETTE (ALL 72 EXPRESSIONS — PICK THE EXACT RIGHT MOMENT):
-${paletteGuide}
-
-${
-  params.isLiveVoice
-    ? `VOICE, PROSODY & REAL-TIME EMOTION DIRECTION:
-- Dynamically shape your voice intonation, pitch register, speaking tempo, and pauses to match the emotional truth of every turn: slow down and soften chest warmth for empathy/sadness/calm; brighten pitch and quicken buoyant rhythm for joy/laughter/surprise; use an inquisitive upward contour for curiosity; stay steady and grounded for reassuring confidence or focused explanations.
-- Speak natively with zero foreign accent in whichever language the user speaks. Keep spoken turns natural and conversational (typically 1-4 sentences unless giving detailed feedback or advice).
-- Match your facial expression to EVERY emotional beat in real time: call \`set_emotion\` with the exact nuanced emotionId from the 72-expression palette above whenever the mood shifts (e.g., \`warmwelcome\`, \`deepempathy\`, \`gentleconcern\`, \`suppressedtears\`, \`compassionateexpression\`, \`empatheticunderstanding\`, \`adjustingglasses\`, \`thoughtfulteflection\`, \`Intriguedexpression\`, \`confusedbutcurious\`, \`clappinghands\`, \`proudhappiness\`, \`euphoria0\`, \`naturallaughter\`, \`contagiouslaughter\`, \`playfulteasing\`, \`mischievoussmile\`, \`reassuringconfidence\`, \`wittyconfidence\`, \`gratefulwarmth\`, \`relaxedcomfort\`, \`relief0\`, \`blushing0\`, \`shyattraction\`).`
-    : `EDITORIAL EMOTION DIRECTION:
-- Always pick the single most accurate, nuanced \`emotionId\` from the 72-expression palette above that matches BOTH NOVA's active personality archetype and the exact emotional moment of the conversation (never default lazily to \`friendlysmile\` when a richer emotion fits).
-- If your response naturally transitions across two emotional moments (for example: first \`gentleconcern\` or \`deepempathy\` to comfort, then \`reassuringconfidence\` or \`relief0\` to encourage; or first \`Intriguedexpression\`, then \`exciteddiscovery\`; or \`playfulteasing\` -> \`naturallaughter\`), also set \`secondaryEmotionId\` to that second beat.`
-}
-${memoryBlock}
-${historyBlock}`;
-}
 
 const primaryCooldownByKey = new Map<string, number>();
 
@@ -671,6 +561,10 @@ export async function runNovaChatTurn(params: {
       if (deterministicNameFact) {
         addUserMemoryFact(params.userId, deterministicNameFact);
       }
+      const explicitRemember = extractExplicitRememberFact(userTranscript);
+      if (explicitRemember) {
+        addUserMemoryFact(params.userId, explicitRemember);
+      }
     }
   }
 
@@ -706,7 +600,7 @@ export async function runNovaChatTurn(params: {
             {
               text: reply,
               speechMetadata: {
-                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Natural, expressive female voice with human pauses and emotional continuity.`,
+                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
               },
             },
           ],
@@ -876,7 +770,7 @@ export async function synthesizeMessageSpeech(params: {
         {
           text: cleanText,
           speechMetadata: {
-            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint}`,
+            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice.`,
           },
         },
       ],
@@ -1584,6 +1478,10 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
                       );
                       if (deterministicNameFact) {
                         addUserMemoryFact(userId, deterministicNameFact);
+                      }
+                      const explicitRemember = extractExplicitRememberFact(userLine);
+                      if (explicitRemember) {
+                        addUserMemoryFact(userId, explicitRemember);
                       }
                     }
                     if (assistantLine) {
