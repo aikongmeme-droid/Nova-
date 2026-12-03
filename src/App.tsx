@@ -96,7 +96,7 @@ export default function App() {
   const minuteLedgerRef = useRef<MinuteLedgerItem[]>([]);
   const kvBoundRef = useRef<boolean>(false);
   const stateHydratedRef = useRef<boolean>(false);
-  const unsyncedOfflineSecondsRef = useRef<number>(0);
+  const pendingFallbackSecondsRef = useRef<number>(0);
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
   const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
@@ -327,6 +327,17 @@ export default function App() {
       mediaStreamRef.current = null;
     }
 
+    const wasFallback = usingFallbackRef.current;
+    const openLiveWs =
+      wsRef.current && wsRef.current.readyState === WebSocket.OPEN ? wsRef.current : null;
+    if (openLiveWs) {
+      try {
+        openLiveWs.send(JSON.stringify({ type: 'stop', micActive: false }));
+      } catch {
+        // ignore send errors on closing socket
+      }
+    }
+
     if (wsRef.current) {
       const oldWs = wsRef.current;
       wsRef.current = null;
@@ -352,31 +363,68 @@ export default function App() {
     setVoiceInitPhase('idle');
     applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
     const id = identityRef.current;
+    const mergeServerBalanceOnStop = (serverBalance: BalanceState) => {
+      setBalance((prev) => {
+        const is24hReset =
+          typeof serverBalance.nextFreeResetAt === 'number' &&
+          serverBalance.nextFreeResetAt !== prev.nextFreeResetAt &&
+          serverBalance.freeSecondsRemaining > prev.freeSecondsRemaining;
+        if (is24hReset || serverBalance.totalSecondsRemaining <= prev.totalSecondsRemaining) {
+          return serverBalance;
+        }
+        return prev;
+      });
+    };
+
     if (id.sessionToken || id.tgInitData) {
-      const pendingSec = unsyncedOfflineSecondsRef.current;
-      unsyncedOfflineSecondsRef.current = 0;
-      void fetch('/api/user-state', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId: id.userId,
-          tgInitData: id.tgInitData,
-          tzOffsetMinutes: id.tzOffsetMinutes,
-          elapsedSeconds: pendingSec,
-        }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.balance) setBalance(data.balance);
-          if (Array.isArray(data?.payments)) setPayments(data.payments);
-          if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+      if (wasFallback) {
+        const pendingSec = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
+        pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
+        void fetch('/api/user-state', {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+          },
+          body: JSON.stringify({
+            userId: id.userId,
+            tgInitData: id.tgInitData,
+            tzOffsetMinutes: id.tzOffsetMinutes,
+            elapsedSeconds: pendingSec,
+          }),
         })
-        .catch(() => {
-          unsyncedOfflineSecondsRef.current += pendingSec;
-        });
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
+            if (Array.isArray(data?.payments)) setPayments(data.payments);
+            if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+          })
+          .catch(() => {
+            pendingFallbackSecondsRef.current += pendingSec;
+          });
+      } else {
+        pendingFallbackSecondsRef.current = 0;
+        window.setTimeout(() => {
+          void fetch(
+            `/api/user-state?userId=${encodeURIComponent(id.userId)}&tgInitData=${encodeURIComponent(
+              id.tgInitData
+            )}&tzOffsetMinutes=${id.tzOffsetMinutes}`,
+            {
+              headers: id.sessionToken ? { 'x-nova-session': id.sessionToken } : undefined,
+            }
+          )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
+              if (Array.isArray(data?.history)) setHistory(data.history);
+              if (Array.isArray(data?.memories)) setMemories(data.memories);
+              if (Array.isArray(data?.payments)) setPayments(data.payments);
+              if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+            })
+            .catch(() => {});
+        }, 280);
+      }
     }
   }, [applyEmotionState, releaseAudioNodes]);
 
@@ -450,7 +498,10 @@ export default function App() {
         const s = data.settings as Record<string, unknown>;
         setMemoryEnabled(Boolean(s.memoryEnabled));
         setSubtitlesEnabled(Boolean(s.subtitlesEnabled));
-        if (typeof s.lockedLanguage === 'string' && s.lockedLanguage) {
+        if (s.lockedLanguage === null) {
+          lockedLanguageRef.current = null;
+          setLockedLanguage(null);
+        } else if (typeof s.lockedLanguage === 'string' && s.lockedLanguage) {
           lockedLanguageRef.current = s.lockedLanguage;
           setLockedLanguage(s.lockedLanguage);
           speechSyncRef.current.setLanguage(s.lockedLanguage);
@@ -633,6 +684,9 @@ export default function App() {
     if (!isMicActive) return;
 
     const tick = window.setInterval(() => {
+      if (usingFallbackRef.current) {
+        pendingFallbackSecondsRef.current = Math.min(30, pendingFallbackSecondsRef.current + 1);
+      }
       setBalance((prev) => {
         if (prev.totalSecondsRemaining <= 1) {
           return {
@@ -665,10 +719,13 @@ export default function App() {
     if (balance.totalSecondsRemaining > 0) return;
     if (!isActiveRef.current) return;
 
+    const remainingToSync = Math.min(30, Math.max(1, pendingFallbackSecondsRef.current));
+    pendingFallbackSecondsRef.current = 0;
     stopAllAudioPipeline();
     const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
     void fetch('/api/usage/tick', {
       method: 'POST',
+      keepalive: true,
       headers: {
         'Content-Type': 'application/json',
         ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
@@ -676,7 +733,7 @@ export default function App() {
       body: JSON.stringify({
         userId,
         tgInitData,
-        elapsedSeconds: 5,
+        elapsedSeconds: remainingToSync,
         tzOffsetMinutes,
       }),
     }).catch(() => {});
@@ -689,6 +746,9 @@ export default function App() {
     if (!isMicActive || !usingFallbackRef.current) return;
 
     const syncInterval = window.setInterval(() => {
+      const delta = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
+      if (delta <= 0) return;
+      pendingFallbackSecondsRef.current -= delta;
       const { userId, tgInitData, sessionToken, tzOffsetMinutes } = identityRef.current;
       fetch('/api/usage/tick', {
         method: 'POST',
@@ -699,24 +759,34 @@ export default function App() {
         body: JSON.stringify({
           userId,
           tgInitData,
-          elapsedSeconds: 5,
+          elapsedSeconds: delta,
           tzOffsetMinutes,
         }),
       })
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Tick failed'))))
         .then((data) => {
           if (data.balance) {
-            setBalance(data.balance);
+            const serverBal = data.balance as BalanceState;
+            setBalance((prev) => {
+              const is24hReset =
+                typeof serverBal.nextFreeResetAt === 'number' &&
+                serverBal.nextFreeResetAt !== prev.nextFreeResetAt &&
+                serverBal.freeSecondsRemaining > prev.freeSecondsRemaining;
+              if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
+                return serverBal;
+              }
+              return prev;
+            });
             if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
-            if (data.balance.totalSecondsRemaining <= 0) {
+            if (serverBal.totalSecondsRemaining <= 0) {
               stopAllAudioPipeline();
             }
           }
         })
         .catch(() => {
-          unsyncedOfflineSecondsRef.current = Math.min(
+          pendingFallbackSecondsRef.current = Math.min(
             30,
-            unsyncedOfflineSecondsRef.current + 5
+            pendingFallbackSecondsRef.current + delta
           );
         });
     }, 5000);
@@ -1672,6 +1742,7 @@ export default function App() {
           }
           void refreshHistoryFromServer();
         } else if (msg.type === 'balance' && msg.balance) {
+          pendingFallbackSecondsRef.current = 0;
           setBalance(msg.balance);
         } else if (msg.type === 'time_exhausted') {
           if (msg.balance) setBalance(msg.balance);

@@ -248,7 +248,13 @@ export function getOrRefreshUserBalance(
   };
 
   const refreshed = refreshDailyAllowance(currentState, dateKey, now);
+  const didCycle24h =
+    typeof currentState.nextFreeResetAt === 'number' &&
+    Number.isFinite(currentState.nextFreeResetAt) &&
+    currentState.nextFreeResetAt > 0 &&
+    now >= currentState.nextFreeResetAt;
   const didRenewFreeAllowance =
+    didCycle24h ||
     refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining ||
     refreshed.lastResetDate !== currentState.lastResetDate;
   const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;

@@ -346,7 +346,13 @@ async function getOrCreateUserRecord(
   const refreshNow = Date.now();
   const refreshed = refreshDailyAllowance(existing.balance, dateKey, refreshNow);
   let dirty = false;
+  const didCycle24h =
+    typeof existing.balance.nextFreeResetAt === 'number' &&
+    Number.isFinite(existing.balance.nextFreeResetAt) &&
+    existing.balance.nextFreeResetAt > 0 &&
+    refreshNow >= existing.balance.nextFreeResetAt;
   const didRenewFreeAllowance =
+    didCycle24h ||
     refreshed.freeSecondsRemaining !== existing.balance.freeSecondsRemaining ||
     refreshed.lastResetDate !== existing.balance.lastResetDate;
   const didChangeSchedule = refreshed.nextFreeResetAt !== existing.balance.nextFreeResetAt;
@@ -925,7 +931,7 @@ async function callGeminiChatEdge(params: {
     memories: memoriesList,
     recentMessages: recentList,
     lockedLanguage: params.lockedLanguage,
-    hintLanguage: params.hintLanguage,
+    hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
     isLiveVoice: false,
@@ -939,7 +945,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({
       text:
         params.textInput?.trim() ||
-        `Listen carefully to the user's voice audio. Transcribe verbatim in transcript (any world language). If the audio is silent or unintelligible (< 2 chars), return empty string "" for transcript and reply. Otherwise reply warmly as NOVA in JSON, identifying detectedLanguage cleanly.`,
+        `Listen carefully to the user's voice audio. Transcribe verbatim in transcript in whichever world language the user actually spoke (never assume Russian or English from defaults). If the audio is silent or unintelligible (< 2 chars), return empty string "" for transcript and reply. Otherwise identify detectedLanguage accurately from the audio and reply warmly as NOVA in THAT exact language.`,
     });
   } else if (params.textInput?.trim()) {
     parts.push({ text: params.textInput.trim() });

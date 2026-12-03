@@ -48,6 +48,22 @@ test('daily 30-minute free allowance resets every 24 hours while preserving paid
     enrichBalanceState(after24h, t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000).totalSecondsRemaining,
     3000
   );
+
+  // If unused free minutes remained (e.g. 600s free + 1200s paid), 24h resets leftover free and grants fresh 30m (1800s), keeping paid untouched
+  const withLeftoverFree = {
+    userId: 'u2',
+    lastResetDate: '2026-11-15',
+    freeSecondsRemaining: 600,
+    paidSecondsRemaining: 1200,
+    nextFreeResetAt: t0 + DAILY_FREE_RESET_INTERVAL_MS,
+  };
+  const resetLeftover = refreshDailyAllowance(
+    withLeftoverFree,
+    '2026-11-16',
+    t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000
+  );
+  assert.equal(resetLeftover.freeSecondsRemaining, 1800);
+  assert.equal(resetLeftover.paidSecondsRemaining, 1200);
 });
 
 test('deductUsageSeconds consumes free seconds first, then paid seconds, and never goes negative', () => {

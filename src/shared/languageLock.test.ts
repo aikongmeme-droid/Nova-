@@ -158,3 +158,19 @@ test('resolveMessagePlaybackLanguage identifies each specific message language i
     'et-EE'
   );
 });
+
+test('does NOT misclassify Uzbek/Central-Asian Cyrillic greetings as Russian on first voice', () => {
+  const uzCyr = inferInitialLanguageWithConfidence('Ассалому алайкум, яхшимисиз?');
+  assert.equal(uzCyr.language, 'uz-UZ');
+
+  const shortAmbCyr = inferInitialLanguageWithConfidence('Салам дуст');
+  assert.equal(shortAmbCyr.confident, false);
+
+  const firstForeignLatin = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'Merhaba nasılsın',
+    modelDetectedLanguage: 'tr-TR',
+  });
+  assert.equal(firstForeignLatin.language, 'tr-TR');
+  assert.equal(firstForeignLatin.didSwitch, true);
+});

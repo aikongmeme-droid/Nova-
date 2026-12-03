@@ -105,12 +105,13 @@ export function clampElapsedTickSeconds(
     return Math.min(safeReq, 10);
   }
 
-  const elapsedRealSeconds = Math.floor(Math.max(0, nowMs - prevMs) / 1000);
-  // Allow 1s clock jitter tolerance; if < 1s since last tick, deduct 0 to stop duplicate rapid calls
-  if (elapsedRealSeconds < 1) {
+  const diffMs = Math.max(0, nowMs - prevMs);
+  // Allow 1s clock jitter tolerance; if < 450ms since last tick, deduct 0 to stop duplicate burst calls
+  if (diffMs < 450) {
     return 0;
   }
 
+  const elapsedRealSeconds = Math.floor(diffMs / 1000);
   const allowed = Math.min(safeReq, elapsedRealSeconds + 1);
   if (allowed > 0) {
     lastTickTimestampByUser.set(userId, nowMs);

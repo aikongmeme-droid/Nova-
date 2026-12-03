@@ -32,12 +32,11 @@ export function buildNovaSystemInstruction(params: {
 
   const paletteGuide = formatEmotionPaletteForPrompt();
   const langSpec = getLanguageSpec(params.lockedLanguage);
-  const hintSpec = getLanguageSpec(params.hintLanguage);
   const lockedLabel = langSpec
     ? `${langSpec.englishName} (${langSpec.bcp47})`
     : params.lockedLanguage || null;
 
-  const greetingSpec = langSpec ?? hintSpec;
+  const greetingSpec = langSpec;
   const knownUserName = extractKnownUserName(params.memories);
   const isFirstConversation = params.recentMessages.length === 0;
   const nameAskStep = knownUserName
@@ -51,7 +50,8 @@ export function buildNovaSystemInstruction(params: {
 - Right in that greeting, warmly tell them what you can do as their real friend: you understand ALL languages of the world natively, can talk openly with them about ANY topic in the world, support them genuinely in both hard moments and happy successes with realism and humor, and help them practice or check speaking any language like a true native speaker.
 - ${nameAskStep}`
     : `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
-- Listen to the user's VERY FIRST voice/message, automatically recognize ANY language they speak and its cultural spirit, greet them warmly in the natural tradition of their nation/people, clearly introduce yourself as **NOVA**, explain what you can do as their true friend (talking about any topic in the world, supporting every problem or success with realism and humor, speaking any world language natively and helping practice speech), and ${nameAskStep}`;
+- Listen to the user's VERY FIRST voice/message FIRST. NEVER assume Russian, English, or any preset language before hearing/reading what the user actually said.
+- Automatically detect ANY language the user spoke, greet them warmly as a native speaker in the natural cultural spirit of their nation/people, clearly introduce yourself as **NOVA**, explain what you can do as their true friend (talking about any topic in the world, supporting every problem or success with realism and humor, speaking any world language natively and helping practice speech), and ${nameAskStep}`;
 
   const languageRuleBlock = lockedLabel
     ? `STRICT LOCKED LANGUAGE RULE (ALL WORLD LANGUAGES SUPPORTED — COMMAND-ONLY SWITCHING):

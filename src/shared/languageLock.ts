@@ -821,11 +821,11 @@ const TARGET_LANGUAGE_PATTERNS: Array<{ bcp47: string; pattern: RegExp }> = [
 ];
 
 const SWITCH_INTENT_REGEX =
-  /(давай\s+(?:говорить|поговорим|общаться|перейд[её]м|на)|давайте\s+(?:говорить|поговорим|общаться|перейд[её]м)|говорим\s+(?:на|по)|хочу\s+(?:говорить|общаться)\s+(?:на|по)|перейд[и]|переключ[и]|переведи\s+(?:наш\s+)?разговор\s+на|говори\s+(?:со\s+мной\s+)?(?:на|по)|отвечай\s+(?:мне\s+)?(?:на|по)|пиши\s+(?:мне\s+)?(?:на|по)|разговаривай\s+(?:со\s+мной\s+)?(?:на|по)|смени\s+язык|поменяй\s+язык|измени\s+язык|can\s+we\s+(?:speak|talk)\s+in|please\s+(?:speak|talk|switch)|let'?s\s+(?:speak|talk|switch)|switch\s+(?:to|language)|speak\s+(?:only\s+)?(?:in|to\s+me\s+in)|talk\s+(?:only\s+)?(?:in|to\s+me\s+in)|change\s+(?:the\s+)?language|reply\s+in|respond\s+in|gaplashaylik|gapir|o['’]?taylik|tilni\s+o['’]?zgartir|habla\s+en|cambia\s+al|parle\s+en|sprich\s+(?:bitte\s+)?(?:auf|in)|konuş|сөйле|розмовляй|мовою|забони|гап\s+зан)/iu;
+  /(давай\s+(?:говорить|поговорим|общаться|перейд[её]м|на)|давайте\s+(?:говорить|поговорим|общаться|перейд[её]м)|говорим\s+(?:на|по)|хочу\s+(?:говорить|общаться)\s+(?:на|по)|перейд[и]|переключ[и]|переведи\s+(?:наш\s+)?разговор\s+на|говори\s+(?:со\s+мной\s+)?(?:на|по)|отвечай\s+(?:мне\s+)?(?:на|по)|пиши\s+(?:мне\s+)?(?:на|по)|разговаривай\s+(?:со\s+мной\s+)?(?:на|по)|смени\s+язык|поменяй\s+язык|измени\s+язык|can\s+we\s+(?:speak|talk)\s+in|please\s+(?:speak|talk|switch)|let'?s\s+(?:speak|talk|switch)|switch\s+(?:to|language)|speak\s+(?:only\s+)?(?:in|to\s+me\s+in)|talk\s+(?:only\s+)?(?:in|to\s+me\s+in)|change\s+(?:the\s+)?language|reply\s+in|respond\s+in|gaplashaylik|gapir(?:ing)?|o['’]?taylik|o['’]?ting|javob\s+ber|tilni\s+o['’]?zgartir|habla\s+en|cambia\s+al|parle\s+en|sprich\s+(?:bitte\s+)?(?:auf|in)|konuş(?:alım|ur\s+musun)?|dili\s+değiştir|сөйле(?:ңіз|ші)?|ауыс|тілді\s+өзгерт|розмовляй|мовою|забони|гап\s+зан(?:ед)?)/iu;
 
 // Broad multilingual switch-command verbs/nouns used to guard model tool-calls against background foreign audio
 const SWITCH_COMMAND_WORDS_REGEX =
-  /(давай|давайте|перейд|переключ|смени|поменяй|измени|говори|разговаривай|отвечай|пиши|язык|мовою|тіл|tilni|o['’]?zgartir|gaplashaylik|gapir|o['’]?taylik|switch|change\s+(?:the\s+)?language|speak\s+(?:in|to\s+me)|talk\s+(?:in|to\s+me)|reply\s+in|respond\s+in|cambia|habla|idioma|parle|langue|sprich|sprache|konuş|تحدث|تكلم|لغة|話して|話そう|말해|언어|बोलो|भाषा|забон|сөйле|розмовляй)/iu;
+  /(давай|давайте|перейд|переключ|смени|поменяй|измени|говори|разговаривай|отвечай|пиши|язык|мовою|тіл|tilni|o['’]?zgartir|o['’]?ting|gaplashaylik|gapir|o['’]?taylik|switch|change\s+(?:the\s+)?language|speak\s+(?:in|to\s+me)|talk\s+(?:in|to\s+me)|reply\s+in|respond\s+in|cambia|habla|idioma|parle|langue|sprich|sprache|konuş|تحدث|تكلم|لغة|話して|話そう|말해|언어|बोलो|भाषा|забон|гап\s+зан|сөйле|розмовляй)/iu;
 
 const NATIVE_CHECK_INTENT_REGEX =
   /(провер[ьи]|оцен[и]|помоги\s+(?:мне\s+)?(?:говорить|произносить)|практик|как\s+носитель|акцент|произношени|check\s+(?:my|how\s+i\s+speak)|evaluate\s+my|practice\s+speaking|like\s+a\s+native|native\s+speaker|tekshir|talaffuz|ona\s+tili\s+kabi)/iu;
@@ -991,11 +991,19 @@ export function inferDominantLanguageWithConfidence(text: string): LanguageDetec
     else if (/[іїєґ]/i.test(trimmed)) addScore('uk-UA', cyrillicChars + 6);
     else if (/[ў]/i.test(trimmed)) addScore('be-BY', cyrillicChars + 6);
     else {
+      const uzCyrWords = countPatternTokens(
+        trimmed,
+        /(?:^|\P{L})(ассалому|алайкум|салом|яхшимисиз|яхшиман|раҳмат|рахмат|калайсиз|қандайсиз|кандайсиз|гаплаш\p{L}*|бугун|эртага|илтимос|кечирасиз|нима|сиз)(?=$|\P{L})/iu
+      );
       const ruWords = countPatternTokens(
         trimmed,
         /(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|как\s+дела|меня\s+зовут|хорошо|давай|что|это|очень|сегодня|завтра|почему|можно|нужно|буду|есть|сказать|говорить|по-русски|я|мы|ты|он|она)(?=$|\P{L})/iu
       );
-      addScore('ru-RU', cyrillicChars + ruWords * 4);
+      if (uzCyrWords > 0 && uzCyrWords >= ruWords) {
+        addScore('uz-UZ', cyrillicChars + uzCyrWords * 5);
+      } else {
+        addScore('ru-RU', cyrillicChars + ruWords * 4);
+      }
     }
   }
 
@@ -1161,7 +1169,7 @@ export function inferDominantLanguageWithConfidence(text: string): LanguageDetec
     const hasRuMarkers =
       /(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|как\s+дела|меня\s+зовут|хорошо|давай|что|это|очень|сегодня|почему|я\s+|мы\s+|ты\s+)(?=$|\P{L})/iu.test(
         trimmed
-      ) || cyrillicChars >= 8;
+      ) || cyrillicChars >= 24;
     confident = !isAmbiguous && hasRuMarkers;
   }
   if (isMixed && topScore - secondScore <= 2) {

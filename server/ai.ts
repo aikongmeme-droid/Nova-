@@ -253,7 +253,7 @@ export async function runNovaChatTurn(params: {
     memories,
     recentMessages,
     lockedLanguage: preResolvedLang,
-    hintLanguage: hintLang,
+    hintLanguage: preResolvedLang ? hintLang : undefined,
     nativeCheckTargetLanguage,
     moodProfile: preTurnMoodProfile,
     isLiveVoice: false,
@@ -302,9 +302,13 @@ export async function runNovaChatTurn(params: {
     parts.push({
       text:
         params.textInput?.trim() ||
-        `Listen carefully to the attached user voice audio. Transcribe accurately in the speaker's actual language (supporting ANY world language, accents, and pronunciation patterns — Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, etc.). If the audio is silent, faint noise, or unintelligible (< 2 characters of real speech), return empty string "" for both userTranscript and reply. Otherwise:
-- Identify the dominant spoken language of THIS specific message and return its exact BCP-47 tag in detectedLanguage (if mixed-language, choose the dominant language; if it is just a tiny ambiguous filler like "ok" or "hmm", use ${settings.lockedLanguage || hintLang || 'en-US'}).
-- Respond naturally in THAT EXACT language (never force English when the user speaks another language), while honoring your active Companion Archetype (${preTurnMoodProfile.archetypeLabel}) and keeping full conversation context.`,
+        `Listen carefully to the attached user voice audio. Transcribe accurately in the speaker's actual language (supporting ANY world language, accents, and pronunciation patterns — Uzbek, Russian, English, Turkish, Arabic, Tajik, Kazakh, Kyrgyz, Spanish, French, German, Chinese, Japanese, Korean, etc.). NEVER assume Russian or English from defaults if the speaker spoke another language. If the audio is silent, faint noise, or unintelligible (< 2 characters of real speech), return empty string "" for both userTranscript and reply. Otherwise:
+- Identify the dominant spoken language of THIS specific message directly from the speaker's voice audio and return its exact BCP-47 tag in detectedLanguage (if mixed-language, choose the dominant language; ${
+          settings.lockedLanguage
+            ? `if it is just a tiny ambiguous filler like "ok" or "hmm", use ${settings.lockedLanguage}`
+            : 'only if it is a tiny ambiguous non-lexical sound like "hmm" return empty string ""'
+        }).
+- Respond naturally as a native speaker in THAT EXACT language (never force Russian or English when the user speaks another language), while honoring your active Companion Archetype (${preTurnMoodProfile.archetypeLabel}) and keeping full conversation context.`,
     });
   } else if (params.textInput?.trim()) {
     parts.push({ text: params.textInput.trim() });
@@ -948,6 +952,10 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
           if (nameFact) {
             addUserMemoryFact(userId, nameFact);
           }
+          const explicitRemember = extractExplicitRememberFact(userLine);
+          if (explicitRemember) {
+            addUserMemoryFact(userId, explicitRemember);
+          }
         }
       }
       if (assistantLine) {
@@ -965,18 +973,24 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       currentAssistantTranscript = '';
     };
 
-    const billActiveSeconds = () => {
+    const billActiveSeconds = (roundUpOnStop = false) => {
       if (!isMicStreaming || lastBillingAtMs === null) return null;
       const now = Date.now();
-      const elapsedSec = Math.floor((now - lastBillingAtMs) / 1000);
+      const diffMs = Math.max(0, now - lastBillingAtMs);
+      let elapsedSec = roundUpOnStop
+        ? Math.round(diffMs / 1000)
+        : Math.floor(diffMs / 1000);
+      if (roundUpOnStop && elapsedSec <= 0 && diffMs >= 400) {
+        elapsedSec = 1;
+      }
       if (elapsedSec <= 0) return null;
-      lastBillingAtMs += elapsedSec * 1000;
+      lastBillingAtMs = roundUpOnStop ? now : lastBillingAtMs + elapsedSec * 1000;
       return applyUsageTick(userId, elapsedSec, tzOffset);
     };
 
     const usageInterval = setInterval(() => {
       if (isClosed || !isMicStreaming) return;
-      const updated = billActiveSeconds();
+      const updated = billActiveSeconds(false);
       if (!updated) return;
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify({ type: 'balance', balance: updated }));
@@ -999,7 +1013,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
     const cleanup = () => {
       if (isClosed) return;
       isClosed = true;
-      billActiveSeconds();
+      billActiveSeconds(true);
       isMicStreaming = false;
       lastBillingAtMs = null;
       clearInterval(usageInterval);
@@ -1090,10 +1104,31 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
           };
 
           if (typeof msg.micActive === 'boolean') {
+            if (!msg.micActive && isMicStreaming) {
+              billActiveSeconds(true);
+            }
             isMicStreaming = msg.micActive;
             if (isMicStreaming && lastBillingAtMs === null) {
               lastBillingAtMs = Date.now();
+            } else if (!msg.micActive) {
+              lastBillingAtMs = null;
             }
+          }
+
+          if (msg.type === 'stop') {
+            billActiveSeconds(true);
+            isMicStreaming = false;
+            lastBillingAtMs = null;
+            flushPendingTurnToHistory();
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(
+                JSON.stringify({
+                  type: 'balance',
+                  balance: getOrRefreshUserBalance(userId, tzOffset),
+                })
+              );
+            }
+            return;
           }
 
           if (msg.audio) {
@@ -1154,7 +1189,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
             memories,
             recentMessages,
             lockedLanguage: activeLockedLanguage,
-            hintLanguage: hintLang,
+            hintLanguage: activeLockedLanguage ? hintLang : undefined,
             moodProfile: currentMoodProfile,
             isLiveVoice: true,
           }),
@@ -1179,8 +1214,8 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
                   })
                 );
 
-                // Lock initial language on very first non-ambiguous phrase if not yet locked
-                if (!activeLockedLanguage) {
+                // Lock initial language on very first confident full phrase (minimum 6 chars to avoid partial streaming word errors)
+                if (!activeLockedLanguage && transcriptCheck.cleanText.length >= 6) {
                   const dominantCheck = inferDominantLanguageWithConfidence(transcriptCheck.cleanText);
                   if (dominantCheck.language && dominantCheck.confident && !dominantCheck.isAmbiguous) {
                     const resolved = resolveNextConversationLanguage({

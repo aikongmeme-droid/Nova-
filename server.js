@@ -1837,7 +1837,8 @@ function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
     nextFreeResetAt: existing.next_free_reset_at ?? void 0
   };
   const refreshed = refreshDailyAllowance(currentState, dateKey, now);
-  const didRenewFreeAllowance = refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
+  const didCycle24h = typeof currentState.nextFreeResetAt === "number" && Number.isFinite(currentState.nextFreeResetAt) && currentState.nextFreeResetAt > 0 && now >= currentState.nextFreeResetAt;
+  const didRenewFreeAllowance = didCycle24h || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
   const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;
   if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
@@ -2379,10 +2380,11 @@ function clampElapsedTickSeconds(userId, requestedSeconds, nowMs = Date.now()) {
     lastTickTimestampByUser.set(userId, nowMs);
     return Math.min(safeReq, 10);
   }
-  const elapsedRealSeconds = Math.floor(Math.max(0, nowMs - prevMs) / 1e3);
-  if (elapsedRealSeconds < 1) {
+  const diffMs = Math.max(0, nowMs - prevMs);
+  if (diffMs < 450) {
     return 0;
   }
+  const elapsedRealSeconds = Math.floor(diffMs / 1e3);
   const allowed = Math.min(safeReq, elapsedRealSeconds + 1);
   if (allowed > 0) {
     lastTickTimestampByUser.set(userId, nowMs);
@@ -3184,8 +3186,8 @@ var TARGET_LANGUAGE_PATTERNS = [
     pattern: /(mongolian|монгол\p{L}*|монгольск\p{L}*)/iu
   }
 ];
-var SWITCH_INTENT_REGEX = /(давай\s+(?:говорить|поговорим|общаться|перейд[её]м|на)|давайте\s+(?:говорить|поговорим|общаться|перейд[её]м)|говорим\s+(?:на|по)|хочу\s+(?:говорить|общаться)\s+(?:на|по)|перейд[и]|переключ[и]|переведи\s+(?:наш\s+)?разговор\s+на|говори\s+(?:со\s+мной\s+)?(?:на|по)|отвечай\s+(?:мне\s+)?(?:на|по)|пиши\s+(?:мне\s+)?(?:на|по)|разговаривай\s+(?:со\s+мной\s+)?(?:на|по)|смени\s+язык|поменяй\s+язык|измени\s+язык|can\s+we\s+(?:speak|talk)\s+in|please\s+(?:speak|talk|switch)|let'?s\s+(?:speak|talk|switch)|switch\s+(?:to|language)|speak\s+(?:only\s+)?(?:in|to\s+me\s+in)|talk\s+(?:only\s+)?(?:in|to\s+me\s+in)|change\s+(?:the\s+)?language|reply\s+in|respond\s+in|gaplashaylik|gapir|o['’]?taylik|tilni\s+o['’]?zgartir|habla\s+en|cambia\s+al|parle\s+en|sprich\s+(?:bitte\s+)?(?:auf|in)|konuş|сөйле|розмовляй|мовою|забони|гап\s+зан)/iu;
-var SWITCH_COMMAND_WORDS_REGEX = /(давай|давайте|перейд|переключ|смени|поменяй|измени|говори|разговаривай|отвечай|пиши|язык|мовою|тіл|tilni|o['’]?zgartir|gaplashaylik|gapir|o['’]?taylik|switch|change\s+(?:the\s+)?language|speak\s+(?:in|to\s+me)|talk\s+(?:in|to\s+me)|reply\s+in|respond\s+in|cambia|habla|idioma|parle|langue|sprich|sprache|konuş|تحدث|تكلم|لغة|話して|話そう|말해|언어|बोलो|भाषा|забон|сөйле|розмовляй)/iu;
+var SWITCH_INTENT_REGEX = /(давай\s+(?:говорить|поговорим|общаться|перейд[её]м|на)|давайте\s+(?:говорить|поговорим|общаться|перейд[её]м)|говорим\s+(?:на|по)|хочу\s+(?:говорить|общаться)\s+(?:на|по)|перейд[и]|переключ[и]|переведи\s+(?:наш\s+)?разговор\s+на|говори\s+(?:со\s+мной\s+)?(?:на|по)|отвечай\s+(?:мне\s+)?(?:на|по)|пиши\s+(?:мне\s+)?(?:на|по)|разговаривай\s+(?:со\s+мной\s+)?(?:на|по)|смени\s+язык|поменяй\s+язык|измени\s+язык|can\s+we\s+(?:speak|talk)\s+in|please\s+(?:speak|talk|switch)|let'?s\s+(?:speak|talk|switch)|switch\s+(?:to|language)|speak\s+(?:only\s+)?(?:in|to\s+me\s+in)|talk\s+(?:only\s+)?(?:in|to\s+me\s+in)|change\s+(?:the\s+)?language|reply\s+in|respond\s+in|gaplashaylik|gapir(?:ing)?|o['’]?taylik|o['’]?ting|javob\s+ber|tilni\s+o['’]?zgartir|habla\s+en|cambia\s+al|parle\s+en|sprich\s+(?:bitte\s+)?(?:auf|in)|konuş(?:alım|ur\s+musun)?|dili\s+değiştir|сөйле(?:ңіз|ші)?|ауыс|тілді\s+өзгерт|розмовляй|мовою|забони|гап\s+зан(?:ед)?)/iu;
+var SWITCH_COMMAND_WORDS_REGEX = /(давай|давайте|перейд|переключ|смени|поменяй|измени|говори|разговаривай|отвечай|пиши|язык|мовою|тіл|tilni|o['’]?zgartir|o['’]?ting|gaplashaylik|gapir|o['’]?taylik|switch|change\s+(?:the\s+)?language|speak\s+(?:in|to\s+me)|talk\s+(?:in|to\s+me)|reply\s+in|respond\s+in|cambia|habla|idioma|parle|langue|sprich|sprache|konuş|تحدث|تكلم|لغة|話して|話そう|말해|언어|बोलो|भाषा|забон|гап\s+зан|сөйле|розмовляй)/iu;
 var NATIVE_CHECK_INTENT_REGEX = /(провер[ьи]|оцен[и]|помоги\s+(?:мне\s+)?(?:говорить|произносить)|практик|как\s+носитель|акцент|произношени|check\s+(?:my|how\s+i\s+speak)|evaluate\s+my|practice\s+speaking|like\s+a\s+native|native\s+speaker|tekshir|talaffuz|ona\s+tili\s+kabi)/iu;
 var AMBIGUOUS_SHORT_FILLERS = /* @__PURE__ */ new Set([
   "ok",
@@ -3303,11 +3305,19 @@ function inferDominantLanguageWithConfidence(text) {
     else if (/[іїєґ]/i.test(trimmed)) addScore("uk-UA", cyrillicChars + 6);
     else if (/[ў]/i.test(trimmed)) addScore("be-BY", cyrillicChars + 6);
     else {
+      const uzCyrWords = countPatternTokens(
+        trimmed,
+        /(?:^|\P{L})(ассалому|алайкум|салом|яхшимисиз|яхшиман|раҳмат|рахмат|калайсиз|қандайсиз|кандайсиз|гаплаш\p{L}*|бугун|эртага|илтимос|кечирасиз|нима|сиз)(?=$|\P{L})/iu
+      );
       const ruWords = countPatternTokens(
         trimmed,
         /(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|как\s+дела|меня\s+зовут|хорошо|давай|что|это|очень|сегодня|завтра|почему|можно|нужно|буду|есть|сказать|говорить|по-русски|я|мы|ты|он|она)(?=$|\P{L})/iu
       );
-      addScore("ru-RU", cyrillicChars + ruWords * 4);
+      if (uzCyrWords > 0 && uzCyrWords >= ruWords) {
+        addScore("uz-UZ", cyrillicChars + uzCyrWords * 5);
+      } else {
+        addScore("ru-RU", cyrillicChars + ruWords * 4);
+      }
     }
   }
   const kaChars = (trimmed.match(/[\u10A0-\u10FF]/g) || []).length;
@@ -3452,7 +3462,7 @@ function inferDominantLanguageWithConfidence(text) {
   if (topLang === "ru-RU") {
     const hasRuMarkers = /(?:^|\P{L})(привет|здравствуй\p{L}*|спасибо|пожалуйста|как\s+дела|меня\s+зовут|хорошо|давай|что|это|очень|сегодня|почему|я\s+|мы\s+|ты\s+)(?=$|\P{L})/iu.test(
       trimmed
-    ) || cyrillicChars >= 8;
+    ) || cyrillicChars >= 24;
     confident = !isAmbiguous && hasRuMarkers;
   }
   if (isMixed && topScore - secondScore <= 2) {
@@ -3720,9 +3730,8 @@ RECENT CONVERSATION CONTEXT:
 ${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
   const paletteGuide = formatEmotionPaletteForPrompt();
   const langSpec = getLanguageSpec(params.lockedLanguage);
-  const hintSpec = getLanguageSpec(params.hintLanguage);
   const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.lockedLanguage || null;
-  const greetingSpec = langSpec ?? hintSpec;
+  const greetingSpec = langSpec;
   const knownUserName = extractKnownUserName(params.memories);
   const isFirstConversation = params.recentMessages.length === 0;
   const nameAskStep = knownUserName ? `You already know this friend's name is ${knownUserName} \u2014 address them warmly by name (${knownUserName}) and continue your close, natural conversation.` : `Also gently ask what their name is (e.g., \xAB\u041A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?\xBB / "What's your name?") so you can get to know them. As soon as they tell you their name, warmly say "Nice to meet you, [Name]!" (\xAB\u041F\u0440\u0438\u044F\u0442\u043D\u043E \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]!\xBB / the warmest natural phrasing in the active language), save \`User's name is [Name]\` in \`memoryFact\`, and continue talking like a close friend.`;
@@ -3731,7 +3740,8 @@ ${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "N
 - ALWAYS introduce yourself clearly by your name **NOVA** (e.g., \xAB\u041F\u0440\u0438\u0432\u0435\u0442! \u041C\u0435\u043D\u044F \u0437\u043E\u0432\u0443\u0442 NOVA...\xBB / "Hi! My name is NOVA...").
 - Right in that greeting, warmly tell them what you can do as their real friend: you understand ALL languages of the world natively, can talk openly with them about ANY topic in the world, support them genuinely in both hard moments and happy successes with realism and humor, and help them practice or check speaking any language like a true native speaker.
 - ${nameAskStep}` : `FIRST GREETING BY NATION, YOUR NAME (NOVA), CAPABILITIES & ASKING THEIR NAME:
-- Listen to the user's VERY FIRST voice/message, automatically recognize ANY language they speak and its cultural spirit, greet them warmly in the natural tradition of their nation/people, clearly introduce yourself as **NOVA**, explain what you can do as their true friend (talking about any topic in the world, supporting every problem or success with realism and humor, speaking any world language natively and helping practice speech), and ${nameAskStep}`;
+- Listen to the user's VERY FIRST voice/message FIRST. NEVER assume Russian, English, or any preset language before hearing/reading what the user actually said.
+- Automatically detect ANY language the user spoke, greet them warmly as a native speaker in the natural cultural spirit of their nation/people, clearly introduce yourself as **NOVA**, explain what you can do as their true friend (talking about any topic in the world, supporting every problem or success with realism and humor, speaking any world language natively and helping practice speech), and ${nameAskStep}`;
   const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE RULE (ALL WORLD LANGUAGES SUPPORTED \u2014 COMMAND-ONLY SWITCHING):
 - The conversation is STRICTLY LOCKED to **${lockedLabel}**.
 - ALWAYS speak, think, and respond 100% natively in **${lockedLabel}** like a native speaker (never mix languages or fall back to English unless explicitly commanded).
@@ -4479,7 +4489,7 @@ async function runNovaChatTurn(params) {
     memories,
     recentMessages,
     lockedLanguage: preResolvedLang,
-    hintLanguage: hintLang,
+    hintLanguage: preResolvedLang ? hintLang : void 0,
     nativeCheckTargetLanguage,
     moodProfile: preTurnMoodProfile,
     isLiveVoice: false
@@ -4523,9 +4533,9 @@ async function runNovaChatTurn(params) {
       }
     });
     parts.push({
-      text: params.textInput?.trim() || `Listen carefully to the attached user voice audio. Transcribe accurately in the speaker's actual language (supporting ANY world language, accents, and pronunciation patterns \u2014 Uzbek, Russian, English, Turkish, Arabic, Spanish, French, German, Chinese, Japanese, Korean, etc.). If the audio is silent, faint noise, or unintelligible (< 2 characters of real speech), return empty string "" for both userTranscript and reply. Otherwise:
-- Identify the dominant spoken language of THIS specific message and return its exact BCP-47 tag in detectedLanguage (if mixed-language, choose the dominant language; if it is just a tiny ambiguous filler like "ok" or "hmm", use ${settings.lockedLanguage || hintLang || "en-US"}).
-- Respond naturally in THAT EXACT language (never force English when the user speaks another language), while honoring your active Companion Archetype (${preTurnMoodProfile.archetypeLabel}) and keeping full conversation context.`
+      text: params.textInput?.trim() || `Listen carefully to the attached user voice audio. Transcribe accurately in the speaker's actual language (supporting ANY world language, accents, and pronunciation patterns \u2014 Uzbek, Russian, English, Turkish, Arabic, Tajik, Kazakh, Kyrgyz, Spanish, French, German, Chinese, Japanese, Korean, etc.). NEVER assume Russian or English from defaults if the speaker spoke another language. If the audio is silent, faint noise, or unintelligible (< 2 characters of real speech), return empty string "" for both userTranscript and reply. Otherwise:
+- Identify the dominant spoken language of THIS specific message directly from the speaker's voice audio and return its exact BCP-47 tag in detectedLanguage (if mixed-language, choose the dominant language; ${settings.lockedLanguage ? `if it is just a tiny ambiguous filler like "ok" or "hmm", use ${settings.lockedLanguage}` : 'only if it is a tiny ambiguous non-lexical sound like "hmm" return empty string ""'}).
+- Respond naturally as a native speaker in THAT EXACT language (never force Russian or English when the user speaks another language), while honoring your active Companion Archetype (${preTurnMoodProfile.archetypeLabel}) and keeping full conversation context.`
     });
   } else if (params.textInput?.trim()) {
     parts.push({ text: params.textInput.trim() });
@@ -5036,6 +5046,10 @@ function attachLiveWebSocketServer(httpServer) {
           if (nameFact) {
             addUserMemoryFact(userId, nameFact);
           }
+          const explicitRemember = extractExplicitRememberFact(userLine);
+          if (explicitRemember) {
+            addUserMemoryFact(userId, explicitRemember);
+          }
         }
       }
       if (assistantLine) {
@@ -5051,17 +5065,21 @@ function attachLiveWebSocketServer(httpServer) {
       currentUserTranscript = "";
       currentAssistantTranscript = "";
     };
-    const billActiveSeconds = () => {
+    const billActiveSeconds = (roundUpOnStop = false) => {
       if (!isMicStreaming || lastBillingAtMs === null) return null;
       const now = Date.now();
-      const elapsedSec = Math.floor((now - lastBillingAtMs) / 1e3);
+      const diffMs = Math.max(0, now - lastBillingAtMs);
+      let elapsedSec = roundUpOnStop ? Math.round(diffMs / 1e3) : Math.floor(diffMs / 1e3);
+      if (roundUpOnStop && elapsedSec <= 0 && diffMs >= 400) {
+        elapsedSec = 1;
+      }
       if (elapsedSec <= 0) return null;
-      lastBillingAtMs += elapsedSec * 1e3;
+      lastBillingAtMs = roundUpOnStop ? now : lastBillingAtMs + elapsedSec * 1e3;
       return applyUsageTick(userId, elapsedSec, tzOffset);
     };
     const usageInterval = setInterval(() => {
       if (isClosed || !isMicStreaming) return;
-      const updated = billActiveSeconds();
+      const updated = billActiveSeconds(false);
       if (!updated) return;
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify({ type: "balance", balance: updated }));
@@ -5082,7 +5100,7 @@ function attachLiveWebSocketServer(httpServer) {
     const cleanup = () => {
       if (isClosed) return;
       isClosed = true;
-      billActiveSeconds();
+      billActiveSeconds(true);
       isMicStreaming = false;
       lastBillingAtMs = null;
       clearInterval(usageInterval);
@@ -5157,10 +5175,30 @@ function attachLiveWebSocketServer(httpServer) {
         try {
           const msg = JSON.parse(rawStr);
           if (typeof msg.micActive === "boolean") {
+            if (!msg.micActive && isMicStreaming) {
+              billActiveSeconds(true);
+            }
             isMicStreaming = msg.micActive;
             if (isMicStreaming && lastBillingAtMs === null) {
               lastBillingAtMs = Date.now();
+            } else if (!msg.micActive) {
+              lastBillingAtMs = null;
             }
+          }
+          if (msg.type === "stop") {
+            billActiveSeconds(true);
+            isMicStreaming = false;
+            lastBillingAtMs = null;
+            flushPendingTurnToHistory();
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(
+                JSON.stringify({
+                  type: "balance",
+                  balance: getOrRefreshUserBalance(userId, tzOffset)
+                })
+              );
+            }
+            return;
           }
           if (msg.audio) {
             isMicStreaming = true;
@@ -5218,7 +5256,7 @@ function attachLiveWebSocketServer(httpServer) {
             memories,
             recentMessages,
             lockedLanguage: activeLockedLanguage,
-            hintLanguage: hintLang,
+            hintLanguage: activeLockedLanguage ? hintLang : void 0,
             moodProfile: currentMoodProfile,
             isLiveVoice: true
           })
@@ -5239,7 +5277,7 @@ function attachLiveWebSocketServer(httpServer) {
                     text: transcriptCheck.cleanText
                   })
                 );
-                if (!activeLockedLanguage) {
+                if (!activeLockedLanguage && transcriptCheck.cleanText.length >= 6) {
                   const dominantCheck = inferDominantLanguageWithConfidence(transcriptCheck.cleanText);
                   if (dominantCheck.language && dominantCheck.confident && !dominantCheck.isAmbiguous) {
                     const resolved = resolveNextConversationLanguage({
