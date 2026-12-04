@@ -426,7 +426,7 @@ export function HistoryDrawer({
                     </span>
                     {balance && (
                       <div className="text-[10px] text-white/55 tabular-nums mt-0.5">
-                        Daily +30m reset in{' '}
+                        Сброс 30 мин через{' '}
                         {format24hCountdown(
                           getSecondsUntilDailyReset(
                             { nextFreeResetAt: balance.nextFreeResetAt },
@@ -436,13 +436,36 @@ export function HistoryDrawer({
                       </div>
                     )}
                   </div>
-                  {balance && (
-                    <span className="text-[11px] text-white/75 tabular-nums shrink-0">
-                      Free {Math.floor(balance.freeSecondsRemaining / 60)}m · Paid{' '}
-                      {Math.floor(balance.paidSecondsRemaining / 60)}m
-                    </span>
-                  )}
                 </div>
+
+                {balance && (
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <div
+                      data-testid="balance-breakdown-free"
+                      className="rounded-lg bg-white/[0.04] border border-white/10 px-2.5 py-1.5"
+                    >
+                      <div className="text-[10px] text-white/55">Бесплатно на сегодня</div>
+                      <div className="font-semibold text-[#24ff82] tabular-nums">
+                        {Math.floor(balance.freeSecondsRemaining / 60)} мин
+                        {balance.freeSecondsRemaining % 60 > 0
+                          ? ` ${balance.freeSecondsRemaining % 60} сек`
+                          : ''}
+                      </div>
+                    </div>
+                    <div
+                      data-testid="balance-breakdown-paid"
+                      className="rounded-lg bg-white/[0.04] border border-amber-300/20 px-2.5 py-1.5"
+                    >
+                      <div className="text-[10px] text-white/55">Купленные (бессрочные)</div>
+                      <div className="font-semibold text-amber-300 tabular-nums">
+                        {Math.floor(balance.paidSecondsRemaining / 60)} мин
+                        {balance.paidSecondsRemaining % 60 > 0
+                          ? ` ${balance.paidSecondsRemaining % 60} сек`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {payments.length > 0 && (
                   <div className="space-y-1 max-h-32 overflow-y-auto">
@@ -486,18 +509,34 @@ export function HistoryDrawer({
                           ? `${isPositive ? '+' : '-'}${Math.abs(entry.deltaSeconds)}s`
                           : `${isPositive ? '+' : '-'}${Math.max(1, mins)}m`;
                       const leftMins = Math.max(0, Math.floor(entry.balanceAfterSeconds / 60));
+                      const leftSecs = Math.max(0, entry.balanceAfterSeconds % 60);
+                      const leftLabel =
+                        leftMins === 0 && leftSecs > 0
+                          ? `${leftSecs}s`
+                          : `${leftMins}m`;
+                      const sourceBadge =
+                        entry.type === 'stars_purchase'
+                          ? 'Stars · бессрочные'
+                          : entry.type === 'daily_free_grant'
+                            ? 'Лимит 24ч'
+                            : entry.source === 'paid'
+                              ? 'Купленные'
+                              : 'Бесплатные';
                       return (
                         <li
                           key={entry.id}
                           className="flex items-center justify-between gap-2 text-white/75"
                         >
-                          <span className="truncate">{entry.note}</span>
+                          <span className="truncate">
+                            {entry.note}{' '}
+                            <span className="text-[10px] text-white/45">({sourceBadge})</span>
+                          </span>
                           <span
                             className={`tabular-nums shrink-0 font-medium ${
                               isPositive ? 'text-[#24ff82]' : 'text-white/60'
                             }`}
                           >
-                            {deltaLabel} · {leftMins}m left · {formatDateTime(entry.createdAt)}
+                            {deltaLabel} · {leftLabel} left · {formatDateTime(entry.createdAt)}
                           </span>
                         </li>
                       );

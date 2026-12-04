@@ -44,27 +44,58 @@ function getLocalDateKey(timezoneOffsetMinutes = 0, now = /* @__PURE__ */ new Da
   return `${year}-${month}-${day}`;
 }
 function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
-  const hasResetTimestamp = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
-  if (!hasResetTimestamp) {
+  const hasNextReset = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
+  const hasLastReset = typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0;
+  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  if (!hasNextReset && !hasLastReset) {
     if (balance.lastResetDate !== currentDateKey) {
       return {
         ...balance,
         lastResetDate: currentDateKey,
         freeSecondsRemaining: DAILY_FREE_SECONDS,
+        paidSecondsRemaining: paid,
+        freeSeconds: DAILY_FREE_SECONDS,
+        paidSeconds: paid,
+        lastFreeResetAt: nowMs,
         nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
       };
     }
     return {
       ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
     };
   }
-  if (nowMs >= balance.nextFreeResetAt) {
+  const effectiveNextResetAt = hasNextReset ? balance.nextFreeResetAt : balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveLastResetAt = hasLastReset ? balance.lastFreeResetAt : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const expiredByNext = nowMs >= effectiveNextResetAt;
+  const expiredByLast = hasLastReset && nowMs - balance.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS;
+  if (expiredByNext || expiredByLast) {
     return {
       ...balance,
       lastResetDate: currentDateKey,
       freeSecondsRemaining: DAILY_FREE_SECONDS,
+      paidSecondsRemaining: paid,
+      freeSeconds: DAILY_FREE_SECONDS,
+      paidSeconds: paid,
+      lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+    };
+  }
+  if (balance.nextFreeResetAt !== effectiveNextResetAt || balance.lastFreeResetAt !== effectiveLastResetAt || balance.freeSeconds !== free || balance.paidSeconds !== paid) {
+    return {
+      ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      lastFreeResetAt: effectiveLastResetAt,
+      nextFreeResetAt: effectiveNextResetAt
     };
   }
   return balance;
@@ -76,27 +107,43 @@ function getSecondsUntilDailyReset(balance, nowMs = Date.now()) {
   return Math.max(0, Math.ceil((balance.nextFreeResetAt - nowMs) / 1e3));
 }
 function enrichBalanceState(balance, nowMs = Date.now()) {
-  const free = Math.max(0, balance.freeSecondsRemaining);
-  const paid = Math.max(0, balance.paidSecondsRemaining);
-  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  const lastFreeResetAt = typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
   return {
     ...balance,
     freeSecondsRemaining: free,
     paidSecondsRemaining: paid,
+    freeSeconds: free,
+    paidSeconds: paid,
     totalSecondsRemaining: free + paid,
+    lastFreeResetAt,
     nextFreeResetAt,
     secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs)
   };
 }
 function deductUsageSeconds(balance, elapsedSeconds) {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
+  let free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  let paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
   if (safeElapsed === 0) {
-    const total = balance.freeSecondsRemaining + balance.paidSecondsRemaining;
-    return { nextBalance: balance, deductedSeconds: 0, exhausted: total <= 0 };
+    const total = free + paid;
+    return {
+      nextBalance: {
+        ...balance,
+        freeSecondsRemaining: free,
+        paidSecondsRemaining: paid,
+        freeSeconds: free,
+        paidSeconds: paid
+      },
+      deductedSeconds: 0,
+      freeDeductedSeconds: 0,
+      paidDeductedSeconds: 0,
+      exhausted: total <= 0
+    };
   }
   let remainingToDeduct = safeElapsed;
-  let free = Math.max(0, balance.freeSecondsRemaining);
-  let paid = Math.max(0, balance.paidSecondsRemaining);
   const fromFree = Math.min(free, remainingToDeduct);
   free -= fromFree;
   remainingToDeduct -= fromFree;
@@ -109,9 +156,13 @@ function deductUsageSeconds(balance, elapsedSeconds) {
     nextBalance: {
       ...balance,
       freeSecondsRemaining: free,
-      paidSecondsRemaining: paid
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid
     },
     deductedSeconds,
+    freeDeductedSeconds: fromFree,
+    paidDeductedSeconds: fromPaid,
     exhausted: totalLeft <= 0
   };
 }
@@ -1696,6 +1747,7 @@ db.exec(`
     last_reset_date TEXT NOT NULL,
     free_seconds_remaining INTEGER NOT NULL,
     paid_seconds_remaining INTEGER NOT NULL,
+    last_free_reset_at INTEGER,
     next_free_reset_at INTEGER,
     updated_at INTEGER NOT NULL
   );
@@ -1760,6 +1812,10 @@ db.exec(`
     delta_seconds INTEGER NOT NULL,
     source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
     balance_after_seconds INTEGER NOT NULL,
+    free_deducted_seconds INTEGER,
+    paid_deducted_seconds INTEGER,
+    free_seconds_after INTEGER,
+    paid_seconds_after INTEGER,
     note TEXT NOT NULL,
     order_id TEXT,
     stars_amount INTEGER,
@@ -1772,6 +1828,22 @@ db.exec(`
 var balanceColumns = db.prepare(`PRAGMA table_info(user_balances)`).all();
 if (!balanceColumns.some((c) => c.name === "next_free_reset_at")) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === "last_free_reset_at")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN last_free_reset_at INTEGER`);
+}
+var ledgerColumns = db.prepare(`PRAGMA table_info(minute_ledger)`).all();
+if (!ledgerColumns.some((c) => c.name === "free_deducted_seconds")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "paid_deducted_seconds")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "free_seconds_after")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_seconds_after INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "paid_seconds_after")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_seconds_after INTEGER`);
 }
 var settingsColumns = db.prepare(`PRAGMA table_info(user_settings)`).all();
 if (!settingsColumns.some((c) => c.name === "locked_language")) {
@@ -1798,21 +1870,22 @@ function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
   const now = Date.now();
   const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
   const existing = db.prepare(
-    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at
+    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at
        FROM user_balances WHERE user_id = ?`
   ).get(userId);
   if (!existing) {
     const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at, updated_at)
-       VALUES (?, ?, ?, 0, ?, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, nextFreeResetAt, now);
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?)`
+    ).run(userId, dateKey, DAILY_FREE_SECONDS, now, nextFreeResetAt, now);
     db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, 0, ?, ?)`
     ).run(
       `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
       userId,
+      DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
       "Free 30-minute daily balance",
@@ -1825,6 +1898,7 @@ function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
           lastResetDate: dateKey,
           freeSecondsRemaining: DAILY_FREE_SECONDS,
           paidSecondsRemaining: 0,
+          lastFreeResetAt: now,
           nextFreeResetAt
         },
         now
@@ -1838,20 +1912,22 @@ function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
     lastResetDate: existing.last_reset_date,
     freeSecondsRemaining: existing.free_seconds_remaining,
     paidSecondsRemaining: existing.paid_seconds_remaining,
+    lastFreeResetAt: existing.last_free_reset_at ?? void 0,
     nextFreeResetAt: existing.next_free_reset_at ?? void 0
   };
   const refreshed = refreshDailyAllowance(currentState, dateKey, now);
-  const didCycle24h = typeof currentState.nextFreeResetAt === "number" && Number.isFinite(currentState.nextFreeResetAt) && currentState.nextFreeResetAt > 0 && now >= currentState.nextFreeResetAt;
+  const didCycle24h = typeof currentState.nextFreeResetAt === "number" && Number.isFinite(currentState.nextFreeResetAt) && currentState.nextFreeResetAt > 0 && now >= currentState.nextFreeResetAt || typeof currentState.lastFreeResetAt === "number" && Number.isFinite(currentState.lastFreeResetAt) && currentState.lastFreeResetAt > 0 && now - currentState.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS;
   const didRenewFreeAllowance = didCycle24h || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
-  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;
+  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt || refreshed.lastFreeResetAt !== currentState.lastFreeResetAt;
   if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
       `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, next_free_reset_at = ?, updated_at = ?
+       SET last_reset_date = ?, free_seconds_remaining = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
        WHERE user_id = ?`
     ).run(
       refreshed.lastResetDate,
       refreshed.freeSecondsRemaining,
+      refreshed.lastFreeResetAt ?? now,
       refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
       now,
       userId
@@ -1859,13 +1935,15 @@ function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
     if (didRenewFreeAllowance) {
       const renewalNote = didCycle24h && currentState.freeSecondsRemaining > 0 ? `Daily 24h reset (leftover cleared, +30m \xB7 ${dateKey})` : `Daily 24h free 30m renewal (${dateKey})`;
       db.prepare(
-        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, ?, ?, ?)`
       ).run(
         `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
         userId,
         DAILY_FREE_SECONDS,
         refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+        refreshed.freeSecondsRemaining,
+        refreshed.paidSecondsRemaining,
         renewalNote,
         now
       );
@@ -1880,12 +1958,61 @@ function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
 function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
   return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
 }
+function recordSingleSourceLedgerDb(params) {
+  const { userId, deductedSeconds, source, totalAfter, freeAfter, paidAfter, now } = params;
+  if (deductedSeconds <= 0) return;
+  const prefix = source === "free" ? "Free voice" : "Paid Stars voice";
+  const latest = db.prepare(
+    `SELECT id, type, delta_seconds, source, free_deducted_seconds, paid_deducted_seconds, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+  ).get(userId);
+  if (latest && latest.type === "voice_usage" && latest.source === source && now - latest.created_at < 9e4) {
+    const nextDelta = latest.delta_seconds - deductedSeconds;
+    const absDelta = Math.abs(nextDelta);
+    const nextFreeDed = source === "free" ? (latest.free_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.free_deducted_seconds ?? 0;
+    const nextPaidDed = source === "paid" ? (latest.paid_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.paid_deducted_seconds ?? 0;
+    const note = absDelta < 60 ? `${prefix} (-${absDelta}s)` : `${prefix} (-${Math.max(1, Math.round(absDelta / 60))}m)`;
+    db.prepare(
+      `UPDATE minute_ledger
+       SET delta_seconds = ?, balance_after_seconds = ?, free_deducted_seconds = ?, paid_deducted_seconds = ?, free_seconds_after = ?, paid_seconds_after = ?, note = ?, created_at = ?
+       WHERE id = ?`
+    ).run(
+      nextDelta,
+      totalAfter,
+      nextFreeDed,
+      nextPaidDed,
+      freeAfter,
+      paidAfter,
+      note,
+      now,
+      latest.id
+    );
+  } else {
+    const note = deductedSeconds < 60 ? `${prefix} (-${deductedSeconds}s)` : `${prefix} (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      `use_${now}_${source}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      -deductedSeconds,
+      source,
+      totalAfter,
+      source === "free" ? deductedSeconds : 0,
+      source === "paid" ? deductedSeconds : 0,
+      freeAfter,
+      paidAfter,
+      note,
+      now
+    );
+  }
+}
 function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
-  const { nextBalance, deductedSeconds, exhausted } = deductUsageSeconds(
-    current,
-    elapsedSeconds
-  );
+  const { nextBalance, freeDeductedSeconds, paidDeductedSeconds, exhausted } = deductUsageSeconds(current, elapsedSeconds);
   const now = Date.now();
   db.prepare(
     `UPDATE user_balances
@@ -1897,40 +2024,28 @@ function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
     now,
     userId
   );
-  if (deductedSeconds > 0) {
-    const source = current.freeSecondsRemaining > 0 ? "free" : "paid";
-    const totalAfter = nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining;
-    const latest = db.prepare(
-      `SELECT id, type, delta_seconds, source, created_at
-         FROM minute_ledger
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 1`
-    ).get(userId);
-    if (latest && latest.type === "voice_usage" && latest.source === source && now - latest.created_at < 9e4) {
-      const nextDelta = latest.delta_seconds - deductedSeconds;
-      const absDelta = Math.abs(nextDelta);
-      const note = absDelta < 60 ? `Voice session (-${absDelta}s)` : `Voice session (-${Math.max(1, Math.round(absDelta / 60))}m)`;
-      db.prepare(
-        `UPDATE minute_ledger
-         SET delta_seconds = ?, balance_after_seconds = ?, note = ?, created_at = ?
-         WHERE id = ?`
-      ).run(nextDelta, totalAfter, note, now, latest.id);
-    } else {
-      const note = deductedSeconds < 60 ? `Voice session (-${deductedSeconds}s)` : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
-      db.prepare(
-        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-         VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?)`
-      ).run(
-        `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        userId,
-        -deductedSeconds,
-        source,
-        totalAfter,
-        note,
-        now
-      );
-    }
+  if (freeDeductedSeconds > 0) {
+    const paidBeforePaid = nextBalance.paidSecondsRemaining + paidDeductedSeconds;
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: freeDeductedSeconds,
+      source: "free",
+      totalAfter: nextBalance.freeSecondsRemaining + paidBeforePaid,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: paidBeforePaid,
+      now
+    });
+  }
+  if (paidDeductedSeconds > 0) {
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: paidDeductedSeconds,
+      source: "paid",
+      totalAfter: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: nextBalance.paidSecondsRemaining,
+      now: freeDeductedSeconds > 0 ? now + 1 : now
+    });
   }
   return {
     ...enrichBalanceState(nextBalance, now),
@@ -2150,7 +2265,7 @@ function getAllPaymentOrdersForUser(userId, limit = 300) {
 }
 function getMinuteLedger(userId, limit = 500) {
   const rows = db.prepare(
-    `SELECT id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at
+    `SELECT id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at
        FROM minute_ledger
        WHERE user_id = ?
        ORDER BY created_at DESC
@@ -2162,6 +2277,10 @@ function getMinuteLedger(userId, limit = 500) {
     deltaSeconds: r.delta_seconds,
     source: r.source,
     balanceAfterSeconds: r.balance_after_seconds,
+    freeDeductedSeconds: r.free_deducted_seconds ?? void 0,
+    paidDeductedSeconds: r.paid_deducted_seconds ?? void 0,
+    freeSecondsAfter: r.free_seconds_after ?? void 0,
+    paidSecondsAfter: r.paid_seconds_after ?? void 0,
     note: r.note,
     orderId: r.order_id,
     starsAmount: r.stars_amount,
@@ -2282,14 +2401,16 @@ function creditPaidMinutesAtomic(params) {
     ).get(order.user_id);
     const totalAfterPurchase = updatedBal ? updatedBal.free_seconds_remaining + updatedBal.paid_seconds_remaining : order.seconds;
     db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at)
-       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, ?, ?, ?, ?)`
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at)
+       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
     ).run(
       `stars_${orderId}`,
       order.user_id,
       order.seconds,
       totalAfterPurchase,
-      `+${order.minutes}m (${paidStarsAmount} Stars)`,
+      updatedBal?.free_seconds_remaining ?? 0,
+      updatedBal?.paid_seconds_remaining ?? order.seconds,
+      `Telegram Stars (+${order.minutes}m \xB7 ${paidStarsAmount}\u2605)`,
       orderId,
       paidStarsAmount,
       now
@@ -4360,9 +4481,22 @@ async function processTelegramWebhookUpdate(update, options) {
       paidStarsAmount: payment.total_amount,
       fallbackOrder
     });
+    const creditedOrder = result.order || getPaymentOrder(resolvedOrderId) || void 0;
+    const balance = creditedOrder ? getOrRefreshUserBalance(creditedOrder.userId, 0) : void 0;
+    const payments = creditedOrder ? getAllPaymentOrdersForUser(creditedOrder.userId, 300) : void 0;
+    const minuteLedger = creditedOrder ? getMinuteLedger(creditedOrder.userId, 500) : void 0;
     return {
       handled: true,
-      action: result.credited ? "credited" : result.alreadyProcessed ? "duplicate_ignored" : result.reason
+      action: result.credited ? "credited" : result.alreadyProcessed ? "duplicate_ignored" : result.reason,
+      ...creditedOrder ? { order: creditedOrder } : {},
+      ...balance ? {
+        balance,
+        freeSeconds: balance.freeSeconds,
+        paidSeconds: balance.paidSeconds,
+        lastFreeResetAt: balance.lastFreeResetAt
+      } : {},
+      ...payments ? { payments } : {},
+      ...minuteLedger ? { minuteLedger, balanceHistory: minuteLedger } : {}
     };
   }
   const text = update.message?.text?.trim() || "";
@@ -5784,6 +5918,9 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    freeSeconds: balance.freeSeconds,
+    paidSeconds: balance.paidSeconds,
+    lastFreeResetAt: balance.lastFreeResetAt,
     remainingSeconds: balance.totalSecondsRemaining,
     remainingMinutes: Number((balance.totalSecondsRemaining / 60).toFixed(2)),
     isNewUser,
@@ -5795,6 +5932,7 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     operations,
     payments,
     minuteLedger,
+    balanceHistory: minuteLedger,
     starPackages: STAR_PACKAGES,
     telegramBotConfigured,
     telegramBotUsername,
@@ -5947,10 +6085,15 @@ async function startServer() {
       const { elapsedSeconds = 5, tzOffsetMinutes = 0 } = req.body ?? {};
       const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds) || 0);
       const balance = safeElapsed > 0 ? applyUsageTick(userId, safeElapsed, Number(tzOffsetMinutes) || 0) : getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
+      const minuteLedger = getMinuteLedger(userId, 500);
       res.json({
         balance,
+        freeSeconds: balance.freeSeconds,
+        paidSeconds: balance.paidSeconds,
+        lastFreeResetAt: balance.lastFreeResetAt,
         mode: resolveNovaMode(balance),
-        minuteLedger: getMinuteLedger(userId, 500)
+        minuteLedger,
+        balanceHistory: minuteLedger
       });
     } catch (err) {
       res.status(500).json({
@@ -6027,10 +6170,14 @@ async function startServer() {
         ...result,
         mode: resolveNovaMode(balance),
         balance,
+        freeSeconds: balance.freeSeconds,
+        paidSeconds: balance.paidSeconds,
+        lastFreeResetAt: balance.lastFreeResetAt,
         history,
         memories,
         payments,
-        minuteLedger
+        minuteLedger,
+        balanceHistory: minuteLedger
       });
     } catch (err) {
       console.error("Chat turn error:", err);
@@ -6188,7 +6335,18 @@ async function startServer() {
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
     const minuteLedger = getMinuteLedger(order.userId, 500);
-    res.json({ order, balance, history, operations, payments, minuteLedger });
+    res.json({
+      order,
+      balance,
+      freeSeconds: balance.freeSeconds,
+      paidSeconds: balance.paidSeconds,
+      lastFreeResetAt: balance.lastFreeResetAt,
+      history,
+      operations,
+      payments,
+      minuteLedger,
+      balanceHistory: minuteLedger
+    });
   });
   app.post("/api/payments/verify", async (req, res) => {
     try {
@@ -6220,7 +6378,20 @@ async function startServer() {
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : void 0;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : void 0;
       const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 500) : void 0;
-      res.json({ ...result, balance, history, operations, payments, minuteLedger });
+      res.json({
+        ...result,
+        balance,
+        ...balance ? {
+          freeSeconds: balance.freeSeconds,
+          paidSeconds: balance.paidSeconds,
+          lastFreeResetAt: balance.lastFreeResetAt
+        } : {},
+        history,
+        operations,
+        payments,
+        minuteLedger,
+        ...minuteLedger ? { balanceHistory: minuteLedger } : {}
+      });
     } catch (err) {
       res.status(500).json({
         paid: false,

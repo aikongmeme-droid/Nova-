@@ -81,6 +81,25 @@ interface BalanceState {
   secondsUntilDailyReset?: number;
 }
 
+function mergeMonotonicOrCreditedBalance(
+  prev: BalanceState,
+  serverBal: BalanceState
+): BalanceState {
+  const hasPaidIncrease = serverBal.paidSecondsRemaining > prev.paidSecondsRemaining;
+  const is24hReset =
+    typeof serverBal.nextFreeResetAt === 'number' &&
+    prev.nextFreeResetAt !== undefined &&
+    serverBal.nextFreeResetAt > prev.nextFreeResetAt;
+  if (
+    hasPaidIncrease ||
+    is24hReset ||
+    serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining
+  ) {
+    return serverBal;
+  }
+  return prev;
+}
+
 export default function App() {
   const identityRef = useRef(getClientIdentity());
 
@@ -403,14 +422,9 @@ export default function App() {
     const id = identityRef.current;
     const mergeServerBalanceOnStop = (serverBalance: BalanceState) => {
       setBalance((prev) => {
-        const is24hReset =
-          typeof serverBalance.nextFreeResetAt === 'number' &&
-          prev.nextFreeResetAt !== undefined &&
-          serverBalance.nextFreeResetAt > prev.nextFreeResetAt;
-        if (is24hReset || serverBalance.totalSecondsRemaining <= prev.totalSecondsRemaining) {
-          return serverBalance;
-        }
-        return prev;
+        const next = mergeMonotonicOrCreditedBalance(prev, serverBalance);
+        balanceRef.current = next;
+        return next;
       });
     };
 
@@ -586,8 +600,8 @@ export default function App() {
       if (Array.isArray(data.history)) setHistory(data.history as HistoryMessage[]);
       if (Array.isArray(data.memories)) setMemories(data.memories as MemoryFact[]);
       if (Array.isArray(data.payments)) setPayments(data.payments as PaymentHistoryItem[]);
-      if (Array.isArray(data.minuteLedger)) {
-        setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
+      if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
+        setMinuteLedger((data.minuteLedger ?? data.balanceHistory) as MinuteLedgerItem[]);
       }
       if (data.settings && typeof data.settings === 'object') {
         const s = data.settings as Record<string, unknown>;
@@ -933,16 +947,13 @@ export default function App() {
           if (data.balance) {
             const serverBal = data.balance as BalanceState;
             setBalance((prev) => {
-              const is24hReset =
-                typeof serverBal.nextFreeResetAt === 'number' &&
-                prev.nextFreeResetAt !== undefined &&
-                serverBal.nextFreeResetAt > prev.nextFreeResetAt;
-              if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
-                return serverBal;
-              }
-              return prev;
+              const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+              balanceRef.current = next;
+              return next;
             });
-            if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
+            if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
+              setMinuteLedger(data.minuteLedger ?? data.balanceHistory);
+            }
             if (serverBal.totalSecondsRemaining <= 0) {
               stopAllAudioPipeline();
             }
@@ -979,20 +990,17 @@ export default function App() {
       if (data.balance) {
         const serverBal = data.balance as BalanceState;
         setBalance((prev) => {
-          const is24hReset =
-            typeof serverBal.nextFreeResetAt === 'number' &&
-            prev.nextFreeResetAt !== undefined &&
-            serverBal.nextFreeResetAt > prev.nextFreeResetAt;
-          if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
-            return serverBal;
-          }
-          return prev;
+          const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+          balanceRef.current = next;
+          return next;
         });
       }
       if (Array.isArray(data.history)) setHistory(data.history);
       if (Array.isArray(data.memories)) setMemories(data.memories);
       if (Array.isArray(data.payments)) setPayments(data.payments);
-      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
+      if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
+        setMinuteLedger(data.minuteLedger ?? data.balanceHistory);
+      }
     } catch {
       // ignore
     }
@@ -1906,14 +1914,9 @@ export default function App() {
           if (msg.balance) {
             const serverBal = msg.balance;
             setBalance((prev) => {
-              const is24hReset =
-                typeof serverBal.nextFreeResetAt === 'number' &&
-                prev.nextFreeResetAt !== undefined &&
-                serverBal.nextFreeResetAt > prev.nextFreeResetAt;
-              if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
-                return serverBal;
-              }
-              return prev;
+              const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+              balanceRef.current = next;
+              return next;
             });
           }
           if (msg.emotion?.id) applyEmotionState(msg.emotion.id, msg.voiceProsody);
@@ -1979,14 +1982,9 @@ export default function App() {
           pendingFallbackSecondsRef.current = 0;
           const serverBal = msg.balance;
           setBalance((prev) => {
-            const is24hReset =
-              typeof serverBal.nextFreeResetAt === 'number' &&
-              prev.nextFreeResetAt !== undefined &&
-              serverBal.nextFreeResetAt > prev.nextFreeResetAt;
-            if (is24hReset || serverBal.totalSecondsRemaining <= prev.totalSecondsRemaining) {
-              return serverBal;
-            }
-            return prev;
+            const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+            balanceRef.current = next;
+            return next;
           });
         } else if (msg.type === 'time_exhausted') {
           if (msg.balance) setBalance(msg.balance);
@@ -2406,20 +2404,25 @@ export default function App() {
     ) => {
       balanceRef.current = nextBalance;
       setBalance(nextBalance);
+      setErrorBanner('');
       if (Array.isArray(nextHistory)) {
+        historyRef.current = nextHistory;
         setHistory(nextHistory);
       }
       if (Array.isArray(nextPayments)) {
+        paymentsRef.current = nextPayments;
         setPayments(nextPayments);
       }
       if (Array.isArray(nextMinuteLedger)) {
+        minuteLedgerRef.current = nextMinuteLedger;
         setMinuteLedger(nextMinuteLedger);
       }
+      persistLocalSnapshot();
       void refreshHistoryFromServer();
       setStarsModalOpen(false);
       setAutoCheckoutPackageId(null);
     },
-    [refreshHistoryFromServer]
+    [persistLocalSnapshot, refreshHistoryFromServer]
   );
 
   return (
@@ -2553,6 +2556,7 @@ export default function App() {
         packages={starPackages}
         telegramBotUsername={telegramBotUsername}
         autoCheckoutPackageId={autoCheckoutPackageId}
+        balance={balance}
         onClose={() => {
           setStarsModalOpen(false);
           setAutoCheckoutPackageId(null);

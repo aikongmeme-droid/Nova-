@@ -20,5 +20,9 @@ export interface MinuteLedgerItem {
   note: string;
   orderId?: string | null;
   starsAmount?: number | null;
+  freeDeductedSeconds?: number;
+  paidDeductedSeconds?: number;
+  freeSecondsAfter?: number;
+  paidSecondsAfter?: number;
   createdAt: number;
 }

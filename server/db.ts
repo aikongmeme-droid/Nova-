@@ -37,6 +37,7 @@ db.exec(`
     last_reset_date TEXT NOT NULL,
     free_seconds_remaining INTEGER NOT NULL,
     paid_seconds_remaining INTEGER NOT NULL,
+    last_free_reset_at INTEGER,
     next_free_reset_at INTEGER,
     updated_at INTEGER NOT NULL
   );
@@ -101,6 +102,10 @@ db.exec(`
     delta_seconds INTEGER NOT NULL,
     source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
     balance_after_seconds INTEGER NOT NULL,
+    free_deducted_seconds INTEGER,
+    paid_deducted_seconds INTEGER,
+    free_seconds_after INTEGER,
+    paid_seconds_after INTEGER,
     note TEXT NOT NULL,
     order_id TEXT,
     stars_amount INTEGER,
@@ -116,6 +121,25 @@ const balanceColumns = db
   .all() as Array<{ name: string }>;
 if (!balanceColumns.some((c) => c.name === 'next_free_reset_at')) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === 'last_free_reset_at')) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN last_free_reset_at INTEGER`);
+}
+
+const ledgerColumns = db
+  .prepare(`PRAGMA table_info(minute_ledger)`)
+  .all() as Array<{ name: string }>;
+if (!ledgerColumns.some((c) => c.name === 'free_deducted_seconds')) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === 'paid_deducted_seconds')) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === 'free_seconds_after')) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_seconds_after INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === 'paid_seconds_after')) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_seconds_after INTEGER`);
 }
 
 // Ensure new settings columns exist for pre-existing databases
@@ -188,7 +212,10 @@ export function getOrRefreshUserBalanceWithMeta(
   tzOffsetMinutes = 0
 ): {
   balance: UsageBalanceState & {
+    freeSeconds: number;
+    paidSeconds: number;
     totalSecondsRemaining: number;
+    lastFreeResetAt: number;
     nextFreeResetAt: number;
     secondsUntilDailyReset: number;
   };
@@ -199,7 +226,7 @@ export function getOrRefreshUserBalanceWithMeta(
   const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
   const existing = db
     .prepare(
-      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at
+      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at
        FROM user_balances WHERE user_id = ?`
     )
     .get(userId) as
@@ -208,6 +235,7 @@ export function getOrRefreshUserBalanceWithMeta(
         last_reset_date: string;
         free_seconds_remaining: number;
         paid_seconds_remaining: number;
+        last_free_reset_at: number | null;
         next_free_reset_at: number | null;
       }
     | undefined;
@@ -215,16 +243,17 @@ export function getOrRefreshUserBalanceWithMeta(
   if (!existing) {
     const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, next_free_reset_at, updated_at)
-       VALUES (?, ?, ?, 0, ?, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, nextFreeResetAt, now);
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?)`
+    ).run(userId, dateKey, DAILY_FREE_SECONDS, now, nextFreeResetAt, now);
 
     db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, 0, ?, ?)`
     ).run(
       `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
       userId,
+      DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
       DAILY_FREE_SECONDS,
       'Free 30-minute daily balance',
@@ -238,6 +267,7 @@ export function getOrRefreshUserBalanceWithMeta(
           lastResetDate: dateKey,
           freeSecondsRemaining: DAILY_FREE_SECONDS,
           paidSecondsRemaining: 0,
+          lastFreeResetAt: now,
           nextFreeResetAt,
         },
         now
@@ -252,29 +282,37 @@ export function getOrRefreshUserBalanceWithMeta(
     lastResetDate: existing.last_reset_date,
     freeSecondsRemaining: existing.free_seconds_remaining,
     paidSecondsRemaining: existing.paid_seconds_remaining,
+    lastFreeResetAt: existing.last_free_reset_at ?? undefined,
     nextFreeResetAt: existing.next_free_reset_at ?? undefined,
   };
 
   const refreshed = refreshDailyAllowance(currentState, dateKey, now);
   const didCycle24h =
-    typeof currentState.nextFreeResetAt === 'number' &&
-    Number.isFinite(currentState.nextFreeResetAt) &&
-    currentState.nextFreeResetAt > 0 &&
-    now >= currentState.nextFreeResetAt;
+    (typeof currentState.nextFreeResetAt === 'number' &&
+      Number.isFinite(currentState.nextFreeResetAt) &&
+      currentState.nextFreeResetAt > 0 &&
+      now >= currentState.nextFreeResetAt) ||
+    (typeof currentState.lastFreeResetAt === 'number' &&
+      Number.isFinite(currentState.lastFreeResetAt) &&
+      currentState.lastFreeResetAt > 0 &&
+      now - currentState.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS);
   const didRenewFreeAllowance =
     didCycle24h ||
     refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining ||
     refreshed.lastResetDate !== currentState.lastResetDate;
-  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt;
+  const didChangeSchedule =
+    refreshed.nextFreeResetAt !== currentState.nextFreeResetAt ||
+    refreshed.lastFreeResetAt !== currentState.lastFreeResetAt;
 
   if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
       `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, next_free_reset_at = ?, updated_at = ?
+       SET last_reset_date = ?, free_seconds_remaining = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
        WHERE user_id = ?`
     ).run(
       refreshed.lastResetDate,
       refreshed.freeSecondsRemaining,
+      refreshed.lastFreeResetAt ?? now,
       refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
       now,
       userId
@@ -286,13 +324,15 @@ export function getOrRefreshUserBalanceWithMeta(
           ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
           : `Daily 24h free 30m renewal (${dateKey})`;
       db.prepare(
-        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, ?, ?)`
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, ?, ?, ?)`
       ).run(
         `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
         userId,
         DAILY_FREE_SECONDS,
         refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+        refreshed.freeSecondsRemaining,
+        refreshed.paidSecondsRemaining,
         renewalNote,
         now
       );
@@ -310,11 +350,106 @@ export function getOrRefreshUserBalance(
   userId: string,
   tzOffsetMinutes = 0
 ): UsageBalanceState & {
+  freeSeconds: number;
+  paidSeconds: number;
   totalSecondsRemaining: number;
+  lastFreeResetAt: number;
   nextFreeResetAt: number;
   secondsUntilDailyReset: number;
 } {
   return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
+}
+
+function recordSingleSourceLedgerDb(params: {
+  userId: string;
+  deductedSeconds: number;
+  source: 'free' | 'paid';
+  totalAfter: number;
+  freeAfter: number;
+  paidAfter: number;
+  now: number;
+}): void {
+  const { userId, deductedSeconds, source, totalAfter, freeAfter, paidAfter, now } = params;
+  if (deductedSeconds <= 0) return;
+  const prefix = source === 'free' ? 'Free voice' : 'Paid Stars voice';
+
+  const latest = db
+    .prepare(
+      `SELECT id, type, delta_seconds, source, free_deducted_seconds, paid_deducted_seconds, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .get(userId) as
+    | {
+        id: string;
+        type: string;
+        delta_seconds: number;
+        source: string;
+        free_deducted_seconds: number | null;
+        paid_deducted_seconds: number | null;
+        created_at: number;
+      }
+    | undefined;
+
+  if (
+    latest &&
+    latest.type === 'voice_usage' &&
+    latest.source === source &&
+    now - latest.created_at < 90_000
+  ) {
+    const nextDelta = latest.delta_seconds - deductedSeconds;
+    const absDelta = Math.abs(nextDelta);
+    const nextFreeDed =
+      source === 'free'
+        ? (latest.free_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds
+        : latest.free_deducted_seconds ?? 0;
+    const nextPaidDed =
+      source === 'paid'
+        ? (latest.paid_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds
+        : latest.paid_deducted_seconds ?? 0;
+    const note =
+      absDelta < 60
+        ? `${prefix} (-${absDelta}s)`
+        : `${prefix} (-${Math.max(1, Math.round(absDelta / 60))}m)`;
+    db.prepare(
+      `UPDATE minute_ledger
+       SET delta_seconds = ?, balance_after_seconds = ?, free_deducted_seconds = ?, paid_deducted_seconds = ?, free_seconds_after = ?, paid_seconds_after = ?, note = ?, created_at = ?
+       WHERE id = ?`
+    ).run(
+      nextDelta,
+      totalAfter,
+      nextFreeDed,
+      nextPaidDed,
+      freeAfter,
+      paidAfter,
+      note,
+      now,
+      latest.id
+    );
+  } else {
+    const note =
+      deductedSeconds < 60
+        ? `${prefix} (-${deductedSeconds}s)`
+        : `${prefix} (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      `use_${now}_${source}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      -deductedSeconds,
+      source,
+      totalAfter,
+      source === 'free' ? deductedSeconds : 0,
+      source === 'paid' ? deductedSeconds : 0,
+      freeAfter,
+      paidAfter,
+      note,
+      now
+    );
+  }
 }
 
 export function applyUsageTick(
@@ -322,16 +457,17 @@ export function applyUsageTick(
   elapsedSeconds: number,
   tzOffsetMinutes = 0
 ): UsageBalanceState & {
+  freeSeconds: number;
+  paidSeconds: number;
   totalSecondsRemaining: number;
+  lastFreeResetAt: number;
   nextFreeResetAt: number;
   secondsUntilDailyReset: number;
   exhausted: boolean;
 } {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
-  const { nextBalance, deductedSeconds, exhausted } = deductUsageSeconds(
-    current,
-    elapsedSeconds
-  );
+  const { nextBalance, freeDeductedSeconds, paidDeductedSeconds, exhausted } =
+    deductUsageSeconds(current, elapsedSeconds);
   const now = Date.now();
 
   db.prepare(
@@ -345,56 +481,28 @@ export function applyUsageTick(
     userId
   );
 
-  if (deductedSeconds > 0) {
-    const source: 'free' | 'paid' = current.freeSecondsRemaining > 0 ? 'free' : 'paid';
-    const totalAfter = nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining;
-    const latest = db
-      .prepare(
-        `SELECT id, type, delta_seconds, source, created_at
-         FROM minute_ledger
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 1`
-      )
-      .get(userId) as
-      | { id: string; type: string; delta_seconds: number; source: string; created_at: number }
-      | undefined;
-
-    if (
-      latest &&
-      latest.type === 'voice_usage' &&
-      latest.source === source &&
-      now - latest.created_at < 90_000
-    ) {
-      const nextDelta = latest.delta_seconds - deductedSeconds;
-      const absDelta = Math.abs(nextDelta);
-      const note =
-        absDelta < 60
-          ? `Voice session (-${absDelta}s)`
-          : `Voice session (-${Math.max(1, Math.round(absDelta / 60))}m)`;
-      db.prepare(
-        `UPDATE minute_ledger
-         SET delta_seconds = ?, balance_after_seconds = ?, note = ?, created_at = ?
-         WHERE id = ?`
-      ).run(nextDelta, totalAfter, note, now, latest.id);
-    } else {
-      const note =
-        deductedSeconds < 60
-          ? `Voice session (-${deductedSeconds}s)`
-          : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
-      db.prepare(
-        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, created_at)
-         VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?)`
-      ).run(
-        `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        userId,
-        -deductedSeconds,
-        source,
-        totalAfter,
-        note,
-        now
-      );
-    }
+  if (freeDeductedSeconds > 0) {
+    const paidBeforePaid = nextBalance.paidSecondsRemaining + paidDeductedSeconds;
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: freeDeductedSeconds,
+      source: 'free',
+      totalAfter: nextBalance.freeSecondsRemaining + paidBeforePaid,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: paidBeforePaid,
+      now,
+    });
+  }
+  if (paidDeductedSeconds > 0) {
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: paidDeductedSeconds,
+      source: 'paid',
+      totalAfter: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: nextBalance.paidSecondsRemaining,
+      now: freeDeductedSeconds > 0 ? now + 1 : now,
+    });
   }
 
   return {
@@ -733,7 +841,7 @@ export function getAllPaymentOrdersForUser(
 export function getMinuteLedger(userId: string, limit = 500): MinuteLedgerItem[] {
   const rows = db
     .prepare(
-      `SELECT id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at
+      `SELECT id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at
        FROM minute_ledger
        WHERE user_id = ?
        ORDER BY created_at DESC
@@ -745,6 +853,10 @@ export function getMinuteLedger(userId: string, limit = 500): MinuteLedgerItem[]
     delta_seconds: number;
     source: 'free' | 'paid';
     balance_after_seconds: number;
+    free_deducted_seconds: number | null;
+    paid_deducted_seconds: number | null;
+    free_seconds_after: number | null;
+    paid_seconds_after: number | null;
     note: string;
     order_id: string | null;
     stars_amount: number | null;
@@ -757,6 +869,10 @@ export function getMinuteLedger(userId: string, limit = 500): MinuteLedgerItem[]
     deltaSeconds: r.delta_seconds,
     source: r.source,
     balanceAfterSeconds: r.balance_after_seconds,
+    freeDeductedSeconds: r.free_deducted_seconds ?? undefined,
+    paidDeductedSeconds: r.paid_deducted_seconds ?? undefined,
+    freeSecondsAfter: r.free_seconds_after ?? undefined,
+    paidSecondsAfter: r.paid_seconds_after ?? undefined,
     note: r.note,
     orderId: r.order_id,
     starsAmount: r.stars_amount,
@@ -935,14 +1051,16 @@ export function creditPaidMinutesAtomic(params: {
       : order.seconds;
 
     db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, note, order_id, stars_amount, created_at)
-       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, ?, ?, ?, ?)`
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at)
+       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
     ).run(
       `stars_${orderId}`,
       order.user_id,
       order.seconds,
       totalAfterPurchase,
-      `+${order.minutes}m (${paidStarsAmount} Stars)`,
+      updatedBal?.free_seconds_remaining ?? 0,
+      updatedBal?.paid_seconds_remaining ?? order.seconds,
+      `Telegram Stars (+${order.minutes}m · ${paidStarsAmount}★)`,
       orderId,
       paidStarsAmount,
       now

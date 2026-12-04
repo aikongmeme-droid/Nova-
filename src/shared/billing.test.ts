@@ -76,19 +76,42 @@ test('deductUsageSeconds consumes free seconds first, then paid seconds, and nev
 
   const step1 = deductUsageSeconds(initial, 15);
   assert.equal(step1.deductedSeconds, 15);
+  assert.equal(step1.freeDeductedSeconds, 10);
+  assert.equal(step1.paidDeductedSeconds, 5);
   assert.equal(step1.nextBalance.freeSecondsRemaining, 0);
   assert.equal(step1.nextBalance.paidSecondsRemaining, 20);
   assert.equal(step1.exhausted, false);
 
   const step2 = deductUsageSeconds(step1.nextBalance, 50);
   assert.equal(step2.deductedSeconds, 20);
+  assert.equal(step2.freeDeductedSeconds, 0);
+  assert.equal(step2.paidDeductedSeconds, 20);
   assert.equal(step2.nextBalance.freeSecondsRemaining, 0);
   assert.equal(step2.nextBalance.paidSecondsRemaining, 0);
   assert.equal(step2.exhausted, true);
 
   const zeroDeduct = deductUsageSeconds(initial, 0);
   assert.equal(zeroDeduct.deductedSeconds, 0);
+  assert.equal(zeroDeduct.freeDeductedSeconds, 0);
+  assert.equal(zeroDeduct.paidDeductedSeconds, 0);
   assert.equal(zeroDeduct.nextBalance.freeSecondsRemaining, 10);
+
+  // Legacy/KV record with lastFreeResetAt > 24h ago resets free=1800 and keeps 100m (6000s) paid intact
+  const oldMs = 1_760_000_000_000;
+  const legacy24h = refreshDailyAllowance(
+    {
+      userId: 'u_last_reset',
+      lastResetDate: '2026-11-15',
+      freeSecondsRemaining: 120,
+      paidSecondsRemaining: 6000,
+      lastFreeResetAt: oldMs,
+    },
+    '2026-11-16',
+    oldMs + DAILY_FREE_RESET_INTERVAL_MS + 5000
+  );
+  assert.equal(legacy24h.freeSecondsRemaining, 1800);
+  assert.equal(legacy24h.paidSecondsRemaining, 6000);
+  assert.equal(legacy24h.lastFreeResetAt, oldMs + DAILY_FREE_RESET_INTERVAL_MS + 5000);
 });
 
 test('resolveNovaMode and canActivateMicrophone enforce payment after 30 free minutes end', () => {

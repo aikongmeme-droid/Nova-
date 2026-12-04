@@ -171,6 +171,9 @@ interface EdgeOperationEntry {
 interface EdgeUserRecord {
   userId: string;
   telegramUserId: string | null;
+  freeSeconds?: number;
+  paidSeconds?: number;
+  lastFreeResetAt?: number;
   balance: UsageBalanceState;
   settings: {
     memoryEnabled: boolean;
@@ -184,6 +187,7 @@ interface EdgeUserRecord {
   operations: EdgeOperationEntry[];
   payments: PaymentHistoryItem[];
   minuteLedger: MinuteLedgerItem[];
+  balanceHistory?: MinuteLedgerItem[];
   updatedAt: number;
 }
 
@@ -244,19 +248,39 @@ function appendMemoryFactEdge(record: EdgeUserRecord, rawFact?: string | null): 
   return true;
 }
 
-function appendMinuteUsageToLedger(
+function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): void {
+  const enriched = enrichBalanceState(record.balance, nowMs);
+  record.balance = {
+    userId: record.userId,
+    lastResetDate: enriched.lastResetDate,
+    freeSecondsRemaining: enriched.freeSecondsRemaining,
+    paidSecondsRemaining: enriched.paidSecondsRemaining,
+    freeSeconds: enriched.freeSeconds,
+    paidSeconds: enriched.paidSeconds,
+    lastFreeResetAt: enriched.lastFreeResetAt,
+    nextFreeResetAt: enriched.nextFreeResetAt,
+  };
+  record.freeSeconds = enriched.freeSeconds;
+  record.paidSeconds = enriched.paidSeconds;
+  record.lastFreeResetAt = enriched.lastFreeResetAt;
+  if (!Array.isArray(record.minuteLedger)) {
+    record.minuteLedger = [];
+  }
+  record.balanceHistory = record.minuteLedger;
+}
+
+function appendSingleSourceUsageToLedger(
   record: EdgeUserRecord,
   deductedSeconds: number,
-  prevFree: number,
-  nextBalance: UsageBalanceState
+  source: 'free' | 'paid',
+  totalAfter: number,
+  freeAfter: number,
+  paidAfter: number,
+  now: number
 ): void {
   if (deductedSeconds <= 0) return;
-  const now = Date.now();
-  const totalAfter =
-    Math.max(0, nextBalance.freeSecondsRemaining) +
-    Math.max(0, nextBalance.paidSecondsRemaining);
-  const source: 'free' | 'paid' = prevFree > 0 ? 'free' : 'paid';
   const latest = record.minuteLedger[0];
+  const prefix = source === 'free' ? 'Free voice' : 'Paid Stars voice';
 
   if (
     latest &&
@@ -266,30 +290,80 @@ function appendMinuteUsageToLedger(
   ) {
     latest.deltaSeconds -= deductedSeconds;
     latest.balanceAfterSeconds = totalAfter;
+    latest.freeSecondsAfter = freeAfter;
+    latest.paidSecondsAfter = paidAfter;
+    if (source === 'free') {
+      latest.freeDeductedSeconds = (latest.freeDeductedSeconds ?? Math.abs(latest.deltaSeconds) - deductedSeconds) + deductedSeconds;
+      latest.paidDeductedSeconds = latest.paidDeductedSeconds ?? 0;
+    } else {
+      latest.freeDeductedSeconds = latest.freeDeductedSeconds ?? 0;
+      latest.paidDeductedSeconds = (latest.paidDeductedSeconds ?? Math.abs(latest.deltaSeconds) - deductedSeconds) + deductedSeconds;
+    }
     latest.createdAt = now;
-    const totalUsedMin = Math.max(1, Math.round(Math.abs(latest.deltaSeconds) / 60));
+    const absDelta = Math.abs(latest.deltaSeconds);
+    const totalUsedMin = Math.max(1, Math.round(absDelta / 60));
     latest.note =
-      Math.abs(latest.deltaSeconds) < 60
-        ? `Voice session (-${Math.abs(latest.deltaSeconds)}s)`
-        : `Voice session (-${totalUsedMin}m)`;
+      absDelta < 60
+        ? `${prefix} (-${absDelta}s)`
+        : `${prefix} (-${totalUsedMin}m)`;
     return;
   }
 
   record.minuteLedger.unshift({
-    id: `use_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    id: `use_${now}_${source}_${Math.random().toString(36).slice(2, 6)}`,
     type: 'voice_usage',
     deltaSeconds: -deductedSeconds,
     source,
     balanceAfterSeconds: totalAfter,
+    freeDeductedSeconds: source === 'free' ? deductedSeconds : 0,
+    paidDeductedSeconds: source === 'paid' ? deductedSeconds : 0,
+    freeSecondsAfter: freeAfter,
+    paidSecondsAfter: paidAfter,
     note:
       deductedSeconds < 60
-        ? `Voice session (-${deductedSeconds}s)`
-        : `Voice session (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`,
+        ? `${prefix} (-${deductedSeconds}s)`
+        : `${prefix} (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`,
     createdAt: now,
   });
   if (record.minuteLedger.length > MAX_MINUTE_LEDGER_ITEMS) {
     record.minuteLedger = record.minuteLedger.slice(0, MAX_MINUTE_LEDGER_ITEMS);
   }
+}
+
+function appendMinuteUsageToLedger(
+  record: EdgeUserRecord,
+  freeDeducted: number,
+  paidDeducted: number,
+  nextBalance: UsageBalanceState
+): void {
+  const now = Date.now();
+  const nextFree = Math.max(0, nextBalance.freeSecondsRemaining);
+  const nextPaid = Math.max(0, nextBalance.paidSecondsRemaining);
+
+  if (freeDeducted > 0) {
+    const paidBeforePaidDeduct = nextPaid + Math.max(0, paidDeducted);
+    appendSingleSourceUsageToLedger(
+      record,
+      freeDeducted,
+      'free',
+      nextFree + paidBeforePaidDeduct,
+      nextFree,
+      paidBeforePaidDeduct,
+      now
+    );
+  }
+  if (paidDeducted > 0) {
+    appendSingleSourceUsageToLedger(
+      record,
+      paidDeducted,
+      'paid',
+      nextFree + nextPaid,
+      nextFree,
+      nextPaid,
+      freeDeducted > 0 ? now + 1 : now
+    );
+  }
+  record.balanceHistory = record.minuteLedger;
 }
 
 async function getOrCreateUserRecord(
@@ -304,25 +378,46 @@ async function getOrCreateUserRecord(
   const userId = toCanonicalUserId(rawUserId) || rawUserId;
   const dateKey = getLocalDateKey(tzOffsetMinutes);
   const primaryKey = userKvKey(userId);
+  let migratedLegacy = false;
   let existing = await kv.getJson<EdgeUserRecord>(primaryKey);
   if (!existing) {
     const legacyKey = legacyUserKvKey(userId);
     if (legacyKey && legacyKey !== primaryKey) {
       existing = await kv.getJson<EdgeUserRecord>(legacyKey);
+      if (existing) {
+        migratedLegacy = true;
+      }
     }
   }
 
   if (!existing) {
     const now = Date.now();
     const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
+    const ledgerEntry: MinuteLedgerItem = {
+      id: `grant_${now}`,
+      type: 'daily_free_grant',
+      deltaSeconds: DAILY_FREE_SECONDS,
+      source: 'free',
+      balanceAfterSeconds: DAILY_FREE_SECONDS,
+      freeSecondsAfter: DAILY_FREE_SECONDS,
+      paidSecondsAfter: 0,
+      note: 'Free 30-minute daily balance',
+      createdAt: now,
+    };
     const created: EdgeUserRecord = {
       userId,
       telegramUserId: extractNumericTelegramUserId(userId),
+      freeSeconds: DAILY_FREE_SECONDS,
+      paidSeconds: 0,
+      lastFreeResetAt: now,
       balance: {
         userId,
         lastResetDate: dateKey,
         freeSecondsRemaining: DAILY_FREE_SECONDS,
         paidSecondsRemaining: 0,
+        freeSeconds: DAILY_FREE_SECONDS,
+        paidSeconds: 0,
+        lastFreeResetAt: now,
         nextFreeResetAt,
       },
       settings: {
@@ -336,17 +431,8 @@ async function getOrCreateUserRecord(
       memories: [],
       operations: [],
       payments: [],
-      minuteLedger: [
-        {
-          id: `grant_${now}`,
-          type: 'daily_free_grant',
-          deltaSeconds: DAILY_FREE_SECONDS,
-          source: 'free',
-          balanceAfterSeconds: DAILY_FREE_SECONDS,
-          note: 'Free 30-minute daily balance',
-          createdAt: now,
-        },
-      ],
+      minuteLedger: [ledgerEntry],
+      balanceHistory: [ledgerEntry],
       updatedAt: now,
     };
     await kv.putJson(primaryKey, created);
@@ -357,29 +443,76 @@ async function getOrCreateUserRecord(
     };
   }
 
+  // Hydrate top-level KV fields if present on older snapshots
+  if (!existing.balance) {
+    existing.balance = {
+      userId,
+      lastResetDate: dateKey,
+      freeSecondsRemaining: typeof existing.freeSeconds === 'number' ? existing.freeSeconds : 0,
+      paidSecondsRemaining: typeof existing.paidSeconds === 'number' ? existing.paidSeconds : 0,
+      lastFreeResetAt: existing.lastFreeResetAt,
+    };
+  } else {
+    if (
+      typeof existing.balance.lastFreeResetAt !== 'number' &&
+      typeof existing.lastFreeResetAt === 'number'
+    ) {
+      existing.balance.lastFreeResetAt = existing.lastFreeResetAt;
+    }
+    if (
+      typeof existing.balance.freeSecondsRemaining !== 'number' &&
+      typeof existing.freeSeconds === 'number'
+    ) {
+      existing.balance.freeSecondsRemaining = existing.freeSeconds;
+    }
+    if (
+      typeof existing.balance.paidSecondsRemaining !== 'number' &&
+      typeof existing.paidSeconds === 'number'
+    ) {
+      existing.balance.paidSecondsRemaining = existing.paidSeconds;
+    }
+  }
+
   const refreshNow = Date.now();
+  const prevFreeBeforeRefresh = Math.max(0, existing.balance.freeSecondsRemaining);
+  const prevLastResetDate = existing.balance.lastResetDate;
+  const prevNextFreeResetAt = existing.balance.nextFreeResetAt;
+  const prevLastFreeResetAt = existing.balance.lastFreeResetAt;
+
   const refreshed = refreshDailyAllowance(existing.balance, dateKey, refreshNow);
-  let dirty = false;
+  let dirty = migratedLegacy;
   const didCycle24h =
-    typeof existing.balance.nextFreeResetAt === 'number' &&
-    Number.isFinite(existing.balance.nextFreeResetAt) &&
-    existing.balance.nextFreeResetAt > 0 &&
-    refreshNow >= existing.balance.nextFreeResetAt;
+    (typeof prevNextFreeResetAt === 'number' &&
+      Number.isFinite(prevNextFreeResetAt) &&
+      prevNextFreeResetAt > 0 &&
+      refreshNow >= prevNextFreeResetAt) ||
+    (typeof prevLastFreeResetAt === 'number' &&
+      Number.isFinite(prevLastFreeResetAt) &&
+      prevLastFreeResetAt > 0 &&
+      refreshNow - prevLastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS);
   const didRenewFreeAllowance =
     didCycle24h ||
-    refreshed.freeSecondsRemaining !== existing.balance.freeSecondsRemaining ||
-    refreshed.lastResetDate !== existing.balance.lastResetDate;
-  const didChangeSchedule = refreshed.nextFreeResetAt !== existing.balance.nextFreeResetAt;
+    refreshed.freeSecondsRemaining !== prevFreeBeforeRefresh ||
+    refreshed.lastResetDate !== prevLastResetDate;
+  const didChangeSchedule =
+    refreshed.nextFreeResetAt !== prevNextFreeResetAt ||
+    refreshed.lastFreeResetAt !== prevLastFreeResetAt ||
+    existing.freeSeconds !== refreshed.freeSecondsRemaining ||
+    existing.paidSeconds !== refreshed.paidSecondsRemaining ||
+    existing.lastFreeResetAt !== refreshed.lastFreeResetAt;
+
+  if (!Array.isArray(existing.minuteLedger)) {
+    existing.minuteLedger = Array.isArray(existing.balanceHistory)
+      ? existing.balanceHistory
+      : [];
+    dirty = true;
+  }
 
   if (didRenewFreeAllowance || didChangeSchedule) {
-    const prevFreeSeconds = existing.balance.freeSecondsRemaining;
     existing.balance = refreshed;
     if (didRenewFreeAllowance) {
-      if (!Array.isArray(existing.minuteLedger)) {
-        existing.minuteLedger = [];
-      }
       const renewalNote =
-        didCycle24h && prevFreeSeconds > 0
+        didCycle24h && prevFreeBeforeRefresh > 0
           ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
           : `Daily 24h free 30m renewal (${dateKey})`;
       existing.minuteLedger.unshift({
@@ -389,6 +522,8 @@ async function getOrCreateUserRecord(
         source: 'free',
         balanceAfterSeconds:
           refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
+        freeSecondsAfter: refreshed.freeSecondsRemaining,
+        paidSecondsAfter: Math.max(0, refreshed.paidSecondsRemaining),
         note: renewalNote,
         createdAt: refreshNow,
       });
@@ -399,6 +534,7 @@ async function getOrCreateUserRecord(
     existing.updatedAt = refreshNow;
     dirty = true;
   }
+
   const resolvedTgId = extractNumericTelegramUserId(existing.userId);
   if (resolvedTgId && existing.telegramUserId !== resolvedTgId) {
     existing.telegramUserId = resolvedTgId;
@@ -428,10 +564,7 @@ async function getOrCreateUserRecord(
     }));
     dirty = true;
   }
-  if (!Array.isArray(existing.minuteLedger)) {
-    existing.minuteLedger = [];
-    dirty = true;
-  }
+  syncRecordMirrorFields(existing, refreshNow);
   if (dirty) {
     await kv.putJson(primaryKey, existing);
   }
@@ -462,6 +595,9 @@ function buildUnifiedStateResponse(
     kvKey: userKvKey(record.userId),
     mode: resolveNovaMode(balance),
     balance,
+    freeSeconds: balance.freeSeconds,
+    paidSeconds: balance.paidSeconds,
+    lastFreeResetAt: balance.lastFreeResetAt,
     remainingSeconds: balance.totalSecondsRemaining,
     remainingMinutes: Number((balance.totalSecondsRemaining / 60).toFixed(2)),
     isNewUser: Boolean(meta?.isNewUser),
@@ -472,6 +608,7 @@ function buildUnifiedStateResponse(
     operations: record.operations,
     payments: record.payments,
     minuteLedger: record.minuteLedger,
+    balanceHistory: record.minuteLedger,
     settings: record.settings,
     starPackages: STAR_PACKAGES,
     telegramBotConfigured: Boolean(botToken),
@@ -856,6 +993,7 @@ async function creditEdgeOrderAtomic(params: {
 
   userRecord.balance.paidSecondsRemaining =
     Math.max(0, userRecord.balance.paidSecondsRemaining) + order.seconds;
+  syncRecordMirrorFields(userRecord, now);
   const balanceAfterTotal =
     Math.max(0, userRecord.balance.freeSecondsRemaining) +
     Math.max(0, userRecord.balance.paidSecondsRemaining);
@@ -899,6 +1037,10 @@ async function creditEdgeOrderAtomic(params: {
     deltaSeconds: order.seconds,
     source: 'paid',
     balanceAfterSeconds: balanceAfterTotal,
+    freeDeductedSeconds: 0,
+    paidDeductedSeconds: 0,
+    freeSecondsAfter: Math.max(0, userRecord.balance.freeSecondsRemaining),
+    paidSecondsAfter: Math.max(0, userRecord.balance.paidSecondsRemaining),
     note: `Telegram Stars (+${order.minutes}m · ${paidStarsAmount}★)`,
     orderId,
     starsAmount: paidStarsAmount,
@@ -907,6 +1049,7 @@ async function creditEdgeOrderAtomic(params: {
   if (userRecord.minuteLedger.length > MAX_MINUTE_LEDGER_ITEMS) {
     userRecord.minuteLedger = userRecord.minuteLedger.slice(0, MAX_MINUTE_LEDGER_ITEMS);
   }
+  userRecord.balanceHistory = userRecord.minuteLedger;
 
   const historyEntry: EdgeHistoryEntry = {
     id: now + Math.floor(Math.random() * 1000),
@@ -1367,11 +1510,16 @@ export async function handleEdgeApiRequest(
       }
 
       if (secondsToDeduct > 0) {
-        const prevFree = record.balance.freeSecondsRemaining;
         const deducted = deductUsageSeconds(record.balance, secondsToDeduct);
         record.balance = deducted.nextBalance;
-        appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
+        appendMinuteUsageToLedger(
+          record,
+          deducted.freeDeductedSeconds,
+          deducted.paidDeductedSeconds,
+          deducted.nextBalance
+        );
       }
+      syncRecordMirrorFields(record);
 
       if (body.settings && typeof body.settings === 'object') {
         const s = body.settings as Record<string, unknown>;
@@ -1544,11 +1692,16 @@ export async function handleEdgeApiRequest(
 
     let exhausted = false;
     if (safeElapsed > 0) {
-      const prevFree = record.balance.freeSecondsRemaining;
       const deducted = deductUsageSeconds(record.balance, safeElapsed);
       record.balance = deducted.nextBalance;
       exhausted = deducted.exhausted;
-      appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
+      appendMinuteUsageToLedger(
+        record,
+        deducted.freeDeductedSeconds,
+        deducted.paidDeductedSeconds,
+        deducted.nextBalance
+      );
+      syncRecordMirrorFields(record);
       record.updatedAt = Date.now();
       await kv.putJson(userKvKey(record.userId), record);
     } else {
@@ -1558,9 +1711,13 @@ export async function handleEdgeApiRequest(
     const balance = formatBalanceWithTotal(record.balance);
     return edgeJsonResponse({
       balance,
+      freeSeconds: balance.freeSeconds,
+      paidSeconds: balance.paidSeconds,
+      lastFreeResetAt: balance.lastFreeResetAt,
       mode: resolveNovaMode(balance),
       exhausted,
       minuteLedger: record.minuteLedger,
+      balanceHistory: record.minuteLedger,
     });
   }
 
@@ -1719,13 +1876,18 @@ export async function handleEdgeApiRequest(
     }
     const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
     const { record } = await getOrCreateUserRecord(kv, order.userId, tz);
+    const bal = formatBalanceWithTotal(record.balance);
     return edgeJsonResponse({
       order,
-      balance: formatBalanceWithTotal(record.balance),
+      balance: bal,
+      freeSeconds: bal.freeSeconds,
+      paidSeconds: bal.paidSeconds,
+      lastFreeResetAt: bal.lastFreeResetAt,
       history: record.history,
       operations: record.operations,
       payments: record.payments,
       minuteLedger: record.minuteLedger,
+      balanceHistory: record.minuteLedger,
     });
   }
 
@@ -1750,15 +1912,20 @@ export async function handleEdgeApiRequest(
     const tz = Number(body.tzOffsetMinutes) || 0;
     if (existingOrder.status === 'paid') {
       const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
+      const bal = formatBalanceWithTotal(record.balance);
       return edgeJsonResponse({
         paid: true,
         alreadyProcessed: true,
         order: existingOrder,
-        balance: formatBalanceWithTotal(record.balance),
+        balance: bal,
+        freeSeconds: bal.freeSeconds,
+        paidSeconds: bal.paidSeconds,
+        lastFreeResetAt: bal.lastFreeResetAt,
         history: record.history,
         operations: record.operations,
         payments: record.payments,
         minuteLedger: record.minuteLedger,
+        balanceHistory: record.minuteLedger,
       });
     }
 
@@ -1799,15 +1966,20 @@ export async function handleEdgeApiRequest(
         const record =
           credited.userRecord ||
           (await getOrCreateUserRecord(kv, existingOrder.userId, tz)).record;
+        const bal = formatBalanceWithTotal(record.balance);
         return edgeJsonResponse({
           paid: credited.credited || credited.alreadyProcessed,
           alreadyProcessed: credited.alreadyProcessed,
           order: credited.order || existingOrder,
-          balance: formatBalanceWithTotal(record.balance),
+          balance: bal,
+          freeSeconds: bal.freeSeconds,
+          paidSeconds: bal.paidSeconds,
+          lastFreeResetAt: bal.lastFreeResetAt,
           history: record.history,
           operations: record.operations,
           payments: record.payments,
           minuteLedger: record.minuteLedger,
+          balanceHistory: record.minuteLedger,
         });
       }
     } catch (err) {
@@ -1819,10 +1991,17 @@ export async function handleEdgeApiRequest(
     }
 
     const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
+    const bal = formatBalanceWithTotal(record.balance);
     return edgeJsonResponse({
       paid: false,
       order: existingOrder,
-      balance: formatBalanceWithTotal(record.balance),
+      balance: bal,
+      freeSeconds: bal.freeSeconds,
+      paidSeconds: bal.paidSeconds,
+      lastFreeResetAt: bal.lastFreeResetAt,
+      payments: record.payments,
+      minuteLedger: record.minuteLedger,
+      balanceHistory: record.minuteLedger,
     });
   }
 
@@ -1949,6 +2128,10 @@ export async function handleEdgeApiRequest(
         fallbackOrder,
       });
 
+      const creditedBalance = result.userRecord
+        ? formatBalanceWithTotal(result.userRecord.balance)
+        : undefined;
+
       return edgeJsonResponse({
         ok: true,
         handled: true,
@@ -1957,6 +2140,18 @@ export async function handleEdgeApiRequest(
           : result.alreadyProcessed
             ? 'duplicate_ignored'
             : result.reason,
+        ...(result.order ? { order: result.order } : {}),
+        ...(creditedBalance
+          ? {
+              balance: creditedBalance,
+              freeSeconds: creditedBalance.freeSeconds,
+              paidSeconds: creditedBalance.paidSeconds,
+              lastFreeResetAt: creditedBalance.lastFreeResetAt,
+              balanceHistory: result.userRecord!.minuteLedger,
+              minuteLedger: result.userRecord!.minuteLedger,
+              payments: result.userRecord!.payments,
+            }
+          : {}),
       });
     }
 
@@ -2139,10 +2334,15 @@ export async function handleEdgeApiRequest(
     if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
       const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
       if (safeElapsed > 0) {
-        const prevFree = record.balance.freeSecondsRemaining;
         const deducted = deductUsageSeconds(record.balance, safeElapsed);
         record.balance = deducted.nextBalance;
-        appendMinuteUsageToLedger(record, deducted.deductedSeconds, prevFree, deducted.nextBalance);
+        appendMinuteUsageToLedger(
+          record,
+          deducted.freeDeductedSeconds,
+          deducted.paidDeductedSeconds,
+          deducted.nextBalance
+        );
+        syncRecordMirrorFields(record);
       }
     }
 
@@ -2388,6 +2588,7 @@ export async function handleEdgeApiRequest(
         record.history = record.history.slice(-MAX_HISTORY_ITEMS);
       }
       record.updatedAt = now;
+      syncRecordMirrorFields(record, now);
       await kv.putJson(userKvKey(record.userId), record);
 
       const nextBal = formatBalanceWithTotal(record.balance);
@@ -2410,10 +2611,14 @@ export async function handleEdgeApiRequest(
         audioMimeType: audioBase64 ? 'audio/wav' : undefined,
         mode: resolveNovaMode(nextBal),
         balance: nextBal,
+        freeSeconds: nextBal.freeSeconds,
+        paidSeconds: nextBal.paidSeconds,
+        lastFreeResetAt: nextBal.lastFreeResetAt,
         history: record.history,
         memories: record.memories,
         payments: record.payments,
         minuteLedger: record.minuteLedger,
+        balanceHistory: record.minuteLedger,
       });
     } catch (err) {
       return edgeJsonResponse(

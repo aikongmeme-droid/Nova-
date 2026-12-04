@@ -14,6 +14,12 @@ interface TelegramStarsModalProps {
   packages: readonly StarPackage[];
   telegramBotUsername: string | null;
   autoCheckoutPackageId: StarPackageId | null;
+  balance?: {
+    freeSecondsRemaining: number;
+    paidSecondsRemaining: number;
+    totalSecondsRemaining: number;
+    nextFreeResetAt?: number;
+  };
   onClose: () => void;
   onPaymentConfirmed: (
     balance: {
@@ -36,6 +42,16 @@ interface TelegramStarsModalProps {
   ) => void;
 }
 
+function formatBreakdownDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  if (sec === 0) return '0 мин';
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins === 0) return `${remSec} сек`;
+  if (remSec === 0) return `${mins} мин`;
+  return `${mins} мин ${remSec} сек`;
+}
+
 export function TelegramStarsModal({
   open,
   userId,
@@ -45,6 +61,7 @@ export function TelegramStarsModal({
   packages,
   telegramBotUsername,
   autoCheckoutPackageId,
+  balance,
   onClose,
   onPaymentConfirmed,
 }: TelegramStarsModalProps) {
@@ -61,37 +78,88 @@ export function TelegramStarsModal({
   const [creditedMinutes, setCreditedMinutes] = useState<number>(0);
 
   const verifyPaymentNow = useCallback(
-    async (targetOrderId: string, expectedMinutes: number) => {
+    async (
+      targetOrderId: string,
+      expectedMinutes: number,
+      options?: { silentRetries?: number }
+    ) => {
+      const maxAttempts = Math.max(1, (options?.silentRetries ?? 0) + 1);
       setVerifying(true);
       setErrorMsg('');
-      const numericTgId = extractNumericTelegramUserId(userId);
+      const numericTgId = extractNumericTelegramUserId(userId) || '';
+
       try {
-        const res = await fetch('/api/payments/verify', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-          },
-          body: JSON.stringify({
-            orderId: targetOrderId,
-            userId,
-            telegram_user_id: numericTgId,
-            tgInitData,
-            tzOffsetMinutes,
-          }),
-        });
-        const data = await res.json();
-        if (data.paid && data.balance) {
-          setPaidSuccess(true);
-          setCreditedMinutes(data.order?.minutes ?? expectedMinutes);
-          onPaymentConfirmed(data.balance, data.history, data.payments, data.minuteLedger);
-        } else {
-          setErrorMsg(
-            data.error ||
-              'Payment not confirmed by Telegram yet. Complete the Stars checkout in Telegram and tap Verify.'
-          );
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (attempt > 0) {
+            setNoticeMsg('Подтверждаем оплату Telegram Stars и начисляем минуты...');
+            await new Promise((r) => window.setTimeout(r, 900 * attempt));
+          }
+
+          // First check if webhook already credited order
+          try {
+            const statusRes = await fetch(
+              `/api/payments/status/${encodeURIComponent(targetOrderId)}?tzOffsetMinutes=${tzOffsetMinutes}&telegram_user_id=${encodeURIComponent(numericTgId)}&userId=${encodeURIComponent(userId)}&tgInitData=${encodeURIComponent(tgInitData)}`,
+              {
+                headers: sessionToken ? { 'x-nova-session': sessionToken } : undefined,
+              }
+            );
+            if (statusRes.ok) {
+              const statusData = await statusRes.json();
+              if (statusData.order?.status === 'paid' && statusData.balance) {
+                setNoticeMsg('');
+                setPaidSuccess(true);
+                setCreditedMinutes(statusData.order.minutes ?? expectedMinutes);
+                onPaymentConfirmed(
+                  statusData.balance,
+                  statusData.history,
+                  statusData.payments,
+                  statusData.minuteLedger ?? statusData.balanceHistory
+                );
+                return;
+              }
+            }
+          } catch {
+            // fall through to /api/payments/verify
+          }
+
+          const res = await fetch('/api/payments/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+            },
+            body: JSON.stringify({
+              orderId: targetOrderId,
+              userId,
+              telegram_user_id: numericTgId || null,
+              tgInitData,
+              tzOffsetMinutes,
+            }),
+          });
+          const data = await res.json();
+          if (data.paid && data.balance) {
+            setNoticeMsg('');
+            setPaidSuccess(true);
+            setCreditedMinutes(data.order?.minutes ?? expectedMinutes);
+            onPaymentConfirmed(
+              data.balance,
+              data.history,
+              data.payments,
+              data.minuteLedger ?? data.balanceHistory
+            );
+            return;
+          }
+
+          if (attempt === maxAttempts - 1) {
+            setNoticeMsg('');
+            setErrorMsg(
+              data.error ||
+                'Payment not confirmed by Telegram yet. Complete the Stars checkout in Telegram and tap Verify.'
+            );
+          }
         }
       } catch {
+        setNoticeMsg('');
         setErrorMsg('Network error while checking Telegram Stars payment.');
       } finally {
         setVerifying(false);
@@ -135,6 +203,7 @@ export function TelegramStarsModal({
             tgInitData,
             packageId: pkg.id,
             minutes: pkg.minutes,
+            seconds: pkg.seconds,
           }),
         });
         const data = await res.json();
@@ -157,7 +226,7 @@ export function TelegramStarsModal({
 
         tg?.openInvoice?.(url, (status) => {
           if (status === 'paid') {
-            void verifyPaymentNow(createdOrderId, pkg.minutes);
+            void verifyPaymentNow(createdOrderId, pkg.minutes, { silentRetries: 3 });
           } else if (status === 'failed' || status === 'cancelled') {
             setErrorMsg(`Telegram checkout ${status}. No minutes were added.`);
           }
@@ -215,14 +284,21 @@ export function TelegramStarsModal({
         if (!res.ok) return;
         const data = await res.json();
         if (data.order?.status === 'paid' && data.balance) {
+          setNoticeMsg('');
+          setErrorMsg('');
           setPaidSuccess(true);
           setCreditedMinutes(data.order.minutes ?? selectedPackage.minutes);
-          onPaymentConfirmed(data.balance, data.history, data.payments, data.minuteLedger);
+          onPaymentConfirmed(
+            data.balance,
+            data.history,
+            data.payments,
+            data.minuteLedger ?? data.balanceHistory
+          );
         }
       } catch {
         // ignore transient poll error
       }
-    }, 3000);
+    }, 1500);
     return () => clearInterval(timer);
   }, [
     open,
@@ -262,7 +338,7 @@ export function TelegramStarsModal({
       data-testid="telegram-stars-modal"
     >
       <div className="w-full max-w-md rounded-3xl bg-[#0b0f16]/95 border border-white/12 p-6 shadow-[0_24px_80px_rgba(0,0,0,0.85)] text-white">
-        <div className="flex items-start justify-between gap-4 mb-5">
+        <div className="flex items-start justify-between gap-4 mb-4">
           <div>
             <h2
               id="stars-modal-title"
@@ -283,6 +359,23 @@ export function TelegramStarsModal({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {balance && (
+          <div className="grid grid-cols-2 gap-2 mb-4 text-xs">
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 px-3 py-2">
+              <p className="text-[11px] text-white/55">Бесплатно на сегодня</p>
+              <p className="font-semibold text-[#24ff82] tabular-nums mt-0.5">
+                {formatBreakdownDuration(balance.freeSecondsRemaining)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-white/[0.04] border border-amber-300/20 px-3 py-2">
+              <p className="text-[11px] text-white/55">Купленные (бессрочные)</p>
+              <p className="font-semibold text-amber-300 tabular-nums mt-0.5">
+                {formatBreakdownDuration(balance.paidSecondsRemaining)}
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Two Stars-Only Packages: +50m · 50★ and +100m · 100★ */}
         {!paidSuccess && (

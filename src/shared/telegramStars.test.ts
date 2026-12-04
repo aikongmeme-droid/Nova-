@@ -891,3 +891,187 @@ test('edge /api/chat/turn locks first-detected voice language, ignores backgroun
   }
 });
 
+test('NOVA_KV credits 100m Stars package, splits boundary free->paid usage in balanceHistory, and preserves paidSeconds after 24h', async () => {
+  const kv = createMockKv();
+  const botToken = '123456:STARS_100M_KV_TEST';
+  const tgUserId = 556677889;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = { NOVA_KV: kv, TELEGRAM_BOT_TOKEN: botToken };
+
+  const originalFetch = globalThis.fetch;
+  let lastInvoicePayload = '';
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    if (urlStr.endsWith('/createInvoiceLink')) {
+      lastInvoicePayload = String(parsedBody.payload || '');
+      return new Response(
+        JSON.stringify({ ok: true, result: 'https://t.me/$test_100m_invoice' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    // 1. Initialize user:<telegram_user_id>
+    const sessRes = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const sessJson = (await sessRes!.json()) as {
+      sessionToken: string;
+      freeSeconds: number;
+      paidSeconds: number;
+      lastFreeResetAt: number;
+      balanceHistory: unknown[];
+    };
+    assert.equal(sessJson.freeSeconds, 1800);
+    assert.equal(sessJson.paidSeconds, 0);
+    assert.ok(sessJson.lastFreeResetAt > 0);
+    assert.ok(Array.isArray(sessJson.balanceHistory));
+
+    // 2. Create invoice for 100 minutes (6000s / 100★)
+    const invRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/create-invoice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessJson.sessionToken,
+        },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          packageId: 'pack_100',
+          minutes: 100,
+          seconds: 6000,
+        }),
+      }),
+      env
+    );
+    assert.equal(invRes!.status, 200);
+    const invJson = (await invRes!.json()) as {
+      ok: boolean;
+      order: { orderId: string; minutes: number; seconds: number; starsAmount: number };
+    };
+    assert.equal(invJson.ok, true);
+    assert.equal(invJson.order.minutes, 100);
+    assert.equal(invJson.order.seconds, 6000);
+    assert.equal(invJson.order.starsAmount, 100);
+
+    // 3. Complete successful_payment webhook -> credits +6000s paidSeconds and returns updated balance
+    const hookRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/telegram-webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: {
+            from: { id: tgUserId },
+            successful_payment: {
+              currency: 'XTR',
+              total_amount: 100,
+              invoice_payload: lastInvoicePayload,
+              telegram_payment_charge_id: 'chg_100m_test_01',
+            },
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(hookRes!.status, 200);
+    const hookJson = (await hookRes!.json()) as {
+      action: string;
+      freeSeconds: number;
+      paidSeconds: number;
+      balance: { totalSecondsRemaining: number };
+    };
+    assert.equal(hookJson.action, 'credited');
+    assert.equal(hookJson.freeSeconds, 1800);
+    assert.equal(hookJson.paidSeconds, 6000);
+    assert.equal(hookJson.balance.totalSecondsRemaining, 7800);
+
+    // 4. Lower freeSeconds to 4s in KV and run 10s usage tick -> must deduct 4s from free and 6s from paid separately
+    const kvRaw = JSON.parse(kv.map.get(`user:${tgUserId}`)!) as {
+      freeSeconds: number;
+      balance: { freeSecondsRemaining: number; freeSeconds: number };
+    };
+    kvRaw.freeSeconds = 4;
+    kvRaw.balance.freeSecondsRemaining = 4;
+    kvRaw.balance.freeSeconds = 4;
+    await kv.put(`user:${tgUserId}`, JSON.stringify(kvRaw));
+
+    const tickRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/usage/tick', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessJson.sessionToken,
+        },
+        body: JSON.stringify({ elapsedSeconds: 10 }),
+      }),
+      env
+    );
+    assert.equal(tickRes!.status, 200);
+    const tickJson = (await tickRes!.json()) as {
+      freeSeconds: number;
+      paidSeconds: number;
+      balance: { totalSecondsRemaining: number };
+      balanceHistory: Array<{
+        type: string;
+        source: 'free' | 'paid';
+        deltaSeconds: number;
+        freeDeductedSeconds?: number;
+        paidDeductedSeconds?: number;
+      }>;
+    };
+    assert.equal(tickJson.freeSeconds, 0);
+    assert.equal(tickJson.paidSeconds, 5994);
+    assert.equal(tickJson.balance.totalSecondsRemaining, 5994);
+    assert.equal(tickJson.balanceHistory[0].source, 'paid');
+    assert.equal(tickJson.balanceHistory[0].deltaSeconds, -6);
+    assert.equal(tickJson.balanceHistory[0].paidDeductedSeconds, 6);
+    assert.equal(tickJson.balanceHistory[1].source, 'free');
+    assert.equal(tickJson.balanceHistory[1].deltaSeconds, -4);
+    assert.equal(tickJson.balanceHistory[1].freeDeductedSeconds, 4);
+
+    // 5. Simulate 24h reset using lastFreeResetAt while paidSeconds=5994 remains untouched
+    const kvStored2 = JSON.parse(kv.map.get(`user:${tgUserId}`)!) as {
+      lastFreeResetAt: number;
+      balance: { lastFreeResetAt: number; nextFreeResetAt?: number };
+    };
+    const past25h = Date.now() - 25 * 3600 * 1000;
+    kvStored2.lastFreeResetAt = past25h;
+    kvStored2.balance.lastFreeResetAt = past25h;
+    kvStored2.balance.nextFreeResetAt = past25h + 24 * 3600 * 1000;
+    await kv.put(`user:${tgUserId}`, JSON.stringify(kvStored2));
+
+    const recoverRes = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const recoverJson = (await recoverRes!.json()) as {
+      freeSeconds: number;
+      paidSeconds: number;
+      remainingSeconds: number;
+      didDailyReset: boolean;
+    };
+    assert.equal(recoverJson.didDailyReset, true);
+    assert.equal(recoverJson.freeSeconds, 1800);
+    assert.equal(recoverJson.paidSeconds, 5994);
+    assert.equal(recoverJson.remainingSeconds, 7794);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

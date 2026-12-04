@@ -203,6 +203,9 @@ function buildNodeUnifiedUserState(
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    freeSeconds: balance.freeSeconds,
+    paidSeconds: balance.paidSeconds,
+    lastFreeResetAt: balance.lastFreeResetAt,
     remainingSeconds: balance.totalSecondsRemaining,
     remainingMinutes: Number((balance.totalSecondsRemaining / 60).toFixed(2)),
     isNewUser,
@@ -214,6 +217,7 @@ function buildNodeUnifiedUserState(
     operations,
     payments,
     minuteLedger,
+    balanceHistory: minuteLedger,
     starPackages: STAR_PACKAGES,
     telegramBotConfigured,
     telegramBotUsername,
@@ -399,10 +403,15 @@ async function startServer() {
         safeElapsed > 0
           ? applyUsageTick(userId, safeElapsed, Number(tzOffsetMinutes) || 0)
           : getOrRefreshUserBalance(userId, Number(tzOffsetMinutes) || 0);
+      const minuteLedger = getMinuteLedger(userId, 500);
       res.json({
         balance,
+        freeSeconds: balance.freeSeconds,
+        paidSeconds: balance.paidSeconds,
+        lastFreeResetAt: balance.lastFreeResetAt,
         mode: resolveNovaMode(balance),
-        minuteLedger: getMinuteLedger(userId, 500),
+        minuteLedger,
+        balanceHistory: minuteLedger,
       });
     } catch (err) {
       res.status(500).json({
@@ -491,10 +500,14 @@ async function startServer() {
         ...result,
         mode: resolveNovaMode(balance),
         balance,
+        freeSeconds: balance.freeSeconds,
+        paidSeconds: balance.paidSeconds,
+        lastFreeResetAt: balance.lastFreeResetAt,
         history,
         memories,
         payments,
         minuteLedger,
+        balanceHistory: minuteLedger,
       });
     } catch (err) {
       console.error('Chat turn error:', err);
@@ -674,7 +687,18 @@ async function startServer() {
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
     const minuteLedger = getMinuteLedger(order.userId, 500);
-    res.json({ order, balance, history, operations, payments, minuteLedger });
+    res.json({
+      order,
+      balance,
+      freeSeconds: balance.freeSeconds,
+      paidSeconds: balance.paidSeconds,
+      lastFreeResetAt: balance.lastFreeResetAt,
+      history,
+      operations,
+      payments,
+      minuteLedger,
+      balanceHistory: minuteLedger,
+    });
   });
 
   app.post('/api/payments/verify', async (req, res) => {
@@ -710,7 +734,22 @@ async function startServer() {
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : undefined;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : undefined;
       const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 500) : undefined;
-      res.json({ ...result, balance, history, operations, payments, minuteLedger });
+      res.json({
+        ...result,
+        balance,
+        ...(balance
+          ? {
+              freeSeconds: balance.freeSeconds,
+              paidSeconds: balance.paidSeconds,
+              lastFreeResetAt: balance.lastFreeResetAt,
+            }
+          : {}),
+        history,
+        operations,
+        payments,
+        minuteLedger,
+        ...(minuteLedger ? { balanceHistory: minuteLedger } : {}),
+      });
     } catch (err) {
       res.status(500).json({
         paid: false,

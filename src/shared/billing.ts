@@ -39,6 +39,9 @@ export interface UsageBalanceState {
   lastResetDate: string;
   freeSecondsRemaining: number;
   paidSecondsRemaining: number;
+  freeSeconds?: number;
+  paidSeconds?: number;
+  lastFreeResetAt?: number;
   nextFreeResetAt?: number;
 }
 
@@ -76,40 +79,89 @@ export function getLocalDateKey(timezoneOffsetMinutes = 0, now = new Date()): st
 }
 
 /**
- * Every 24 hours (when `nowMs >= nextFreeResetAt`, or when a legacy pre-reset record rolls over to a new day),
- * restores the daily 30-minute free allowance (1800s) without touching purchased paid minutes.
+ * Every 24 hours (when `nowMs >= nextFreeResetAt` or `nowMs - lastFreeResetAt >= 24h`),
+ * restores the daily 30-minute free allowance (1800s) without ever touching purchased paid minutes.
  */
 export function refreshDailyAllowance(
   balance: UsageBalanceState,
   currentDateKey: string,
   nowMs = Date.now()
 ): UsageBalanceState {
-  const hasResetTimestamp =
+  const hasNextReset =
     typeof balance.nextFreeResetAt === 'number' &&
     Number.isFinite(balance.nextFreeResetAt) &&
     balance.nextFreeResetAt > 0;
 
-  if (!hasResetTimestamp) {
+  const hasLastReset =
+    typeof balance.lastFreeResetAt === 'number' &&
+    Number.isFinite(balance.lastFreeResetAt) &&
+    balance.lastFreeResetAt > 0;
+
+  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+
+  if (!hasNextReset && !hasLastReset) {
     if (balance.lastResetDate !== currentDateKey) {
       return {
         ...balance,
         lastResetDate: currentDateKey,
         freeSecondsRemaining: DAILY_FREE_SECONDS,
+        paidSecondsRemaining: paid,
+        freeSeconds: DAILY_FREE_SECONDS,
+        paidSeconds: paid,
+        lastFreeResetAt: nowMs,
         nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
       };
     }
     return {
       ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
     };
   }
 
-  if (nowMs >= balance.nextFreeResetAt!) {
+  const effectiveNextResetAt = hasNextReset
+    ? balance.nextFreeResetAt!
+    : balance.lastFreeResetAt! + DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveLastResetAt = hasLastReset
+    ? balance.lastFreeResetAt!
+    : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+
+  const expiredByNext = nowMs >= effectiveNextResetAt;
+  const expiredByLast =
+    hasLastReset && nowMs - balance.lastFreeResetAt! >= DAILY_FREE_RESET_INTERVAL_MS;
+
+  if (expiredByNext || expiredByLast) {
     return {
       ...balance,
       lastResetDate: currentDateKey,
       freeSecondsRemaining: DAILY_FREE_SECONDS,
+      paidSecondsRemaining: paid,
+      freeSeconds: DAILY_FREE_SECONDS,
+      paidSeconds: paid,
+      lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+    };
+  }
+
+  if (
+    balance.nextFreeResetAt !== effectiveNextResetAt ||
+    balance.lastFreeResetAt !== effectiveLastResetAt ||
+    balance.freeSeconds !== free ||
+    balance.paidSeconds !== paid
+  ) {
+    return {
+      ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      lastFreeResetAt: effectiveLastResetAt,
+      nextFreeResetAt: effectiveNextResetAt,
     };
   }
 
@@ -142,24 +194,40 @@ export function enrichBalanceState(
   balance: UsageBalanceState,
   nowMs = Date.now()
 ): UsageBalanceState & {
+  freeSeconds: number;
+  paidSeconds: number;
   totalSecondsRemaining: number;
+  lastFreeResetAt: number;
   nextFreeResetAt: number;
   secondsUntilDailyReset: number;
 } {
-  const free = Math.max(0, balance.freeSecondsRemaining);
-  const paid = Math.max(0, balance.paidSecondsRemaining);
+  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
   const nextFreeResetAt =
     typeof balance.nextFreeResetAt === 'number' &&
     Number.isFinite(balance.nextFreeResetAt) &&
     balance.nextFreeResetAt > 0
       ? balance.nextFreeResetAt
-      : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+      : typeof balance.lastFreeResetAt === 'number' &&
+          Number.isFinite(balance.lastFreeResetAt) &&
+          balance.lastFreeResetAt > 0
+        ? balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS
+        : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  const lastFreeResetAt =
+    typeof balance.lastFreeResetAt === 'number' &&
+    Number.isFinite(balance.lastFreeResetAt) &&
+    balance.lastFreeResetAt > 0
+      ? balance.lastFreeResetAt
+      : nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
 
   return {
     ...balance,
     freeSecondsRemaining: free,
     paidSecondsRemaining: paid,
+    freeSeconds: free,
+    paidSeconds: paid,
     totalSecondsRemaining: free + paid,
+    lastFreeResetAt,
     nextFreeResetAt,
     secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs),
   };
@@ -168,17 +236,35 @@ export function enrichBalanceState(
 export function deductUsageSeconds(
   balance: UsageBalanceState,
   elapsedSeconds: number
-): { nextBalance: UsageBalanceState; deductedSeconds: number; exhausted: boolean } {
+): {
+  nextBalance: UsageBalanceState;
+  deductedSeconds: number;
+  freeDeductedSeconds: number;
+  paidDeductedSeconds: number;
+  exhausted: boolean;
+} {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
+  let free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  let paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+
   if (safeElapsed === 0) {
-    const total = balance.freeSecondsRemaining + balance.paidSecondsRemaining;
-    return { nextBalance: balance, deductedSeconds: 0, exhausted: total <= 0 };
+    const total = free + paid;
+    return {
+      nextBalance: {
+        ...balance,
+        freeSecondsRemaining: free,
+        paidSecondsRemaining: paid,
+        freeSeconds: free,
+        paidSeconds: paid,
+      },
+      deductedSeconds: 0,
+      freeDeductedSeconds: 0,
+      paidDeductedSeconds: 0,
+      exhausted: total <= 0,
+    };
   }
 
   let remainingToDeduct = safeElapsed;
-  let free = Math.max(0, balance.freeSecondsRemaining);
-  let paid = Math.max(0, balance.paidSecondsRemaining);
-
   const fromFree = Math.min(free, remainingToDeduct);
   free -= fromFree;
   remainingToDeduct -= fromFree;
@@ -195,8 +281,12 @@ export function deductUsageSeconds(
       ...balance,
       freeSecondsRemaining: free,
       paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
     },
     deductedSeconds,
+    freeDeductedSeconds: fromFree,
+    paidDeductedSeconds: fromPaid,
     exhausted: totalLeft <= 0,
   };
 }

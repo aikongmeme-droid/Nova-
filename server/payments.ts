@@ -10,6 +10,8 @@ import {
 import {
   createPaymentOrder,
   creditPaidMinutesAtomic,
+  getAllPaymentOrdersForUser,
+  getMinuteLedger,
   getOrRefreshUserBalance,
   getPaymentOrder,
   updatePaymentOrderInvoiceUrl,
@@ -381,6 +383,17 @@ export async function processTelegramWebhookUpdate(
       paidStarsAmount: payment.total_amount,
       fallbackOrder,
     });
+    const creditedOrder = result.order || getPaymentOrder(resolvedOrderId) || undefined;
+    const balance = creditedOrder
+      ? getOrRefreshUserBalance(creditedOrder.userId, 0)
+      : undefined;
+    const payments = creditedOrder
+      ? getAllPaymentOrdersForUser(creditedOrder.userId, 300)
+      : undefined;
+    const minuteLedger = creditedOrder
+      ? getMinuteLedger(creditedOrder.userId, 500)
+      : undefined;
+
     return {
       handled: true,
       action: result.credited
@@ -388,6 +401,17 @@ export async function processTelegramWebhookUpdate(
         : result.alreadyProcessed
           ? 'duplicate_ignored'
           : result.reason,
+      ...(creditedOrder ? { order: creditedOrder } : {}),
+      ...(balance
+        ? {
+            balance,
+            freeSeconds: balance.freeSeconds,
+            paidSeconds: balance.paidSeconds,
+            lastFreeResetAt: balance.lastFreeResetAt,
+          }
+        : {}),
+      ...(payments ? { payments } : {}),
+      ...(minuteLedger ? { minuteLedger, balanceHistory: minuteLedger } : {}),
     };
   }
 
