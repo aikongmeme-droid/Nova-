@@ -165,7 +165,8 @@ Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId
           { role: 'system', content: sysPrompt },
           { role: 'user', content: userPrompt },
         ],
-        temperature: 0.7,
+        temperature: 0.65,
+        max_tokens: 260,
       }),
     },
     params.timeoutMs

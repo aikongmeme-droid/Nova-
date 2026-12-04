@@ -1326,4 +1326,101 @@ test('edgeApiHandler never shows raw JSON error and never deducts minutes when p
   }
 });
 
+test('edgeApiHandler aborts hung primary Gemini after tight timeout and switches immediately to fast Groq llama-3.1-8b-instant', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TEST_FAST_GROQ_BOT';
+  const tgUserId = 88990044;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'primary-key-hung',
+    GEMINI_PRIMARY_TIMEOUT_MS: 1500,
+    GROQ_API_KEY: 'groq-fast-key',
+  };
+
+  const originalFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  let groqModelSent = '';
+
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    seenUrls.push(urlStr);
+
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      return new Promise<Response>((_resolve, reject) => {
+        if (init?.signal) {
+          if (init.signal.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          init.signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        }
+      });
+    }
+
+    if (urlStr === 'https://api.groq.com/openai/v1/chat/completions') {
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string; max_tokens?: number };
+      groqModelSent = parsedBody.model || '';
+      assert.ok((parsedBody.max_tokens || 0) <= 300);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    transcript: 'Привет!',
+                    reply: 'Привет! Я здесь, давай поболтаем!',
+                    emotionId: 'warmwelcome',
+                    detectedLanguage: 'ru-RU',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    }
+
+    return Promise.resolve(new Response('{}', { status: 404 }));
+  }) as typeof fetch;
+
+  try {
+    const started = Date.now();
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          textInput: 'Привет!',
+          generateVoice: true,
+        }),
+      }),
+      env
+    );
+    const elapsedMs = Date.now() - started;
+
+    assert.equal(res!.status, 200);
+    const json = (await res!.json()) as { reply: string; audioBase64?: string };
+    assert.equal(json.reply, 'Привет! Я здесь, давай поболтаем!');
+    assert.equal(groqModelSent, 'llama-3.1-8b-instant');
+    // Confirm primary Gemini was attempted once, then immediate Groq, and slow Gemini TTS was skipped
+    assert.equal(seenUrls.filter((u) => u.includes('generativelanguage.googleapis.com')).length, 1);
+    assert.equal(seenUrls[seenUrls.length - 1], 'https://api.groq.com/openai/v1/chat/completions');
+    assert.equal(json.audioBase64, undefined);
+    assert.ok(elapsedMs < 2500);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 

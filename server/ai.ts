@@ -279,7 +279,7 @@ export async function runNovaChatTurn(params: {
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-      }. Greet them warmly in their national cultural spirit, clearly say your name is NOVA, continue by telling them how you can help (being a real friend, listening, giving advice, talking about anything, and checking/practicing any language like a native speaker), and ${
+      }. Greet them warmly in 2-3 crisp spoken sentences in their national cultural spirit, clearly say your name is NOVA, briefly tell them how you can help as a real friend, and ${
         knownName
           ? `welcome ${knownName} warmly by name.`
           : 'ask for their name so you can get to know them.'
@@ -342,6 +342,7 @@ export async function runNovaChatTurn(params: {
     },
   };
 
+  let usedChatProvider: 'gemini' | 'groq' = 'gemini';
   const chatAttempts = buildAiChatAttempts(process.env);
   const parsed = await executeOrderedAttempts(
     chatAttempts.map((attempt) => ({
@@ -364,6 +365,7 @@ export async function runNovaChatTurn(params: {
             attempt.label
           );
           const rawText = (response.text ?? '{}').trim();
+          usedChatProvider = 'gemini';
           return JSON.parse(rawText) as {
             userTranscript?: string;
             reply?: string;
@@ -394,6 +396,7 @@ export async function runNovaChatTurn(params: {
           recentMessages,
         });
 
+        usedChatProvider = 'groq';
         return {
           userTranscript: groqOut.transcript,
           reply: groqOut.reply,
@@ -583,7 +586,12 @@ export async function runNovaChatTurn(params: {
   let audioBase64: string | undefined;
   let audioMimeType: string | undefined;
 
-  if (params.generateVoice !== false && reply) {
+  const shouldAttemptGeminiTts =
+    params.generateVoice !== false &&
+    Boolean(reply) &&
+    (usedChatProvider === 'gemini' || Boolean(process.env.GEMINI_FALLBACK_API_KEY?.trim())) &&
+    Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY);
+  if (shouldAttemptGeminiTts) {
     try {
       const langSpec = getLanguageSpec(effectiveLang);
       const nativeHint = langSpec

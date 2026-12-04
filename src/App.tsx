@@ -1473,11 +1473,15 @@ export default function App() {
           const blob = new Blob(fallbackChunksRef.current, { type: resolvedMimeType });
           fallbackChunksRef.current = [];
           if (blob.size < 1200 || inFlightFallbackTurnRef.current) {
+            if (statusRef.current === 'thinking') {
+              syncStatus('listening');
+            }
             if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
               recordNextUtterance();
             }
             return;
           }
+          syncStatus('thinking');
           inFlightFallbackTurnRef.current = true;
           try {
             const b64 = await blobToBase64(blob);
@@ -1582,9 +1586,10 @@ export default function App() {
           } else if (isRecordingSpeech) {
             if (silenceStartedAt === 0) {
               silenceStartedAt = now;
-            } else if (now - silenceStartedAt > 1250) {
+            } else if (now - silenceStartedAt > 850) {
               isRecordingSpeech = false;
               silenceStartedAt = 0;
+              syncStatus('thinking');
               recorder.stop();
               return;
             }
@@ -1822,7 +1827,7 @@ export default function App() {
       ) {
         triggerFallback();
       }
-    }, 8500);
+    }, 2800);
 
     const startMicPcmStreaming = async () => {
       if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
@@ -2014,6 +2019,9 @@ export default function App() {
           if (valid) {
             silenceTrackerRef.current.onVoiceActivity();
             setSubtitleText(cleanText);
+            if (statusRef.current === 'listening') {
+              syncStatus('thinking');
+            }
           }
         } else if (msg.type === 'assistant_transcript' && msg.text) {
           setSubtitleText(msg.text);
@@ -2039,6 +2047,9 @@ export default function App() {
           }
           if (msg.personalityTraits) {
             setPersonalityTraits(msg.personalityTraits);
+          }
+          if (statusRef.current === 'thinking' && isActiveRef.current) {
+            syncStatus('listening');
           }
           void refreshHistoryFromServer();
         } else if (msg.type === 'balance' && msg.balance) {

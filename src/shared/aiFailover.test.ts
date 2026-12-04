@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_GROQ_CHAT_MODEL,
+  PRIMARY_GEMINI_TIMEOUT_MS,
+  PRIMARY_TTS_TIMEOUT_MS,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   formatFriendlyAiError,
@@ -8,8 +11,9 @@ import {
   isRetryableAiFailure,
   restoreFailedTurnSeconds,
 } from './aiFailover';
+import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts tries primary GEMINI_API_KEY + primary model first, then fallback key/models and Groq', () => {
+test('buildAiChatAttempts sets 2.8s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
     GEMINI_MODEL: 'gemini-3.5-flash-lite',
@@ -22,15 +26,32 @@ test('buildAiChatAttempts tries primary GEMINI_API_KEY + primary model first, th
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].apiKey, 'primary-gemini-key');
   assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.ok(attempts[0].timeoutMs >= 2500 && attempts[0].timeoutMs <= 3000);
 
-  assert.equal(attempts[1].provider, 'gemini');
-  assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
+  // Groq must be tried immediately next (zero extra pauses) using fast llama-3.1-8b-instant
+  assert.equal(attempts[1].provider, 'groq');
+  assert.equal(attempts[1].apiKey, 'fallback-groq-key');
+  assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
+  assert.equal(attempts[1].model, 'llama-3.1-8b-instant');
 
-  assert.equal(attempts[attempts.length - 1].provider, 'groq');
-  assert.equal(attempts[attempts.length - 1].apiKey, 'fallback-groq-key');
+  // Secondary Gemini fallback key still remains available after Groq
+  assert.ok(attempts.slice(2).some((a) => a.provider === 'gemini' && a.apiKey === 'fallback-gemini-key'));
 });
 
-test('buildAiTtsAttempts prioritizes primary key then fallback key and deduplicates models', () => {
+test('buildAiChatAttempts uses GEMINI_FALLBACK_API_KEY immediately after primary when GROQ_API_KEY is absent', () => {
+  const attempts = buildAiChatAttempts({
+    GEMINI_API_KEY: 'primary-gemini-key',
+    GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
+  });
+
+  assert.equal(attempts[0].provider, 'gemini');
+  assert.equal(attempts[0].apiKey, 'primary-gemini-key');
+  assert.equal(attempts[1].provider, 'gemini');
+  assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
+});
+
+test('buildAiTtsAttempts uses fast 2.8s primary timeout and prioritizes fallback key cleanly', () => {
   const attempts = buildAiTtsAttempts({
     GEMINI_API_KEY: 'pk',
     GEMINI_FALLBACK_API_KEY: 'fk',
@@ -38,7 +59,26 @@ test('buildAiTtsAttempts prioritizes primary key then fallback key and deduplica
 
   assert.equal(attempts[0].apiKey, 'pk');
   assert.equal(attempts[0].model, 'gemini-3.8-flash-lite-tts');
+  assert.equal(attempts[0].timeoutMs, PRIMARY_TTS_TIMEOUT_MS);
   assert.ok(attempts.some((a) => a.apiKey === 'fk'));
+});
+
+test('buildNovaSystemInstruction enforces 1-3 short spoken sentences for fast voice dialogue', () => {
+  const voicePrompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [],
+    isLiveVoice: false,
+  });
+  const livePrompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [],
+    isLiveVoice: true,
+  });
+
+  assert.ok(voicePrompt.includes('1 to 3 sentences'));
+  assert.ok(voicePrompt.includes('1–3 lively spoken sentences'));
+  assert.ok(livePrompt.includes('1 to 3 sentences'));
+  assert.ok(livePrompt.includes('1–3 short sentences'));
 });
 
 test('hasAnyAiProviderConfigured detects GEMINI_API_KEY, GEMINI_FALLBACK_API_KEY, or GROQ_API_KEY', () => {

@@ -79,6 +79,7 @@ export interface EdgeApiEnv {
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
   GEMINI_FALLBACK_TTS_MODEL?: string;
+  GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
@@ -1320,7 +1321,7 @@ async function callAiChatWithFallbackEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
-}): Promise<EdgeChatTurnOutput> {
+}): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq' }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-14);
   const memoriesList = params.memories || [];
@@ -1359,7 +1360,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-      }. Greet them warmly in their national cultural spirit, clearly introduce yourself as NOVA, explain how you can help as a true friend (talking about any topic in the world, supporting every problem or success, speaking any world language natively), and ${
+      }. Greet them warmly in 2-3 crisp spoken sentences in their national cultural spirit, clearly introduce yourself as NOVA, briefly share how you can help as a true friend, and ${
         knownName
           ? `welcome ${knownName} warmly by name.`
           : 'ask for their name so you can get to know them.'
@@ -1375,7 +1376,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     const hasNext = i < attempts.length - 1;
     try {
       if (attempt.provider === 'gemini') {
-        return await callSingleGeminiChatEdge({
+        const output = await callSingleGeminiChatEdge({
           apiKey: attempt.apiKey,
           model: attempt.model,
           timeoutMs: attempt.timeoutMs,
@@ -1385,9 +1386,10 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           audioBase64: params.audioBase64,
           lockedLanguage: params.lockedLanguage,
         });
+        return { output, usedProvider: 'gemini' };
       }
 
-      return await callGroqChatFallback({
+      const output = await callGroqChatFallback({
         apiKey: attempt.apiKey,
         model: attempt.model,
         whisperModel: attempt.whisperModel,
@@ -1403,6 +1405,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         archetypeId: params.archetypeId,
         recentMessages: params.recentMessages,
       });
+      return { output, usedProvider: 'groq' };
     } catch (err) {
       lastError = err;
       if (!hasNext || !isRetryableAiFailure(err)) {
@@ -2489,7 +2492,7 @@ export async function handleEdgeApiRequest(
         traits: body.personalityTraits || record.settings.personalityTraits,
       });
 
-      const ai = await callAiChatWithFallbackEdge({
+      const chatTurnResult = await callAiChatWithFallbackEdge({
         env,
         textInput: cleanText || undefined,
         audioBase64: body.audioBase64,
@@ -2502,6 +2505,7 @@ export async function handleEdgeApiRequest(
         archetypeId,
         recentMessages: priorHistory,
       });
+      const ai = chatTurnResult.output;
 
       const isAudioOnlyTurn = Boolean(body.audioBase64 && !cleanText);
       const userMsgText = (cleanText || ai.transcript || '').trim();
@@ -2609,8 +2613,13 @@ export async function handleEdgeApiRequest(
       const canSpeakVoice =
         Boolean(body.generateVoice) &&
         formatBalanceWithTotal(record.balance).totalSecondsRemaining > 0;
+      const shouldAttemptGeminiTts =
+        canSpeakVoice &&
+        Boolean(ai.reply) &&
+        (chatTurnResult.usedProvider === 'gemini' || Boolean(env.GEMINI_FALLBACK_API_KEY?.trim())) &&
+        Boolean(env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY);
       let audioBase64: string | undefined;
-      if (canSpeakVoice && ai.reply && (env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY)) {
+      if (shouldAttemptGeminiTts) {
         audioBase64 =
           (await callGeminiTtsEdge({
             env,

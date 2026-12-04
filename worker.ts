@@ -14,6 +14,7 @@ export interface Env {
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
   GEMINI_FALLBACK_TTS_MODEL?: string;
+  GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;

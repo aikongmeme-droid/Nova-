@@ -70,6 +70,29 @@ export function MicController({
         </div>
       )}
 
+      {/* Neat waiting animation & Thinking... status while NOVA processes the user's speech */}
+      {!initMeta.isInitializing && status === 'thinking' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-thinking-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/70 backdrop-blur-xl border border-amber-300/35 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-amber-100"
+        >
+          <span
+            aria-hidden="true"
+            className="w-3.5 h-3.5 rounded-full border-2 border-amber-300/30 border-t-amber-300 animate-spin shrink-0"
+          />
+          <span className="font-semibold tracking-wide text-amber-200">
+            Thinking...
+          </span>
+          <span className="inline-flex items-center gap-1" aria-hidden="true">
+            <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:0ms]" />
+            <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:140ms]" />
+            <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:280ms]" />
+          </span>
+        </div>
+      )}
+
       {/* Single large primary microphone button */}
       <div className="pointer-events-auto relative flex items-center justify-center">
         {/* Expanding luminous ring while active */}

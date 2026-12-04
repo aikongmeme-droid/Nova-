@@ -52,6 +52,7 @@ export default async function handler(
       GEMINI_FALLBACK_MODEL: process.env.GEMINI_FALLBACK_MODEL,
       GEMINI_TTS_MODEL: process.env.GEMINI_TTS_MODEL,
       GEMINI_FALLBACK_TTS_MODEL: process.env.GEMINI_FALLBACK_TTS_MODEL,
+      GEMINI_PRIMARY_TIMEOUT_MS: process.env.GEMINI_PRIMARY_TIMEOUT_MS,
       GROQ_API_KEY: process.env.GROQ_API_KEY,
       GROQ_MODEL: process.env.GROQ_MODEL,
       GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL,
