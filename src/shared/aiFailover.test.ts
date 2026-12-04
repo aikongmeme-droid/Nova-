@@ -13,7 +13,7 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts sets 2.8s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
+test('buildAiChatAttempts sets 5s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
     GEMINI_MODEL: 'gemini-3.5-flash-lite',
@@ -27,7 +27,7 @@ test('buildAiChatAttempts sets 2.8s timeout on primary Gemini and switches immed
   assert.equal(attempts[0].apiKey, 'primary-gemini-key');
   assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
-  assert.ok(attempts[0].timeoutMs >= 2500 && attempts[0].timeoutMs <= 3000);
+  assert.equal(attempts[0].timeoutMs, 5000);
 
   // Groq must be tried immediately next (zero extra pauses) using fast llama-3.1-8b-instant
   assert.equal(attempts[1].provider, 'groq');
@@ -63,7 +63,7 @@ test('buildAiTtsAttempts uses fast 2.8s primary timeout and prioritizes fallback
   assert.ok(attempts.some((a) => a.apiKey === 'fk'));
 });
 
-test('buildNovaSystemInstruction enforces 1-3 short spoken sentences for fast voice dialogue', () => {
+test('buildNovaSystemInstruction enforces 1-2 short spoken sentences for fast voice dialogue', () => {
   const voicePrompt = buildNovaSystemInstruction({
     memories: [],
     recentMessages: [],
@@ -75,10 +75,10 @@ test('buildNovaSystemInstruction enforces 1-3 short spoken sentences for fast vo
     isLiveVoice: true,
   });
 
-  assert.ok(voicePrompt.includes('1 to 3 sentences'));
-  assert.ok(voicePrompt.includes('1–3 lively spoken sentences'));
-  assert.ok(livePrompt.includes('1 to 3 sentences'));
-  assert.ok(livePrompt.includes('1–3 short sentences'));
+  assert.ok(voicePrompt.includes('1 to 2 sentences'));
+  assert.ok(voicePrompt.includes('1–2 lively spoken sentences'));
+  assert.ok(livePrompt.includes('1 to 2 sentences'));
+  assert.ok(livePrompt.includes('1–2 short sentences'));
 });
 
 test('hasAnyAiProviderConfigured detects GEMINI_API_KEY, GEMINI_FALLBACK_API_KEY, or GROQ_API_KEY', () => {

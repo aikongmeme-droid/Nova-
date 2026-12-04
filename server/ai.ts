@@ -352,13 +352,18 @@ export async function runNovaChatTurn(params: {
           const client = getAiClient(attempt.apiKey);
           const needsThinking =
             attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.');
+          const isGemini25 = attempt.model.startsWith('gemini-2.5-');
           const response = await withTimeout(
             client.models.generateContent({
               model: attempt.model,
               contents: { parts },
               config: {
                 ...chatConfig,
-                ...(needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+                ...(needsThinking
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : isGemini25
+                    ? { thinkingConfig: { thinkingBudget: 0 } }
+                    : {}),
               },
             }),
             attempt.timeoutMs,

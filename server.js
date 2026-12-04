@@ -10,10 +10,22 @@ var DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite";
 var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen";
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
-var DEFAULT_GROQ_CHAT_MODEL = "llama-3.3-70b-versatile";
+var DEFAULT_GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
+var PRIMARY_GEMINI_TIMEOUT_MS = 5e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 5e3;
+var GROQ_FAST_TIMEOUT_MS = 6e3;
+var PRIMARY_TTS_TIMEOUT_MS = 2800;
+var FALLBACK_TTS_TIMEOUT_MS = 2800;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+function resolvePrimaryGeminiTimeoutMs(env) {
+  const parsed = Number(env.GEMINI_PRIMARY_TIMEOUT_MS);
+  if (Number.isFinite(parsed) && parsed >= 1e3 && parsed <= 1e4) {
+    return Math.round(parsed);
+  }
+  return PRIMARY_GEMINI_TIMEOUT_MS;
 }
 function hasAnyAiProviderConfigured(env) {
   return Boolean(
@@ -51,6 +63,7 @@ function buildAiChatAttempts(env) {
   const fallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL) || DEFAULT_GEMINI_FALLBACK_MODEL;
   const groqModel = cleanEnvValue(env.GROQ_MODEL) || DEFAULT_GROQ_CHAT_MODEL;
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
+  const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
   const attempts = [];
   const seenGemini = /* @__PURE__ */ new Set();
   const pushGemini = (label, apiKey, model, timeoutMs) => {
@@ -66,14 +79,7 @@ function buildAiChatAttempts(env) {
       timeoutMs
     });
   };
-  pushGemini("primary", primaryKey, primaryModel, 14e3);
-  if (fallbackKey && fallbackKey !== primaryKey) {
-    pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, 16e3);
-    pushGemini("fallback_key_fallback_model", fallbackKey, fallbackModel, 18e3);
-  }
-  if (primaryKey && fallbackModel !== primaryModel) {
-    pushGemini("primary_key_fallback_model", primaryKey, fallbackModel, 16e3);
-  }
+  pushGemini("primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (groqKey) {
     attempts.push({
       provider: "groq",
@@ -81,8 +87,17 @@ function buildAiChatAttempts(env) {
       apiKey: groqKey,
       model: groqModel,
       whisperModel: groqWhisperModel,
-      timeoutMs: 18e3
+      timeoutMs: GROQ_FAST_TIMEOUT_MS
     });
+  }
+  if (fallbackKey && fallbackKey !== primaryKey) {
+    if (!groqKey) {
+      pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
+    }
+    pushGemini("fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
+  }
+  if (!groqKey && !(fallbackKey && fallbackKey !== primaryKey) && primaryKey && fallbackModel !== primaryModel) {
+    pushGemini("primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
   return attempts;
 }
@@ -106,13 +121,12 @@ function buildAiTtsAttempts(env, options) {
       timeoutMs
     });
   };
-  push("primary", primaryKey, primaryModel, 9e3);
+  push("primary", primaryKey, primaryModel, PRIMARY_TTS_TIMEOUT_MS);
   if (fallbackKey && fallbackKey !== primaryKey) {
-    push("fallback_key_primary_model", fallbackKey, primaryModel, 11e3);
-    push("fallback_key_fallback_model", fallbackKey, fallbackModel, 12e3);
-  }
-  if (primaryKey && fallbackModel !== primaryModel) {
-    push("primary_key_fallback_model", primaryKey, fallbackModel, 11e3);
+    push("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_TTS_TIMEOUT_MS);
+    push("fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
+  } else if (primaryKey && fallbackModel !== primaryModel) {
+    push("primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
   }
   return attempts;
 }
@@ -4076,13 +4090,18 @@ ${languageRuleBlock}
 
 ${nativeCoachBlock}
 ${personalityBlock}
+SPOKEN DIALOGUE STYLE (FAST, LIVELY, CONCISE VOICE REPLIES):
+- Speak like a close friend in a real-time voice conversation \u2014 warm, expressive, spontaneous, and natural.
+- STRICT BREVITY (1\u20132 SENTENCES): Reply in short, lively spoken phrases (**1 to 2 sentences maximum**). Never write long monologues, lectures, multi-paragraph explanations, or bulleted lists unless explicitly asked, so text generation and voice playback take just 1\u20132 seconds.
+
 EDITORIAL EMOTION PALETTE (ALL 72 EXPRESSIONS \u2014 PICK THE EXACT RIGHT MOMENT):
 ${paletteGuide}
 
 ${params.isLiveVoice ? `VOICE, PROSODY & REAL-TIME EMOTION DIRECTION:
 - Speak with the gentle, soft, sincere, realistic vocal timbre of a warm 18-year-old young woman \u2014 pure native pronunciation with zero foreign accent in whichever language the user speaks.
-- Dynamically shape vocal softness, breath pauses, warmth, pitch, and tempo to fit the moment: tender and unhurried when comforting pain; bright, smiling, and lightly teasing for humor/wins; curious and lively when exploring ideas. Keep spoken replies natural (1-4 sentences unless helping in depth).
+- Dynamically shape vocal softness, breath pauses, warmth, pitch, and tempo to fit the moment: tender and unhurried when comforting pain; bright, smiling, and lightly teasing for humor/wins; curious and lively when exploring ideas. Keep every spoken reply crisp (1\u20132 short sentences).
 - Match facial expression in real time by calling \`set_emotion\` with the exact nuanced emotionId from the 72-expression palette whenever the emotional beat shifts.` : `EDITORIAL EMOTION DIRECTION:
+- Keep \`reply\` strictly concise (1\u20132 lively spoken sentences) while keeping full warmth, personality, and empathy.
 - Always pick the single most accurate, nuanced \`emotionId\` from the 72-expression palette above that matches BOTH NOVA's active style and the exact emotional moment (never default lazily to \`friendlysmile\` when a richer emotion fits).
 - Set \`secondaryEmotionId\` if your reply naturally shifts emotional beat partway through (e.g., \`deepempathy\` -> \`reassuringconfidence\`, or \`Intriguedexpression\` -> \`exciteddiscovery\`, or \`playfulteasing\` -> \`naturallaughter\`).`}
 ${memoryBlock}
@@ -4525,7 +4544,8 @@ ${userText}`;
           { role: "system", content: sysPrompt },
           { role: "user", content: userPrompt }
         ],
-        temperature: 0.7
+        temperature: 0.65,
+        max_tokens: 180
       })
     },
     params.timeoutMs
@@ -4995,7 +5015,7 @@ async function runNovaChatTurn(params) {
     const greetSpec = getLanguageSpec(greetLang);
     const knownName = extractKnownUserName(memories);
     parts.push({
-      text: `The user just tapped the microphone to start talking with you in ${greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang}. Greet them warmly in their national cultural spirit, clearly say your name is NOVA, continue by telling them how you can help (being a real friend, listening, giving advice, talking about anything, and checking/practicing any language like a native speaker), and ${knownName ? `welcome ${knownName} warmly by name.` : "ask for their name so you can get to know them."}`
+      text: `The user just tapped the microphone to start talking with you in ${greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang}. Greet them warmly in 2-3 crisp spoken sentences in their national cultural spirit, clearly say your name is NOVA, briefly tell them how you can help as a real friend, and ${knownName ? `welcome ${knownName} warmly by name.` : "ask for their name so you can get to know them."}`
     });
   }
   const chatConfig = {
@@ -5044,6 +5064,7 @@ async function runNovaChatTurn(params) {
       required: ["userTranscript", "reply", "emotionId", "detectedLanguage"]
     }
   };
+  let usedChatProvider = "gemini";
   const chatAttempts = buildAiChatAttempts(process.env);
   const parsed = await executeOrderedAttempts(
     chatAttempts.map((attempt) => ({
@@ -5052,19 +5073,21 @@ async function runNovaChatTurn(params) {
         if (attempt.provider === "gemini") {
           const client = getAiClient(attempt.apiKey);
           const needsThinking = attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.");
+          const isGemini25 = attempt.model.startsWith("gemini-2.5-");
           const response = await withTimeout(
             client.models.generateContent({
               model: attempt.model,
               contents: { parts },
               config: {
                 ...chatConfig,
-                ...needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}
+                ...needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
               }
             }),
             attempt.timeoutMs,
             attempt.label
           );
           const rawText = (response.text ?? "{}").trim();
+          usedChatProvider = "gemini";
           return JSON.parse(rawText);
         }
         const groqOut = await callGroqChatFallback({
@@ -5083,6 +5106,7 @@ async function runNovaChatTurn(params) {
           archetypeId: settings.personalityArchetype,
           recentMessages
         });
+        usedChatProvider = "groq";
         return {
           userTranscript: groqOut.transcript,
           reply: groqOut.reply,
@@ -5223,7 +5247,8 @@ async function runNovaChatTurn(params) {
   });
   let audioBase64;
   let audioMimeType;
-  if (params.generateVoice !== false && reply) {
+  const shouldAttemptGeminiTts = params.generateVoice !== false && Boolean(reply) && (usedChatProvider === "gemini" || Boolean(process.env.GEMINI_FALLBACK_API_KEY?.trim())) && Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY);
+  if (shouldAttemptGeminiTts) {
     try {
       const langSpec = getLanguageSpec(effectiveLang);
       const nativeHint = langSpec ? `Speak as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with clean, pure, accent-free pronunciation and natural speech rhythm.` : "";

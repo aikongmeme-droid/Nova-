@@ -1239,7 +1239,9 @@ async function callSingleGeminiChatEdge(params: {
           },
           ...(params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
             ? { thinkingConfig: { thinkingLevel: 'LOW' } }
-            : {}),
+            : params.model.startsWith('gemini-2.5-')
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : {}),
         },
       }),
     },

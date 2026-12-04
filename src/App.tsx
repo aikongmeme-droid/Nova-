@@ -18,10 +18,7 @@ import {
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
-import {
-  formatFriendlyAiError,
-  restoreFailedTurnSeconds,
-} from './shared/aiFailover';
+import { restoreFailedTurnSeconds } from './shared/aiFailover';
 import { resolveMessagePlaybackLanguage } from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -155,7 +152,6 @@ export default function App() {
   const [adaptedStyle, setAdaptedStyle] = useState<string>('Natural Blend');
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [subtitleText, setSubtitleText] = useState<string>('');
-  const [errorBanner, setErrorBanner] = useState<string>('');
 
   const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
   const [autoCheckoutPackageId, setAutoCheckoutPackageId] = useState<StarPackageId | null>(null);
@@ -764,8 +760,6 @@ export default function App() {
         if (cachedLocal.minuteLedger.length > 0) setMinuteLedger(cachedLocal.minuteLedger);
         setMemoryEnabled(Boolean(cachedLocal.settings.memoryEnabled));
         setSubtitlesEnabled(Boolean(cachedLocal.settings.subtitlesEnabled));
-      } else {
-        setErrorBanner('Unable to reach NOVA server. Please check your internet connection.');
       }
       stateHydratedRef.current = true;
       setBalanceLoaded(true);
@@ -1112,15 +1106,14 @@ export default function App() {
               elapsedSeconds: payload.elapsedSeconds,
             }),
           });
-        } catch (err) {
+        } catch {
           refundFailedHeldTurnSeconds();
-          if (isActiveRef.current) {
-            syncStatus('listening');
-          } else {
-            syncStatus('idle');
+          if (payload.fromVoiceSession) {
+            stopAllAudioPipeline();
           }
+          syncStatus('idle');
           applyEmotionState('friendlysmile');
-          throw new Error(formatFriendlyAiError(err));
+          return;
         }
 
         const rawResponseText = await res.text().catch(() => '');
@@ -1139,17 +1132,12 @@ export default function App() {
 
         if (!res.ok) {
           refundFailedHeldTurnSeconds();
-          if (isActiveRef.current) {
-            syncStatus('listening');
-          } else {
-            syncStatus('idle');
+          if (payload.fromVoiceSession) {
+            stopAllAudioPipeline();
           }
+          syncStatus('idle');
           applyEmotionState('friendlysmile');
-          const rawErr =
-            typeof data.error === 'string' && data.error.trim()
-              ? data.error
-              : `HTTP ${res.status} ${rawResponseText.slice(0, 120)}`;
-          throw new Error(formatFriendlyAiError(rawErr));
+          return;
         }
 
         if (data.ignored) {
@@ -1349,10 +1337,9 @@ export default function App() {
         hasGreetedRef.current = true;
         try {
           await runTurnRequest({ fromVoiceSession: true });
-        } catch (err) {
-          setErrorBanner(
-            formatFriendlyAiError(err) || 'NOVA could not start greeting'
-          );
+        } catch {
+          stopAllAudioPipeline();
+          syncStatus('idle');
         }
       } else {
         applyEmotionState('activelistening');
@@ -1362,9 +1349,7 @@ export default function App() {
 
       if (typeof MediaRecorder === 'undefined') {
         stopAllAudioPipeline();
-        setErrorBanner(
-          'Voice recording is not supported in this browser. You can type in History & Memory.'
-        );
+        syncStatus('idle');
         return;
       }
 
@@ -1490,12 +1475,10 @@ export default function App() {
               audioMimeType: resolvedMimeType,
               fromVoiceSession: true,
             });
-          } catch (err) {
+          } catch {
             if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-              const msg = err instanceof Error ? err.message : '';
-              if (msg && !/abort|cancel/i.test(msg)) {
-                setErrorBanner(formatFriendlyAiError(err));
-              }
+              stopAllAudioPipeline();
+              syncStatus('idle');
             }
           } finally {
             inFlightFallbackTurnRef.current = false;
@@ -1527,7 +1510,7 @@ export default function App() {
             recorder.start();
           } catch {
             stopAllAudioPipeline();
-            setErrorBanner('Unable to start microphone recording on this device.');
+            syncStatus('idle');
             return;
           }
         }
@@ -1613,7 +1596,6 @@ export default function App() {
     if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
       syncStatus('idle');
-      setErrorBanner('Your 30 free minutes have ended. Complete a Stars payment to unlock the microphone.');
       setAutoCheckoutPackageId(null);
       setStarsModalOpen(true);
       return;
@@ -1624,9 +1606,7 @@ export default function App() {
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== 'function'
     ) {
-      setErrorBanner(
-        'Microphone capture requires a secure HTTPS context or supported browser.'
-      );
+      syncStatus('idle');
       return;
     }
 
@@ -1648,7 +1628,6 @@ export default function App() {
     isActiveRef.current = true;
     usingFallbackRef.current = false;
     silenceTrackerRef.current.reset();
-    setErrorBanner('');
     syncStatus('connecting');
     setVoiceInitPhase('requesting_mic');
     applyEmotionState('warmwelcome');
@@ -1699,25 +1678,11 @@ export default function App() {
           throw constraintErr;
         }
       }
-    } catch (err) {
+    } catch {
       if (voiceSessionSeqRef.current !== mySeq) return;
       isActiveRef.current = false;
       syncStatus('idle');
       setVoiceInitPhase('idle');
-      const errName = err instanceof DOMException ? err.name : '';
-      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-        setErrorBanner(
-          'No microphone device was found. Connect a microphone or open History & Memory.'
-        );
-      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
-        setErrorBanner(
-          'Microphone is currently busy in another app. Close other audio apps and tap Mic again.'
-        );
-      } else {
-        setErrorBanner(
-          'Microphone permission was denied. Please allow microphone access in your browser.'
-        );
-      }
       return;
     }
 
@@ -1738,7 +1703,6 @@ export default function App() {
       isActiveRef.current = false;
       syncStatus('idle');
       setVoiceInitPhase('idle');
-      setErrorBanner('No audio input track was captured from the microphone.');
       return;
     }
 
@@ -1747,7 +1711,7 @@ export default function App() {
     const handleTrackEnded = () => {
       if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
       stopAllAudioPipeline();
-      setErrorBanner('Microphone was disconnected. Tap Mic to reconnect.');
+      syncStatus('idle');
     };
     for (const track of audioTracks) {
       track.addEventListener('ended', handleTrackEnded);
@@ -2069,11 +2033,8 @@ export default function App() {
           if (msg.fallbackRecommended) {
             triggerFallback();
           } else if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
-            setErrorBanner(
-              msg.message
-                ? formatFriendlyAiError(msg.message)
-                : 'Voice connection hiccup. Please tap Mic to retry.'
-            );
+            stopAllAudioPipeline();
+            syncStatus('idle');
           }
         }
       } catch {
@@ -2088,7 +2049,7 @@ export default function App() {
     ws.onclose = (closeEvent) => {
       if (closeEvent.code === 4401) {
         stopAllAudioPipeline();
-        setErrorBanner('Voice session authentication expired. Please tap Mic to reconnect.');
+        syncStatus('idle');
         return;
       }
       if (
@@ -2115,7 +2076,6 @@ export default function App() {
     } else if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
       syncStatus('idle');
-      setErrorBanner('Your 30 free minutes have ended. Complete a Stars payment to unlock the microphone.');
       setAutoCheckoutPackageId(null);
       setStarsModalOpen(true);
     } else if (
@@ -2162,7 +2122,6 @@ export default function App() {
       if (!res.ok) throw new Error('Failed to save setting');
     } catch {
       setMemoryEnabled(previous);
-      setErrorBanner('Unable to update memory setting. Please try again.');
     }
   };
 
@@ -2187,7 +2146,6 @@ export default function App() {
       if (!res.ok) throw new Error('Failed to save setting');
     } catch {
       setSubtitlesEnabled(previous);
-      setErrorBanner('Unable to update live captions setting. Please try again.');
     }
   };
 
@@ -2229,7 +2187,6 @@ export default function App() {
     } catch {
       personalityArchetypeRef.current = previous;
       setPersonalityArchetype(previous);
-      setErrorBanner('Unable to update NOVA style. Please try again.');
     }
   };
 
@@ -2258,7 +2215,6 @@ export default function App() {
       }
     } catch {
       setPersonalityTraits(previousTraits);
-      setErrorBanner('Unable to reset learned style. Please try again.');
     }
   };
 
@@ -2295,7 +2251,7 @@ export default function App() {
       setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
       speechSyncRef.current.setLanguage('');
     } catch {
-      setErrorBanner('Unable to delete history. Please try again.');
+      // ignore delete failure silently
     }
   };
 
@@ -2307,7 +2263,6 @@ export default function App() {
     if (!ok) return;
 
     setSendingText(true);
-    setErrorBanner('');
     playerRef.current?.unlock();
     try {
       await runTurnRequest({
@@ -2315,8 +2270,8 @@ export default function App() {
         elapsedSeconds: 0,
         awaitPlayback: false,
       });
-    } catch (err) {
-      setErrorBanner(formatFriendlyAiError(err));
+    } catch {
+      // silent standby recovery without UI error banners
     } finally {
       setSendingText(false);
     }
@@ -2480,7 +2435,6 @@ export default function App() {
     ) => {
       balanceRef.current = nextBalance;
       setBalance(nextBalance);
-      setErrorBanner('');
       if (Array.isArray(nextHistory)) {
         historyRef.current = nextHistory;
         setHistory(nextHistory);
@@ -2548,24 +2502,6 @@ export default function App() {
           void refreshHistoryFromServer();
         }}
       />
-
-      {/* Transient error notification */}
-      {errorBanner && (
-        <div
-          role="alert"
-          className="fixed top-20 inset-x-4 z-[60] mx-auto max-w-md rounded-2xl bg-rose-950/90 border border-rose-400/35 px-4 py-3 text-xs sm:text-sm text-rose-100 backdrop-blur-xl shadow-xl flex items-center justify-between gap-3"
-        >
-          <span>{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner('')}
-            aria-label="Dismiss error message"
-            className="text-rose-200 hover:text-white font-semibold shrink-0 cursor-pointer px-2 py-1"
-          >
-            OK
-          </button>
-        </div>
-      )}
 
       {/* Voice Mode: Bottom center large glowing microphone button (only while minutes remain) */}
       {!timeExhausted && (
