@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAiChatAttempts,
+  buildAiTtsAttempts,
+  formatFriendlyAiError,
+  hasAnyAiProviderConfigured,
+  isRetryableAiFailure,
+  restoreFailedTurnSeconds,
+} from './aiFailover';
+
+test('buildAiChatAttempts tries primary GEMINI_API_KEY + primary model first, then fallback key/models and Groq', () => {
+  const attempts = buildAiChatAttempts({
+    GEMINI_API_KEY: 'primary-gemini-key',
+    GEMINI_MODEL: 'gemini-3.5-flash-lite',
+    GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
+    GEMINI_FALLBACK_MODEL: 'gemini-4-hydrogen',
+    GROQ_API_KEY: 'fallback-groq-key',
+  });
+
+  assert.equal(attempts[0].provider, 'gemini');
+  assert.equal(attempts[0].label, 'primary');
+  assert.equal(attempts[0].apiKey, 'primary-gemini-key');
+  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+
+  assert.equal(attempts[1].provider, 'gemini');
+  assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
+
+  assert.equal(attempts[attempts.length - 1].provider, 'groq');
+  assert.equal(attempts[attempts.length - 1].apiKey, 'fallback-groq-key');
+});
+
+test('buildAiTtsAttempts prioritizes primary key then fallback key and deduplicates models', () => {
+  const attempts = buildAiTtsAttempts({
+    GEMINI_API_KEY: 'pk',
+    GEMINI_FALLBACK_API_KEY: 'fk',
+  });
+
+  assert.equal(attempts[0].apiKey, 'pk');
+  assert.equal(attempts[0].model, 'gemini-3.8-flash-lite-tts');
+  assert.ok(attempts.some((a) => a.apiKey === 'fk'));
+});
+
+test('hasAnyAiProviderConfigured detects GEMINI_API_KEY, GEMINI_FALLBACK_API_KEY, or GROQ_API_KEY', () => {
+  assert.equal(hasAnyAiProviderConfigured({}), false);
+  assert.equal(hasAnyAiProviderConfigured({ GEMINI_FALLBACK_API_KEY: 'fk' }), true);
+  assert.equal(hasAnyAiProviderConfigured({ GROQ_API_KEY: 'gk' }), true);
+});
+
+test('isRetryableAiFailure identifies 503, 429, 504, timeouts, and unavailable upstream states', () => {
+  assert.equal(isRetryableAiFailure(503), true);
+  assert.equal(isRetryableAiFailure(429), true);
+  assert.equal(isRetryableAiFailure(504), true);
+  assert.equal(isRetryableAiFailure(400), false);
+  assert.equal(
+    isRetryableAiFailure(new Error('Gemini API error 503: {"error":{"code":503,"status":"UNAVAILABLE"}}')),
+    true
+  );
+  assert.equal(
+    isRetryableAiFailure(new Error('Gemini API error 429: RESOURCE_EXHAUSTED quota exceeded')),
+    true
+  );
+  assert.equal(isRetryableAiFailure(new Error('AI_TIMEOUT: Upstream request exceeded 14000ms')), true);
+  assert.equal(isRetryableAiFailure(new Error('Invalid JSON argument (400)')), false);
+});
+
+test('formatFriendlyAiError strips raw JSON payloads, stack traces, and upstream URLs', () => {
+  const raw503 =
+    'Gemini API error 503: {\n  "error": {\n    "code": 503,\n    "message": "The model is overloaded",\n    "status": "UNAVAILABLE"\n  }\n}';
+  const friendly503 = formatFriendlyAiError(new Error(raw503));
+  assert.ok(!friendly503.includes('{'));
+  assert.ok(!friendly503.includes('}'));
+  assert.ok(!friendly503.includes('"error"'));
+  assert.ok(friendly503.includes('minutes were not deducted'));
+
+  const raw429 = '{"error":{"code":429,"message":"Quota exceeded for quota metric"}}';
+  const friendly429 = formatFriendlyAiError(new Error(raw429));
+  assert.ok(!friendly429.includes('{'));
+  assert.ok(friendly429.includes('high demand'));
+
+  const htmlGateway = 'HTTP 502 <!DOCTYPE html><html><body>Bad Gateway</body></html>';
+  const friendly502 = formatFriendlyAiError(htmlGateway);
+  assert.ok(!friendly502.includes('<html'));
+  assert.ok(!friendly502.includes('{'));
+});
+
+test('restoreFailedTurnSeconds accurately refunds free and paid seconds back up to pre-turn snapshot', () => {
+  const snapshot = {
+    freeSecondsRemaining: 3,
+    paidSecondsRemaining: 100,
+    totalSecondsRemaining: 103,
+  };
+  const duringTurn = {
+    freeSecondsRemaining: 0,
+    paidSecondsRemaining: 98,
+    totalSecondsRemaining: 98,
+  };
+  const restored = restoreFailedTurnSeconds(duringTurn, 5, snapshot);
+  assert.equal(restored.freeSecondsRemaining, 3);
+  assert.equal(restored.paidSecondsRemaining, 100);
+  assert.equal(restored.totalSecondsRemaining, 103);
+});

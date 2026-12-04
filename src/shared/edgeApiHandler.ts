@@ -51,6 +51,18 @@ import {
   toCanonicalUserId,
   verifyInvoicePayloadSignature,
 } from './telegramStars';
+import {
+  DEFAULT_GEMINI_CHAT_MODEL,
+  DEFAULT_GEMINI_TTS_MODEL,
+  buildAiChatAttempts,
+  buildAiTtsAttempts,
+  fetchWithTimeout,
+  formatFriendlyAiError,
+  hasAnyAiProviderConfigured,
+  isRetryableAiFailure,
+  isRetryableAiStatus,
+} from './aiFailover';
+import { callGroqChatFallback, type EdgeChatTurnOutput } from './groqFallback';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 
@@ -62,8 +74,14 @@ export interface EdgeKvNamespace {
 
 export interface EdgeApiEnv {
   GEMINI_API_KEY?: string;
+  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
+  GEMINI_FALLBACK_TTS_MODEL?: string;
+  GROQ_API_KEY?: string;
+  GROQ_MODEL?: string;
+  GROQ_WHISPER_MODEL?: string;
   SESSION_SECRET?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELE_BOT_TOKEN?: string;
@@ -77,10 +95,8 @@ export interface EdgeApiEnv {
   runtimeName?: string;
 }
 
-const DEFAULT_CHAT_MODEL = 'gemini-3.5-flash-lite';
-const FALLBACK_CHAT_MODEL = 'gemini-4-hydrogen';
-const DEFAULT_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-const FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
+const DEFAULT_CHAT_MODEL = DEFAULT_GEMINI_CHAT_MODEL;
+const DEFAULT_TTS_MODEL = DEFAULT_GEMINI_TTS_MODEL;
 
 const MAX_HISTORY_ITEMS = 1500;
 const MAX_MINUTE_LEDGER_ITEMS = 500;
@@ -1086,62 +1102,81 @@ async function creditEdgeOrderAtomic(params: {
 }
 
 async function callGeminiTtsEdge(params: {
-  apiKey: string;
-  model: string;
+  env: EdgeApiEnv;
   text: string;
   language: string;
   styleDirective: string;
   voiceName?: 'Kore' | 'Zephyr' | 'Aoede' | 'Leda';
 }): Promise<string> {
-  const candidateModels = Array.from(new Set([params.model, FALLBACK_TTS_MODEL]));
-  let res: Response | null = null;
-  for (const candidate of candidateModels) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      candidate
-    )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const attempts = buildAiTtsAttempts(params.env, {
+    defaultPrimaryModel: DEFAULT_TTS_MODEL,
+  });
+  if (attempts.length === 0) return '';
 
-    const langSpec = getLanguageSpec(params.language);
-    const nativeHint = langSpec
-      ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with clean, pure, accent-free pronunciation and natural speech rhythm.`
-      : `Speak natively in ${params.language} with natural pronunciation and cadence.`;
+  const langSpec = getLanguageSpec(params.language);
+  const nativeHint = langSpec
+    ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with clean, pure, accent-free pronunciation and natural speech rhythm.`
+    : `Speak natively in ${params.language} with natural pronunciation and cadence.`;
 
-    const attemptRes = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
-        contents: [
+  const requestBody = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
           {
-            role: 'user',
-            parts: [
-              {
-                text: params.text,
-                speechMetadata: {
-                  style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
+            text: params.text,
+            speechMetadata: {
+              style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
             },
           },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
         },
-      }),
-    });
+      },
+    },
+  });
 
-    if (attemptRes.ok) {
-      res = attemptRes;
-      break;
-    }
-    if (attemptRes.status !== 429 && attemptRes.status !== 503 && attemptRes.status !== 504) {
-      return '';
+  let res: Response | null = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      attempt.model
+    )}:generateContent?key=${encodeURIComponent(attempt.apiKey)}`;
+
+    try {
+      const attemptRes = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: requestBody,
+        },
+        attempt.timeoutMs
+      );
+
+      if (attemptRes.ok) {
+        res = attemptRes;
+        break;
+      }
+
+      const hasMore = i < attempts.length - 1;
+      if (!hasMore || !isRetryableAiStatus(attemptRes.status)) {
+        return '';
+      }
+    } catch (err) {
+      const hasMore = i < attempts.length - 1;
+      if (!hasMore || !isRetryableAiFailure(err)) {
+        return '';
+      }
     }
   }
 
@@ -1159,9 +1194,122 @@ async function callGeminiTtsEdge(params: {
   return isAlreadyWav ? audioB64 : pcm16ToWavBase64(audioB64, 24000);
 }
 
-async function callGeminiChatEdge(params: {
+async function callSingleGeminiChatEdge(params: {
   apiKey: string;
   model: string;
+  timeoutMs: number;
+  sysPrompt: string;
+  parts: Array<Record<string, unknown>>;
+  textInput?: string;
+  audioBase64?: string;
+  lockedLanguage?: string | null;
+}): Promise<EdgeChatTurnOutput> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    params.model
+  )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: params.sysPrompt }] },
+        contents: [{ role: 'user', parts: params.parts }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              transcript: { type: 'STRING' },
+              reply: { type: 'STRING' },
+              emotionId: { type: 'STRING' },
+              secondaryEmotionId: { type: 'STRING' },
+              detectedLanguage: { type: 'STRING' },
+              explicitLanguageSwitch: { type: 'STRING' },
+              requestedArchetype: { type: 'STRING' },
+              memoryFact: { type: 'STRING' },
+              userMood: { type: 'STRING' },
+            },
+            required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
+          },
+          ...(params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
+            ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+            : {}),
+        },
+      }),
+    },
+    params.timeoutMs
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const err = new Error(`Gemini API error ${res.status}: ${errText.slice(0, 180)}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  let parsed: {
+    transcript?: string;
+    reply?: string;
+    emotionId?: string;
+    secondaryEmotionId?: string;
+    detectedLanguage?: string;
+    explicitLanguageSwitch?: string | null;
+    requestedArchetype?: string | null;
+    memoryFact?: string | null;
+    userMood?: string | null;
+  } = {};
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = { reply: rawText };
+  }
+
+  const reply = (parsed.reply || '').trim();
+  const emotionId = parsed.emotionId
+    ? getEmotionSpec(parsed.emotionId).id
+    : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
+  const detectedLanguage =
+    normalizeToBcp47(parsed.detectedLanguage) ||
+    normalizeToBcp47(params.lockedLanguage) ||
+    'en-US';
+
+  return {
+    transcript: (parsed.transcript || params.textInput || '').trim(),
+    reply:
+      reply ||
+      (params.audioBase64 && !params.textInput
+        ? ''
+        : "I'm right here with you. Tell me what's on your mind."),
+    emotionId,
+    secondaryEmotionId: parsed.secondaryEmotionId
+      ? getEmotionSpec(parsed.secondaryEmotionId).id
+      : undefined,
+    detectedLanguage,
+    explicitLanguageSwitch: parsed.explicitLanguageSwitch
+      ? normalizeToBcp47(parsed.explicitLanguageSwitch)
+      : null,
+    requestedArchetype: parsed.requestedArchetype?.trim() || null,
+    memoryFact: parsed.memoryFact?.trim() || null,
+    userMood: parsed.userMood?.trim() || null,
+  };
+}
+
+async function callAiChatWithFallbackEdge(params: {
+  env: EdgeApiEnv;
   textInput?: string;
   audioBase64?: string;
   audioMimeType?: string;
@@ -1172,17 +1320,7 @@ async function callGeminiChatEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
-}): Promise<{
-  transcript: string;
-  reply: string;
-  emotionId: string;
-  secondaryEmotionId?: string;
-  detectedLanguage: string;
-  explicitLanguageSwitch?: string | null;
-  requestedArchetype?: string | null;
-  memoryFact?: string | null;
-  userMood?: string | null;
-}> {
+}): Promise<EdgeChatTurnOutput> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-14);
   const memoriesList = params.memories || [];
@@ -1229,113 +1367,51 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     });
   }
 
-  const candidateModels = Array.from(new Set([params.model, FALLBACK_CHAT_MODEL]));
-  let res: Response | null = null;
-  let lastErrorText = '';
-  let lastStatus = 500;
+  const attempts = buildAiChatAttempts(params.env);
+  let lastError: unknown;
 
-  for (const candidate of candidateModels) {
-    const attemptEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      candidate
-    )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const hasNext = i < attempts.length - 1;
+    try {
+      if (attempt.provider === 'gemini') {
+        return await callSingleGeminiChatEdge({
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          timeoutMs: attempt.timeoutMs,
+          sysPrompt,
+          parts,
+          textInput: params.textInput,
+          audioBase64: params.audioBase64,
+          lockedLanguage: params.lockedLanguage,
+        });
+      }
 
-    const attemptRes = await fetch(attemptEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: sysPrompt }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              transcript: { type: 'STRING' },
-              reply: { type: 'STRING' },
-              emotionId: { type: 'STRING' },
-              secondaryEmotionId: { type: 'STRING' },
-              detectedLanguage: { type: 'STRING' },
-              explicitLanguageSwitch: { type: 'STRING' },
-              requestedArchetype: { type: 'STRING' },
-              memoryFact: { type: 'STRING' },
-              userMood: { type: 'STRING' },
-            },
-            required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
-          },
-          ...(candidate.startsWith('gemini-4-') || candidate.startsWith('gemini-3.5-')
-            ? { thinkingConfig: { thinkingLevel: 'LOW' } }
-            : {}),
-        },
-      }),
-    });
-
-    if (attemptRes.ok) {
-      res = attemptRes;
-      break;
-    }
-
-    lastStatus = attemptRes.status;
-    lastErrorText = await attemptRes.text();
-    if (attemptRes.status !== 429 && attemptRes.status !== 503 && attemptRes.status !== 504) {
-      throw new Error(`Gemini API error ${lastStatus}: ${lastErrorText.slice(0, 180)}`);
+      return await callGroqChatFallback({
+        apiKey: attempt.apiKey,
+        model: attempt.model,
+        whisperModel: attempt.whisperModel,
+        timeoutMs: attempt.timeoutMs,
+        textInput: params.textInput,
+        audioBase64: params.audioBase64,
+        audioMimeType: params.audioMimeType,
+        lockedLanguage: params.lockedLanguage,
+        hintLanguage: params.hintLanguage,
+        nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
+        memories: params.memories,
+        moodProfile: params.moodProfile,
+        archetypeId: params.archetypeId,
+        recentMessages: params.recentMessages,
+      });
+    } catch (err) {
+      lastError = err;
+      if (!hasNext || !isRetryableAiFailure(err)) {
+        throw err;
+      }
     }
   }
 
-  if (!res || !res.ok) {
-    throw new Error(`Gemini API error ${lastStatus}: ${lastErrorText.slice(0, 180)}`);
-  }
-
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  let parsed: {
-    transcript?: string;
-    reply?: string;
-    emotionId?: string;
-    secondaryEmotionId?: string;
-    detectedLanguage?: string;
-    explicitLanguageSwitch?: string | null;
-    requestedArchetype?: string | null;
-    memoryFact?: string | null;
-    userMood?: string | null;
-  } = {};
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    parsed = { reply: rawText };
-  }
-
-  const reply = (parsed.reply || '').trim();
-  const emotionId = parsed.emotionId
-    ? getEmotionSpec(parsed.emotionId).id
-    : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
-  const detectedLanguage =
-    normalizeToBcp47(parsed.detectedLanguage) ||
-    normalizeToBcp47(params.lockedLanguage) ||
-    'en-US';
-
-  return {
-    transcript: (parsed.transcript || params.textInput || '').trim(),
-    reply: reply || (params.audioBase64 && !params.textInput ? '' : "I'm right here with you. Tell me what's on your mind."),
-    emotionId,
-    secondaryEmotionId: parsed.secondaryEmotionId
-      ? getEmotionSpec(parsed.secondaryEmotionId).id
-      : undefined,
-    detectedLanguage,
-    explicitLanguageSwitch: parsed.explicitLanguageSwitch
-      ? normalizeToBcp47(parsed.explicitLanguageSwitch)
-      : null,
-    requestedArchetype: parsed.requestedArchetype?.trim() || null,
-    memoryFact: parsed.memoryFact?.trim() || null,
-    userMood: parsed.userMood?.trim() || null,
-  };
+  throw lastError instanceof Error ? lastError : new Error('AI request failed');
 }
 
 /**
@@ -1365,7 +1441,9 @@ export async function handleEdgeApiRequest(
     return edgeJsonResponse({
       ok: true,
       runtime: env.runtimeName || 'edge-worker',
-      geminiConfigured: Boolean(env.GEMINI_API_KEY),
+      geminiConfigured: Boolean(env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY),
+      fallbackConfigured: Boolean(env.GEMINI_FALLBACK_API_KEY || env.GROQ_API_KEY),
+      aiConfigured: hasAnyAiProviderConfigured(env),
       telegramConfigured: Boolean(botToken),
       kvBound: kv.isCloudflareKv,
       kvBindingName: 'NOVA_KV',
@@ -2240,12 +2318,11 @@ export async function handleEdgeApiRequest(
     });
 
     let audioBase64 = '';
-    if (env.GEMINI_API_KEY) {
+    if (env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY) {
       try {
         const ttsArchSpec = getPersonalityArchetypeSpec(archetypeId);
         audioBase64 = await callGeminiTtsEdge({
-          apiKey: env.GEMINI_API_KEY,
-          model: env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL,
+          env,
           text,
           language,
           styleDirective: prosody.ttsStyleDirective,
@@ -2331,21 +2408,6 @@ export async function handleEdgeApiRequest(
       });
     }
 
-    if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
-      const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
-      if (safeElapsed > 0) {
-        const deducted = deductUsageSeconds(record.balance, safeElapsed);
-        record.balance = deducted.nextBalance;
-        appendMinuteUsageToLedger(
-          record,
-          deducted.freeDeductedSeconds,
-          deducted.paidDeductedSeconds,
-          deducted.nextBalance
-        );
-        syncRecordMirrorFields(record);
-      }
-    }
-
     const priorHistory =
       record.history.length > 0
         ? record.history
@@ -2359,7 +2421,7 @@ export async function handleEdgeApiRequest(
     const effectiveLockedLang =
       body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings.lockedLanguage;
 
-    if (!env.GEMINI_API_KEY) {
+    if (!hasAnyAiProviderConfigured(env)) {
       const prosody = resolveVoiceProsody({
         emotionId: 'gentleconcern',
         archetypeId,
@@ -2427,9 +2489,8 @@ export async function handleEdgeApiRequest(
         traits: body.personalityTraits || record.settings.personalityTraits,
       });
 
-      const ai = await callGeminiChatEdge({
-        apiKey: env.GEMINI_API_KEY,
-        model: env.GEMINI_MODEL || DEFAULT_CHAT_MODEL,
+      const ai = await callAiChatWithFallbackEdge({
+        env,
         textInput: cleanText || undefined,
         audioBase64: body.audioBase64,
         audioMimeType: body.audioMimeType,
@@ -2489,6 +2550,22 @@ export async function handleEdgeApiRequest(
         });
       }
 
+      // Deduct voice elapsedSeconds ONLY after the AI turn succeeded and was not ignored
+      if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
+        const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
+        if (safeElapsed > 0) {
+          const deducted = deductUsageSeconds(record.balance, safeElapsed);
+          record.balance = deducted.nextBalance;
+          appendMinuteUsageToLedger(
+            record,
+            deducted.freeDeductedSeconds,
+            deducted.paidDeductedSeconds,
+            deducted.nextBalance
+          );
+          syncRecordMirrorFields(record);
+        }
+      }
+
       const effectiveArchetype = ai.requestedArchetype?.trim()
         ? normalizePersonalityArchetype(ai.requestedArchetype.trim())
         : archetypeId;
@@ -2533,11 +2610,10 @@ export async function handleEdgeApiRequest(
         Boolean(body.generateVoice) &&
         formatBalanceWithTotal(record.balance).totalSecondsRemaining > 0;
       let audioBase64: string | undefined;
-      if (canSpeakVoice && ai.reply) {
+      if (canSpeakVoice && ai.reply && (env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY)) {
         audioBase64 =
           (await callGeminiTtsEdge({
-            apiKey: env.GEMINI_API_KEY,
-            model: env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL,
+            env,
             text: ai.reply,
             language: langState.lockedLanguage || ai.detectedLanguage,
             styleDirective: voiceProsody.ttsStyleDirective,
@@ -2621,9 +2697,16 @@ export async function handleEdgeApiRequest(
         balanceHistory: record.minuteLedger,
       });
     } catch (err) {
+      const currentBal = formatBalanceWithTotal(record.balance);
       return edgeJsonResponse(
-        { error: err instanceof Error ? err.message : 'Gemini request failed' },
-        500
+        {
+          error: formatFriendlyAiError(err),
+          minutesDeducted: false,
+          balance: currentBal,
+          freeSeconds: currentBal.freeSeconds,
+          paidSeconds: currentBal.paidSeconds,
+        },
+        isRetryableAiFailure(err) ? 503 : 500
       );
     }
   }

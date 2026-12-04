@@ -47,8 +47,14 @@ export default async function handler(
 
     const apiResponse = await handleEdgeApiRequest(webRequest, {
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY,
+      GEMINI_FALLBACK_API_KEY: process.env.GEMINI_FALLBACK_API_KEY,
       GEMINI_MODEL: process.env.GEMINI_MODEL,
+      GEMINI_FALLBACK_MODEL: process.env.GEMINI_FALLBACK_MODEL,
       GEMINI_TTS_MODEL: process.env.GEMINI_TTS_MODEL,
+      GEMINI_FALLBACK_TTS_MODEL: process.env.GEMINI_FALLBACK_TTS_MODEL,
+      GROQ_API_KEY: process.env.GROQ_API_KEY,
+      GROQ_MODEL: process.env.GROQ_MODEL,
+      GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL,
       SESSION_SECRET: process.env.SESSION_SECRET || process.env.NOVA_SESSION_SECRET,
       TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
       TELE_BOT_TOKEN: process.env.TELE_BOT_TOKEN,

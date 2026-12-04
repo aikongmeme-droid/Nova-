@@ -5,6 +5,171 @@ import http from "node:http";
 import path3 from "node:path";
 import express from "express";
 
+// src/shared/aiFailover.ts
+var DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite";
+var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen";
+var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
+var DEFAULT_GROQ_CHAT_MODEL = "llama-3.3-70b-versatile";
+var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
+function cleanEnvValue(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function hasAnyAiProviderConfigured(env) {
+  return Boolean(
+    cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GEMINI_FALLBACK_API_KEY) || cleanEnvValue(env.GROQ_API_KEY)
+  );
+}
+function isRetryableAiStatus(status) {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+function isRetryableAiFailure(errOrStatus) {
+  if (typeof errOrStatus === "number") {
+    return isRetryableAiStatus(errOrStatus);
+  }
+  if (errOrStatus && typeof errOrStatus === "object") {
+    const rec = errOrStatus;
+    if (typeof rec.status === "number" && isRetryableAiStatus(rec.status)) {
+      return true;
+    }
+    if (typeof rec.code === "number" && isRetryableAiStatus(rec.code)) {
+      return true;
+    }
+    if (rec.name === "TimeoutError" || rec.name === "AbortError") {
+      return true;
+    }
+  }
+  const msg = (errOrStatus instanceof Error ? errOrStatus.message : String(errOrStatus || "")).toLowerCase();
+  if (!msg) return false;
+  return /\b(408|429|500|502|503|504)\b/.test(msg) || msg.includes("ai_timeout") || msg.includes("timeout") || msg.includes("timed out") || msg.includes("timeouterror") || msg.includes("aborterror") || msg.includes("aborted") || msg.includes("deadline_exceeded") || msg.includes("unavailable") || msg.includes("resource_exhausted") || msg.includes("high demand") || msg.includes("overloaded") || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota") || msg.includes("fetch failed") || msg.includes("networkerror") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("eai_again");
+}
+function buildAiChatAttempts(env) {
+  const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
+  const fallbackKey = cleanEnvValue(env.GEMINI_FALLBACK_API_KEY);
+  const groqKey = cleanEnvValue(env.GROQ_API_KEY);
+  const primaryModel = cleanEnvValue(env.GEMINI_MODEL) || DEFAULT_GEMINI_CHAT_MODEL;
+  const fallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL) || DEFAULT_GEMINI_FALLBACK_MODEL;
+  const groqModel = cleanEnvValue(env.GROQ_MODEL) || DEFAULT_GROQ_CHAT_MODEL;
+  const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
+  const attempts = [];
+  const seenGemini = /* @__PURE__ */ new Set();
+  const pushGemini = (label, apiKey, model, timeoutMs) => {
+    if (!apiKey || !model) return;
+    const dedupeKey = `${apiKey}::${model}`;
+    if (seenGemini.has(dedupeKey)) return;
+    seenGemini.add(dedupeKey);
+    attempts.push({
+      provider: "gemini",
+      label,
+      apiKey,
+      model,
+      timeoutMs
+    });
+  };
+  pushGemini("primary", primaryKey, primaryModel, 14e3);
+  if (fallbackKey && fallbackKey !== primaryKey) {
+    pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, 16e3);
+    pushGemini("fallback_key_fallback_model", fallbackKey, fallbackModel, 18e3);
+  }
+  if (primaryKey && fallbackModel !== primaryModel) {
+    pushGemini("primary_key_fallback_model", primaryKey, fallbackModel, 16e3);
+  }
+  if (groqKey) {
+    attempts.push({
+      provider: "groq",
+      label: "groq_fallback",
+      apiKey: groqKey,
+      model: groqModel,
+      whisperModel: groqWhisperModel,
+      timeoutMs: 18e3
+    });
+  }
+  return attempts;
+}
+function buildAiTtsAttempts(env, options) {
+  const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
+  const fallbackKey = cleanEnvValue(env.GEMINI_FALLBACK_API_KEY);
+  const primaryModel = cleanEnvValue(env.GEMINI_TTS_MODEL) || options?.defaultPrimaryModel || DEFAULT_GEMINI_TTS_MODEL;
+  const fallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_TTS_MODEL) || options?.defaultFallbackModel || DEFAULT_GEMINI_FALLBACK_TTS_MODEL;
+  const attempts = [];
+  const seen = /* @__PURE__ */ new Set();
+  const push = (label, apiKey, model, timeoutMs) => {
+    if (!apiKey || !model) return;
+    const dedupeKey = `${apiKey}::${model}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    attempts.push({
+      provider: "gemini",
+      label,
+      apiKey,
+      model,
+      timeoutMs
+    });
+  };
+  push("primary", primaryKey, primaryModel, 9e3);
+  if (fallbackKey && fallbackKey !== primaryKey) {
+    push("fallback_key_primary_model", fallbackKey, primaryModel, 11e3);
+    push("fallback_key_fallback_model", fallbackKey, fallbackModel, 12e3);
+  }
+  if (primaryKey && fallbackModel !== primaryModel) {
+    push("primary_key_fallback_model", primaryKey, fallbackModel, 11e3);
+  }
+  return attempts;
+}
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const existingSignal = init.signal;
+  let onExternalAbort;
+  if (existingSignal) {
+    if (existingSignal.aborted) {
+      controller.abort();
+    } else {
+      onExternalAbort = () => controller.abort();
+      existingSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, Math.max(1e3, timeoutMs));
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`AI_TIMEOUT: Upstream request exceeded ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (existingSignal && onExternalAbort) {
+      existingSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+function formatFriendlyAiError(err) {
+  const raw = (err instanceof Error ? err.message : String(err ?? "")).trim();
+  const lower = raw.toLowerCase();
+  if (!raw) {
+    return "NOVA is temporarily busy. Please try again in a few seconds.";
+  }
+  if (lower.includes("429") || lower.includes("resource_exhausted") || lower.includes("rate limit") || lower.includes("too many requests") || lower.includes("quota")) {
+    return "NOVA is experiencing high demand right now. Your minutes were not deducted \u2014 please try again in a few seconds.";
+  }
+  if (lower.includes("503") || lower.includes("504") || lower.includes("502") || lower.includes("ai_timeout") || lower.includes("timeout") || lower.includes("timed out") || lower.includes("deadline_exceeded") || lower.includes("unavailable") || lower.includes("overloaded") || lower.includes("high demand") || lower.includes("aborted") || lower.includes("fetch failed") || lower.includes("networkerror") || lower.includes("econnreset")) {
+    return "NOVA is taking a little longer due to temporary server load. Your minutes were not deducted \u2014 please try again.";
+  }
+  if (lower.includes("api_key") || lower.includes("api key") || lower.includes("permission_denied") || lower.includes("401") || lower.includes("403")) {
+    return "NOVA voice service is temporarily unavailable due to server configuration. Please try again later.";
+  }
+  const looksTechnicalOrRawJson = raw.includes("{") || raw.includes("}") || raw.includes("[") || raw.includes("]") || raw.includes("<html") || raw.includes("<!doctype") || lower.includes("gemini api error") || lower.includes("groq api error") || lower.includes("googleapis.com") || lower.includes("api.groq.com") || lower.includes("syntaxerror") || lower.includes("typeerror") || raw.includes("\n    at ");
+  if (looksTechnicalOrRawJson) {
+    return "NOVA could not complete this request right now. Your minutes were not deducted \u2014 please try again.";
+  }
+  return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
+}
+
 // src/shared/billing.ts
 var DAILY_FREE_MINUTES = 30;
 var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
@@ -4246,6 +4411,153 @@ function buildEmotionTimeline(params) {
   return cues;
 }
 
+// src/shared/groqFallback.ts
+function base64ToUint8Array(base64) {
+  const normalized = base64.includes(",") ? base64.slice(base64.indexOf(",") + 1) : base64;
+  if (typeof atob === "function") {
+    const bin = atob(normalized);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+  const buf = Buffer.from(normalized, "base64");
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+function extensionForMime(mimeType) {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes("wav")) return "wav";
+  if (lower.includes("mp4") || lower.includes("m4a")) return "m4a";
+  if (lower.includes("ogg")) return "ogg";
+  if (lower.includes("mpeg") || lower.includes("mp3")) return "mp3";
+  return "webm";
+}
+async function transcribeWithGroqWhisper(params) {
+  const bytes = base64ToUint8Array(params.audioBase64);
+  const ext = extensionForMime(params.audioMimeType);
+  const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)], {
+    type: params.audioMimeType || "audio/webm"
+  });
+  const formData = new FormData();
+  formData.append("file", blob, `voice.${ext}`);
+  formData.append("model", params.whisperModel);
+  formData.append("response_format", "verbose_json");
+  const res = await fetchWithTimeout(
+    "https://api.groq.com/openai/v1/audio/transcriptions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`
+      },
+      body: formData
+    },
+    params.timeoutMs
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return {
+    text: (data.text || "").trim(),
+    detectedLanguage: normalizeToBcp47(data.language)
+  };
+}
+async function callGroqChatFallback(params) {
+  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
+  const recentList = (params.recentMessages || []).slice(-14);
+  const memoriesList = params.memories || [];
+  let userText = (params.textInput || "").trim();
+  let whisperDetectedLanguage = null;
+  if (!userText && params.audioBase64 && params.audioMimeType) {
+    const stt = await transcribeWithGroqWhisper({
+      apiKey: params.apiKey,
+      whisperModel: params.whisperModel,
+      audioBase64: params.audioBase64,
+      audioMimeType: params.audioMimeType,
+      timeoutMs: params.timeoutMs
+    });
+    userText = stt.text;
+    whisperDetectedLanguage = stt.detectedLanguage;
+    if (!userText || userText.length < 2) {
+      return {
+        transcript: "",
+        reply: "",
+        emotionId: "activelistening",
+        detectedLanguage: params.lockedLanguage || params.hintLanguage || "en-US"
+      };
+    }
+  }
+  const sysPrompt = `${buildNovaSystemInstruction({
+    memories: memoriesList,
+    recentMessages: recentList,
+    lockedLanguage: params.lockedLanguage,
+    hintLanguage: params.lockedLanguage ? params.hintLanguage : void 0,
+    nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
+    moodProfile: params.moodProfile,
+    isLiveVoice: false
+  })}
+
+Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+  let userPrompt = userText;
+  if (!userPrompt) {
+    const greetLang = params.lockedLanguage || params.hintLanguage || "en-US";
+    const greetSpec = getLanguageSpec(greetLang);
+    const knownName = extractKnownUserName(memoriesList);
+    userPrompt = `The user just tapped the microphone to start talking with you in ${greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang}. Greet them warmly in their national cultural spirit, clearly introduce yourself as NOVA, explain how you can help as a true friend, and ${knownName ? `welcome ${knownName} warmly by name.` : "ask for their name so you can get to know them."}`;
+  } else if (whisperDetectedLanguage && !params.lockedLanguage) {
+    userPrompt = `[Voice transcript, spoken language detected: ${whisperDetectedLanguage} | Active archetype: ${archetype.label}]
+${userText}`;
+  }
+  const res = await fetchWithTimeout(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.apiKey}`
+      },
+      body: JSON.stringify({
+        model: params.model,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: sysPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature: 0.7
+      })
+    },
+    params.timeoutMs
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  const rawText = (data.choices?.[0]?.message?.content || "{}").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  let parsed = {};
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = { reply: rawText };
+  }
+  const reply = (parsed.reply || "").trim();
+  const emotionId = parsed.emotionId ? getEmotionSpec(parsed.emotionId).id : inferEmotionFromText(reply || "I'm here with you.", "assistant").id;
+  const detectedLanguage = normalizeToBcp47(parsed.detectedLanguage) || whisperDetectedLanguage || normalizeToBcp47(params.lockedLanguage) || "en-US";
+  return {
+    transcript: (parsed.transcript || userText || "").trim(),
+    reply: reply || "I'm right here with you. Tell me what's on your mind.",
+    emotionId,
+    secondaryEmotionId: parsed.secondaryEmotionId ? getEmotionSpec(parsed.secondaryEmotionId).id : void 0,
+    detectedLanguage,
+    explicitLanguageSwitch: parsed.explicitLanguageSwitch ? normalizeToBcp47(parsed.explicitLanguageSwitch) : null,
+    requestedArchetype: parsed.requestedArchetype?.trim() || null,
+    memoryFact: parsed.memoryFact?.trim() || null,
+    userMood: parsed.userMood?.trim() || null
+  };
+}
+
 // server/payments.ts
 import crypto3 from "node:crypto";
 function getBotToken() {
@@ -4534,19 +4846,20 @@ async function processTelegramWebhookUpdate(update, options) {
 }
 
 // server/ai.ts
-var cachedAiClient = null;
-var cachedTtsAiClient = null;
-var cachedAiKey = "";
-function getAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+var aiClientsByKey = /* @__PURE__ */ new Map();
+var ttsAiClientsByKey = /* @__PURE__ */ new Map();
+function resolvePrimaryOrFallbackGeminiKey(explicitKey) {
+  const key = (explicitKey || process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY || "").trim();
+  if (!key) {
     throw new Error("GEMINI_API_KEY is not set on the server.");
   }
-  if (cachedAiClient && cachedAiKey === apiKey) {
-    return cachedAiClient;
-  }
-  cachedAiKey = apiKey;
-  cachedAiClient = new GoogleGenAI({
+  return key;
+}
+function getAiClient(explicitKey) {
+  const apiKey = resolvePrimaryOrFallbackGeminiKey(explicitKey);
+  const existing = aiClientsByKey.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -4554,19 +4867,14 @@ function getAiClient() {
       }
     }
   });
-  cachedTtsAiClient = null;
-  return cachedAiClient;
+  aiClientsByKey.set(apiKey, client);
+  return client;
 }
-function getTtsAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not set on the server.");
-  }
-  if (cachedTtsAiClient && cachedAiKey === apiKey) {
-    return cachedTtsAiClient;
-  }
-  cachedAiKey = apiKey;
-  cachedTtsAiClient = new GoogleGenAI({
+function getTtsAiClient(explicitKey) {
+  const apiKey = resolvePrimaryOrFallbackGeminiKey(explicitKey);
+  const existing = ttsAiClientsByKey.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     apiVersion: "v1beta",
     httpOptions: {
@@ -4575,9 +4883,9 @@ function getTtsAiClient() {
       }
     }
   });
-  return cachedTtsAiClient;
+  ttsAiClientsByKey.set(apiKey, client);
+  return client;
 }
-var primaryCooldownByKey = /* @__PURE__ */ new Map();
 async function withTimeout(promise, timeoutMs, label) {
   let timer;
   try {
@@ -4593,59 +4901,25 @@ async function withTimeout(promise, timeoutMs, label) {
     if (timer) clearTimeout(timer);
   }
 }
-async function callWithRetryAndFallback(primaryFn, fallbackFn, primaryTimeoutMs = 16e3, fallbackTimeoutMs = 26e3, cooldownKey = "chat") {
-  const isTransientMsg = (msg) => msg.includes("AI_TIMEOUT") || msg.includes("503") || msg.includes("504") || msg.includes("429") || msg.includes("DEADLINE_EXCEEDED") || msg.includes("UNAVAILABLE") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("aborted") || msg.includes("AbortError") || msg.includes("TimeoutError") || msg.includes("high demand");
-  const isUnavailableOrTimeout = (msg) => msg.includes("AI_TIMEOUT") || msg.includes("503") || msg.includes("504") || msg.includes("DEADLINE_EXCEEDED") || msg.includes("UNAVAILABLE") || msg.includes("aborted") || msg.includes("AbortError") || msg.includes("TimeoutError") || msg.includes("high demand");
-  const cooldownUntil = primaryCooldownByKey.get(cooldownKey) ?? 0;
+async function executeOrderedAttempts(attempts) {
+  if (attempts.length === 0) {
+    throw new Error("AI service is not configured on the server.");
+  }
   let lastError;
-  if (!fallbackFn || Date.now() >= cooldownUntil) {
+  for (let i = 0; i < attempts.length; i++) {
+    const hasNext = i < attempts.length - 1;
     try {
-      return await withTimeout(primaryFn(), primaryTimeoutMs, "primary model");
+      return await attempts[i].run();
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!isTransientMsg(msg)) {
+      if (!hasNext || !isRetryableAiFailure(err)) {
         throw err;
-      }
-      if (isUnavailableOrTimeout(msg) && fallbackFn) {
-        primaryCooldownByKey.set(cooldownKey, Date.now() + 9e4);
-      }
-    }
-  }
-  if (fallbackFn) {
-    const fallbackDelays = [450];
-    for (let attempt = 0; attempt <= fallbackDelays.length; attempt++) {
-      try {
-        return await withTimeout(fallbackFn(), fallbackTimeoutMs, "fallback model");
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!isTransientMsg(msg) || msg.includes("AI_TIMEOUT") || attempt === fallbackDelays.length) {
-          throw err;
-        }
-        await new Promise((r) => setTimeout(r, fallbackDelays[attempt]));
       }
     }
   }
   throw lastError;
 }
-function formatFriendlyAiError(err) {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes("503") || raw.includes("504") || raw.includes("AI_TIMEOUT") || raw.includes("DEADLINE_EXCEEDED") || raw.includes("aborted") || raw.includes("UNAVAILABLE") || raw.includes("high demand")) {
-    return "NOVA is experiencing temporary high network demand. Please try again in a moment.";
-  }
-  if (raw.includes("API_KEY") || raw.includes("403") || raw.includes("401")) {
-    return "AI service key is missing or invalid in Settings > Secrets.";
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed?.error?.message) return parsed.error.message;
-  } catch {
-  }
-  return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
-}
 async function runNovaChatTurn(params) {
-  const ai = getAiClient();
   const settings = getUserSettings(params.userId);
   const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
   const recentMessages = getRecentMessages(params.userId, 24);
@@ -4770,26 +5044,59 @@ async function runNovaChatTurn(params) {
       required: ["userTranscript", "reply", "emotionId", "detectedLanguage"]
     }
   };
-  const response = await callWithRetryAndFallback(
-    () => ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
-      contents: { parts },
-      config: {
-        ...chatConfig,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+  const chatAttempts = buildAiChatAttempts(process.env);
+  const parsed = await executeOrderedAttempts(
+    chatAttempts.map((attempt) => ({
+      label: attempt.label,
+      run: async () => {
+        if (attempt.provider === "gemini") {
+          const client = getAiClient(attempt.apiKey);
+          const needsThinking = attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.");
+          const response = await withTimeout(
+            client.models.generateContent({
+              model: attempt.model,
+              contents: { parts },
+              config: {
+                ...chatConfig,
+                ...needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}
+              }
+            }),
+            attempt.timeoutMs,
+            attempt.label
+          );
+          const rawText = (response.text ?? "{}").trim();
+          return JSON.parse(rawText);
+        }
+        const groqOut = await callGroqChatFallback({
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          whisperModel: attempt.whisperModel,
+          timeoutMs: attempt.timeoutMs,
+          textInput: params.textInput,
+          audioBase64: params.audioBase64,
+          audioMimeType: params.audioMimeType,
+          lockedLanguage: preResolvedLang,
+          hintLanguage: preResolvedLang ? hintLang : void 0,
+          nativeCheckTargetLanguage,
+          memories,
+          moodProfile: preTurnMoodProfile,
+          archetypeId: settings.personalityArchetype,
+          recentMessages
+        });
+        return {
+          userTranscript: groqOut.transcript,
+          reply: groqOut.reply,
+          emotionId: groqOut.emotionId,
+          secondaryEmotionId: groqOut.secondaryEmotionId,
+          detectedLanguage: groqOut.detectedLanguage,
+          explicitLanguageSwitch: groqOut.explicitLanguageSwitch ?? void 0,
+          requestedArchetype: groqOut.requestedArchetype ?? void 0,
+          memoryFact: groqOut.memoryFact ?? void 0,
+          userMood: groqOut.userMood ?? void 0
+        };
       }
-    }),
-    () => ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: { parts },
-      config: {
-        ...chatConfig,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
-      }
-    })
+    }))
   );
-  const rawText = (response.text ?? "{}").trim();
-  const parsed = JSON.parse(rawText);
   const userTranscript = (params.textInput?.trim() || parsed.userTranscript || "").trim();
   const reply = (parsed.reply || "").trim();
   const isAudioOnlyTurn = Boolean(params.audioBase64 && !params.textInput?.trim());
@@ -4941,21 +5248,23 @@ async function runNovaChatTurn(params) {
           }
         }
       };
-      const ttsAi = getTtsAiClient();
-      const ttsResponse = await callWithRetryAndFallback(
-        () => ttsAi.models.generateContent({
-          model: "gemini-3.8-flash-tts",
-          contents: ttsContents,
-          config: ttsConfig
-        }),
-        () => ttsAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: ttsContents,
-          config: ttsConfig
-        }),
-        6e3,
-        9e3,
-        "tts"
+      const ttsAttempts = buildAiTtsAttempts(process.env, {
+        defaultPrimaryModel: "gemini-3.8-flash-tts",
+        defaultFallbackModel: "gemini-3.8-flash-lite-tts"
+      });
+      const ttsResponse = await executeOrderedAttempts(
+        ttsAttempts.map((attempt) => ({
+          label: `tts:${attempt.label}`,
+          run: () => withTimeout(
+            getTtsAiClient(attempt.apiKey).models.generateContent({
+              model: attempt.model,
+              contents: ttsContents,
+              config: ttsConfig
+            }),
+            attempt.timeoutMs,
+            `tts:${attempt.label}`
+          )
+        }))
       );
       const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (wavData) {
@@ -5054,7 +5363,6 @@ async function synthesizeMessageSpeech(params) {
   }
   const langSpec = getLanguageSpec(targetLang);
   const nativeHint = langSpec ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with authentic pronunciation, natural cadence, and zero foreign accent.` : `Speak natively in ${targetLang} with natural pronunciation and cadence.`;
-  const ttsAi = getTtsAiClient();
   const ttsContents = [
     {
       role: "user",
@@ -5076,20 +5384,23 @@ async function synthesizeMessageSpeech(params) {
       }
     }
   };
-  const ttsResponse = await callWithRetryAndFallback(
-    () => ttsAi.models.generateContent({
-      model: "gemini-3.8-flash-lite-tts",
-      contents: ttsContents,
-      config: ttsConfig
-    }),
-    () => ttsAi.models.generateContent({
-      model: "gemini-3.8-flash-tts",
-      contents: ttsContents,
-      config: ttsConfig
-    }),
-    12e3,
-    16e3,
-    "listen_tts"
+  const ttsAttempts = buildAiTtsAttempts(process.env, {
+    defaultPrimaryModel: "gemini-3.8-flash-lite-tts",
+    defaultFallbackModel: "gemini-3.8-flash-tts"
+  });
+  const ttsResponse = await executeOrderedAttempts(
+    ttsAttempts.map((attempt) => ({
+      label: `listen_tts:${attempt.label}`,
+      run: () => withTimeout(
+        getTtsAiClient(attempt.apiKey).models.generateContent({
+          model: attempt.model,
+          contents: ttsContents,
+          config: ttsConfig
+        }),
+        attempt.timeoutMs,
+        `listen_tts:${attempt.label}`
+      )
+    }))
   );
   const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
   if (!wavData) {
@@ -5746,7 +6057,7 @@ function attachLiveWebSocketServer(httpServer) {
                 JSON.stringify({
                   type: "error",
                   fallbackRecommended: true,
-                  message: err instanceof Error ? err.message : "Live voice connection error"
+                  message: formatFriendlyAiError(err)
                 })
               );
             }
@@ -5795,7 +6106,7 @@ function attachLiveWebSocketServer(httpServer) {
           JSON.stringify({
             type: "error",
             fallbackRecommended: true,
-            message: err instanceof Error ? err.message : "Unable to start Gemini Live audio session."
+            message: formatFriendlyAiError(err)
           })
         );
       }
@@ -5945,7 +6256,9 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY),
+      fallbackConfigured: Boolean(process.env.GEMINI_FALLBACK_API_KEY || process.env.GROQ_API_KEY),
+      aiConfigured: hasAnyAiProviderConfigured(process.env),
       telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length
     });
@@ -6146,12 +6459,6 @@ async function startServer() {
         }
         req.body.textInput = cleanText;
       }
-      if (isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
-        const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
-        if (safeElapsed > 0) {
-          balance = applyUsageTick(userId, safeElapsed, tz);
-        }
-      }
       const effectiveGenerateVoice = balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
       const result = await runNovaChatTurn({
         userId,
@@ -6162,6 +6469,12 @@ async function startServer() {
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz
       });
+      if (!result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
+        const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
+        if (safeElapsed > 0) {
+          balance = applyUsageTick(userId, safeElapsed, tz);
+        }
+      }
       const history = getRecentMessages(userId, 1500);
       const memories = getUserMemories(userId, 100);
       const payments = getAllPaymentOrdersForUser(userId, 300);
@@ -6181,8 +6494,16 @@ async function startServer() {
       });
     } catch (err) {
       console.error("Chat turn error:", err);
-      res.status(500).json({
-        error: formatFriendlyAiError(err)
+      const currentUserId = authenticateExistingRequest(req);
+      const currentBalance = currentUserId ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0) : void 0;
+      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+        error: formatFriendlyAiError(err),
+        minutesDeducted: false,
+        ...currentBalance ? {
+          balance: currentBalance,
+          freeSeconds: currentBalance.freeSeconds,
+          paidSeconds: currentBalance.paidSeconds
+        } : {}
       });
     }
   });
@@ -6265,7 +6586,7 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       console.error("TTS endpoint error:", err);
-      res.status(500).json({
+      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
         error: formatFriendlyAiError(err)
       });
     }

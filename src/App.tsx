@@ -18,6 +18,10 @@ import {
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
+import {
+  formatFriendlyAiError,
+  restoreFailedTurnSeconds,
+} from './shared/aiFailover';
 import { resolveMessagePlaybackLanguage } from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -125,6 +129,8 @@ export default function App() {
   const kvBoundRef = useRef<boolean>(false);
   const stateHydratedRef = useRef<boolean>(false);
   const pendingFallbackSecondsRef = useRef<number>(0);
+  const inFlightTurnCountRef = useRef<number>(0);
+  const heldTurnSecondsRef = useRef<number>(0);
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
   const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
@@ -410,6 +416,8 @@ export default function App() {
     playerRef.current?.stop();
     speakingMessageIdRef.current = null;
     inFlightFallbackTurnRef.current = false;
+    inFlightTurnCountRef.current = 0;
+    heldTurnSecondsRef.current = 0;
 
     if (!isUnloading) {
       setSpeakingMessageId(null);
@@ -849,11 +857,17 @@ export default function App() {
       status === 'thinking' ||
       status === 'speaking');
 
+  const isMicBillingActive =
+    isActiveRef.current &&
+    (status === 'listening' || status === 'thinking' || status === 'speaking');
+
   useEffect(() => {
-    if (!isMicActive) return;
+    if (!isMicBillingActive) return;
 
     const tick = window.setInterval(() => {
-      if (usingFallbackRef.current || wsRef.current?.readyState !== WebSocket.OPEN) {
+      if (inFlightTurnCountRef.current > 0) {
+        heldTurnSecondsRef.current = Math.min(45, heldTurnSecondsRef.current + 1);
+      } else if (usingFallbackRef.current || wsRef.current?.readyState !== WebSocket.OPEN) {
         pendingFallbackSecondsRef.current = Math.min(30, pendingFallbackSecondsRef.current + 1);
       }
       setBalance((prev) => {
@@ -882,7 +896,7 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(tick);
-  }, [isMicActive]);
+  }, [isMicBillingActive]);
 
   useEffect(() => {
     if (!balanceLoaded || balance.totalSecondsRemaining > 0) return;
@@ -921,7 +935,7 @@ export default function App() {
     if (!balanceLoaded || !isMicActive || !usingFallbackRef.current) return;
 
     const syncInterval = window.setInterval(() => {
-      if (!stateHydratedRef.current) return;
+      if (!stateHydratedRef.current || inFlightTurnCountRef.current > 0) return;
       const delta = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
       if (delta <= 0) return;
       pendingFallbackSecondsRef.current -= delta;
@@ -1050,77 +1064,126 @@ export default function App() {
       const hintLanguage = lockedLanguageRef.current || '';
       const allowPaidVoice =
         Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
+      const trackVoiceBilling = Boolean(payload.fromVoiceSession);
+      const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
-      let res: Response;
+      if (trackVoiceBilling) {
+        inFlightTurnCountRef.current += 1;
+      }
+
+      const refundFailedHeldTurnSeconds = () => {
+        if (!trackVoiceBilling) return;
+        const refund = heldTurnSecondsRef.current;
+        heldTurnSecondsRef.current = 0;
+        if (refund > 0) {
+          setBalance((prev) => {
+            const restored = restoreFailedTurnSeconds(prev, refund, preTurnBalanceSnapshot);
+            balanceRef.current = restored;
+            return restored;
+          });
+        }
+      };
+
+      let data: Record<string, any> = {};
       try {
-        res = await fetch('/api/chat/turn', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-          },
-          signal: AbortSignal.timeout(55000),
-          body: JSON.stringify({
-            userId,
-            telegram_user_id: telegramUserId,
-            tgInitData,
-            tzOffsetMinutes,
-            hintLanguage,
-            lockedLanguage: lockedLanguageRef.current,
-            personalityArchetype: personalityArchetypeRef.current,
-            personalityTraits: personalityTraitsRef.current,
-            clientHistory: historyRef.current.slice(-20),
-            generateVoice: allowPaidVoice,
-            textInput: payload.textInput,
-            audioBase64: payload.audioBase64,
-            audioMimeType: payload.audioMimeType,
-            elapsedSeconds: payload.elapsedSeconds,
-          }),
-        });
-      } catch (err) {
-        if (isActiveRef.current) {
-          syncStatus('listening');
-        } else {
-          syncStatus('idle');
-        }
-        applyEmotionState('friendlysmile');
-        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-          throw new Error('NOVA is taking longer than expected. Please try again.');
-        }
-        throw err;
-      }
-
-      const data = await res.json();
-      if (res.status === 402 || data.code === 'TIME_EXHAUSTED') {
-        if (data.balance) setBalance(data.balance);
-        stopAllAudioPipeline();
-        return;
-      }
-
-      if (!res.ok) {
-        if (isActiveRef.current) {
-          syncStatus('listening');
-        } else {
-          syncStatus('idle');
-        }
-        applyEmotionState('friendlysmile');
-        throw new Error(data.error || 'Failed to get response from NOVA');
-      }
-
-      if (data.ignored) {
-        if (isActiveRef.current) {
-          syncStatus('listening');
-          applyEmotionState('activelistening');
-        } else {
-          syncStatus('idle');
+        let res: Response;
+        try {
+          res = await fetch('/api/chat/turn', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+            },
+            signal: AbortSignal.timeout(55000),
+            body: JSON.stringify({
+              userId,
+              telegram_user_id: telegramUserId,
+              tgInitData,
+              tzOffsetMinutes,
+              hintLanguage,
+              lockedLanguage: lockedLanguageRef.current,
+              personalityArchetype: personalityArchetypeRef.current,
+              personalityTraits: personalityTraitsRef.current,
+              clientHistory: historyRef.current.slice(-20),
+              generateVoice: allowPaidVoice,
+              textInput: payload.textInput,
+              audioBase64: payload.audioBase64,
+              audioMimeType: payload.audioMimeType,
+              elapsedSeconds: payload.elapsedSeconds,
+            }),
+          });
+        } catch (err) {
+          refundFailedHeldTurnSeconds();
+          if (isActiveRef.current) {
+            syncStatus('listening');
+          } else {
+            syncStatus('idle');
+          }
           applyEmotionState('friendlysmile');
+          throw new Error(formatFriendlyAiError(err));
         }
-        return;
+
+        const rawResponseText = await res.text().catch(() => '');
+        try {
+          data = rawResponseText ? (JSON.parse(rawResponseText) as Record<string, any>) : {};
+        } catch {
+          data = {};
+        }
+
+        if (res.status === 402 || data.code === 'TIME_EXHAUSTED') {
+          heldTurnSecondsRef.current = 0;
+          if (data.balance) setBalance(data.balance as BalanceState);
+          stopAllAudioPipeline();
+          return;
+        }
+
+        if (!res.ok) {
+          refundFailedHeldTurnSeconds();
+          if (isActiveRef.current) {
+            syncStatus('listening');
+          } else {
+            syncStatus('idle');
+          }
+          applyEmotionState('friendlysmile');
+          const rawErr =
+            typeof data.error === 'string' && data.error.trim()
+              ? data.error
+              : `HTTP ${res.status} ${rawResponseText.slice(0, 120)}`;
+          throw new Error(formatFriendlyAiError(rawErr));
+        }
+
+        if (data.ignored) {
+          refundFailedHeldTurnSeconds();
+          if (isActiveRef.current) {
+            syncStatus('listening');
+            applyEmotionState('activelistening');
+          } else {
+            syncStatus('idle');
+            applyEmotionState('friendlysmile');
+          }
+          return;
+        }
+
+        if (trackVoiceBilling && heldTurnSecondsRef.current > 0) {
+          pendingFallbackSecondsRef.current = Math.min(
+            30,
+            pendingFallbackSecondsRef.current + heldTurnSecondsRef.current
+          );
+          heldTurnSecondsRef.current = 0;
+        }
+      } finally {
+        if (trackVoiceBilling) {
+          inFlightTurnCountRef.current = Math.max(0, inFlightTurnCountRef.current - 1);
+        }
       }
 
       if (data.balance) {
-        balanceRef.current = data.balance as BalanceState;
-        setBalance(data.balance as BalanceState);
+        const serverBal = data.balance as BalanceState;
+        setBalance((prev) => {
+          const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+          balanceRef.current = next;
+          return next;
+        });
       }
       if (Array.isArray(data.history)) {
         historyRef.current = data.history as HistoryMessage[];
@@ -1288,7 +1351,7 @@ export default function App() {
           await runTurnRequest({ fromVoiceSession: true });
         } catch (err) {
           setErrorBanner(
-            err instanceof Error ? err.message : 'NOVA could not start greeting'
+            formatFriendlyAiError(err) || 'NOVA could not start greeting'
           );
         }
       } else {
@@ -1427,7 +1490,7 @@ export default function App() {
             if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
               const msg = err instanceof Error ? err.message : '';
               if (msg && !/abort|cancel/i.test(msg)) {
-                setErrorBanner(msg);
+                setErrorBanner(formatFriendlyAiError(err));
               }
             }
           } finally {
@@ -1995,7 +2058,11 @@ export default function App() {
           if (msg.fallbackRecommended) {
             triggerFallback();
           } else if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
-            setErrorBanner(msg.message || 'Voice connection hiccup. Please tap Mic to retry.');
+            setErrorBanner(
+              msg.message
+                ? formatFriendlyAiError(msg.message)
+                : 'Voice connection hiccup. Please tap Mic to retry.'
+            );
           }
         }
       } catch {
@@ -2238,9 +2305,7 @@ export default function App() {
         awaitPlayback: false,
       });
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : 'Unable to send message to NOVA'
-      );
+      setErrorBanner(formatFriendlyAiError(err));
     } finally {
       setSendingText(false);
     }

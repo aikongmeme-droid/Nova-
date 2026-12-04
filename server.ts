@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
+import { hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { NOVA_EMOTION_CATALOG } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
@@ -232,7 +233,9 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY),
+      fallbackConfigured: Boolean(process.env.GEMINI_FALLBACK_API_KEY || process.env.GROQ_API_KEY),
+      aiConfigured: hasAnyAiProviderConfigured(process.env),
       telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
@@ -471,13 +474,6 @@ async function startServer() {
         req.body.textInput = cleanText;
       }
 
-      if (isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
-        const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
-        if (safeElapsed > 0) {
-          balance = applyUsageTick(userId, safeElapsed, tz);
-        }
-      }
-
       const effectiveGenerateVoice =
         balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
 
@@ -490,6 +486,13 @@ async function startServer() {
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
       });
+
+      if (!result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
+        const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
+        if (safeElapsed > 0) {
+          balance = applyUsageTick(userId, safeElapsed, tz);
+        }
+      }
 
       const history = getRecentMessages(userId, 1500);
       const memories = getUserMemories(userId, 100);
@@ -511,8 +514,20 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Chat turn error:', err);
-      res.status(500).json({
+      const currentUserId = authenticateExistingRequest(req);
+      const currentBalance = currentUserId
+        ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0)
+        : undefined;
+      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
         error: formatFriendlyAiError(err),
+        minutesDeducted: false,
+        ...(currentBalance
+          ? {
+              balance: currentBalance,
+              freeSeconds: currentBalance.freeSeconds,
+              paidSeconds: currentBalance.paidSeconds,
+            }
+          : {}),
       });
     }
   });
@@ -606,7 +621,7 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       console.error('TTS endpoint error:', err);
-      res.status(500).json({
+      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
         error: formatFriendlyAiError(err),
       });
     }

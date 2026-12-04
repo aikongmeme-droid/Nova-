@@ -59,25 +59,39 @@ import {
   getUserSettings,
   updateUserSettings,
 } from './db';
+import {
+  buildAiChatAttempts,
+  buildAiTtsAttempts,
+  formatFriendlyAiError,
+  isRetryableAiFailure,
+} from '../src/shared/aiFailover';
+import { callGroqChatFallback } from '../src/shared/groqFallback';
 import { verifySessionToken } from './auth';
 import { verifyTelegramWebAppInitData } from './payments';
 
-export { buildNovaSystemInstruction };
+export { buildNovaSystemInstruction, formatFriendlyAiError };
 
-let cachedAiClient: GoogleGenAI | null = null;
-let cachedTtsAiClient: GoogleGenAI | null = null;
-let cachedAiKey = '';
+const aiClientsByKey = new Map<string, GoogleGenAI>();
+const ttsAiClientsByKey = new Map<string, GoogleGenAI>();
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+function resolvePrimaryOrFallbackGeminiKey(explicitKey?: string): string {
+  const key = (
+    explicitKey ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GEMINI_FALLBACK_API_KEY ||
+    ''
+  ).trim();
+  if (!key) {
     throw new Error('GEMINI_API_KEY is not set on the server.');
   }
-  if (cachedAiClient && cachedAiKey === apiKey) {
-    return cachedAiClient;
-  }
-  cachedAiKey = apiKey;
-  cachedAiClient = new GoogleGenAI({
+  return key;
+}
+
+function getAiClient(explicitKey?: string): GoogleGenAI {
+  const apiKey = resolvePrimaryOrFallbackGeminiKey(explicitKey);
+  const existing = aiClientsByKey.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -85,20 +99,15 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
-  cachedTtsAiClient = null;
-  return cachedAiClient;
+  aiClientsByKey.set(apiKey, client);
+  return client;
 }
 
-function getTtsAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not set on the server.');
-  }
-  if (cachedTtsAiClient && cachedAiKey === apiKey) {
-    return cachedTtsAiClient;
-  }
-  cachedAiKey = apiKey;
-  cachedTtsAiClient = new GoogleGenAI({
+function getTtsAiClient(explicitKey?: string): GoogleGenAI {
+  const apiKey = resolvePrimaryOrFallbackGeminiKey(explicitKey);
+  const existing = ttsAiClientsByKey.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
@@ -107,12 +116,9 @@ function getTtsAiClient(): GoogleGenAI {
       },
     },
   });
-  return cachedTtsAiClient;
+  ttsAiClientsByKey.set(apiKey, client);
+  return client;
 }
-
-
-
-const primaryCooldownByKey = new Map<string, number>();
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -130,101 +136,25 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
-async function callWithRetryAndFallback<T>(
-  primaryFn: () => Promise<T>,
-  fallbackFn?: () => Promise<T>,
-  primaryTimeoutMs = 16000,
-  fallbackTimeoutMs = 26000,
-  cooldownKey = 'chat'
+async function executeOrderedAttempts<T>(
+  attempts: Array<{ label: string; run: () => Promise<T> }>
 ): Promise<T> {
-  const isTransientMsg = (msg: string) =>
-    msg.includes('AI_TIMEOUT') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
-    msg.includes('429') ||
-    msg.includes('DEADLINE_EXCEEDED') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('aborted') ||
-    msg.includes('AbortError') ||
-    msg.includes('TimeoutError') ||
-    msg.includes('high demand');
-
-  const isUnavailableOrTimeout = (msg: string) =>
-    msg.includes('AI_TIMEOUT') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
-    msg.includes('DEADLINE_EXCEEDED') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('aborted') ||
-    msg.includes('AbortError') ||
-    msg.includes('TimeoutError') ||
-    msg.includes('high demand');
-
-  const cooldownUntil = primaryCooldownByKey.get(cooldownKey) ?? 0;
+  if (attempts.length === 0) {
+    throw new Error('AI service is not configured on the server.');
+  }
   let lastError: unknown;
-
-  if (!fallbackFn || Date.now() >= cooldownUntil) {
+  for (let i = 0; i < attempts.length; i++) {
+    const hasNext = i < attempts.length - 1;
     try {
-      return await withTimeout(primaryFn(), primaryTimeoutMs, 'primary model');
+      return await attempts[i].run();
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!isTransientMsg(msg)) {
+      if (!hasNext || !isRetryableAiFailure(err)) {
         throw err;
       }
-      if (isUnavailableOrTimeout(msg) && fallbackFn) {
-        primaryCooldownByKey.set(cooldownKey, Date.now() + 90_000);
-      }
     }
   }
-
-  if (fallbackFn) {
-    const fallbackDelays = [450];
-    for (let attempt = 0; attempt <= fallbackDelays.length; attempt++) {
-      try {
-        return await withTimeout(fallbackFn(), fallbackTimeoutMs, 'fallback model');
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          !isTransientMsg(msg) ||
-          msg.includes('AI_TIMEOUT') ||
-          attempt === fallbackDelays.length
-        ) {
-          throw err;
-        }
-        await new Promise((r) => setTimeout(r, fallbackDelays[attempt]));
-      }
-    }
-  }
-
   throw lastError;
-}
-
-export function formatFriendlyAiError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (
-    raw.includes('503') ||
-    raw.includes('504') ||
-    raw.includes('AI_TIMEOUT') ||
-    raw.includes('DEADLINE_EXCEEDED') ||
-    raw.includes('aborted') ||
-    raw.includes('UNAVAILABLE') ||
-    raw.includes('high demand')
-  ) {
-    return 'NOVA is experiencing temporary high network demand. Please try again in a moment.';
-  }
-  if (raw.includes('API_KEY') || raw.includes('403') || raw.includes('401')) {
-    return 'AI service key is missing or invalid in Settings > Secrets.';
-  }
-  try {
-    const parsed = JSON.parse(raw) as { error?: { message?: string } };
-    if (parsed?.error?.message) return parsed.error.message;
-  } catch {
-    // not JSON
-  }
-  return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
 }
 
 export async function runNovaChatTurn(params: {
@@ -256,7 +186,6 @@ export async function runNovaChatTurn(params: {
   audioBase64?: string;
   audioMimeType?: string;
 }> {
-  const ai = getAiClient();
   const settings = getUserSettings(params.userId);
   const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
   const recentMessages = getRecentMessages(params.userId, 24);
@@ -413,39 +342,72 @@ export async function runNovaChatTurn(params: {
     },
   };
 
-  const response = await callWithRetryAndFallback(
-    () =>
-      ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: { parts },
-        config: {
-          ...chatConfig,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      }),
-    () =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          ...chatConfig,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      })
-  );
+  const chatAttempts = buildAiChatAttempts(process.env);
+  const parsed = await executeOrderedAttempts(
+    chatAttempts.map((attempt) => ({
+      label: attempt.label,
+      run: async () => {
+        if (attempt.provider === 'gemini') {
+          const client = getAiClient(attempt.apiKey);
+          const needsThinking =
+            attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.');
+          const response = await withTimeout(
+            client.models.generateContent({
+              model: attempt.model,
+              contents: { parts },
+              config: {
+                ...chatConfig,
+                ...(needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+              },
+            }),
+            attempt.timeoutMs,
+            attempt.label
+          );
+          const rawText = (response.text ?? '{}').trim();
+          return JSON.parse(rawText) as {
+            userTranscript?: string;
+            reply?: string;
+            emotionId?: string;
+            secondaryEmotionId?: string;
+            detectedLanguage?: string;
+            explicitLanguageSwitch?: string;
+            requestedArchetype?: string;
+            memoryFact?: string;
+            userMood?: string;
+          };
+        }
 
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as {
-    userTranscript?: string;
-    reply?: string;
-    emotionId?: string;
-    secondaryEmotionId?: string;
-    detectedLanguage?: string;
-    explicitLanguageSwitch?: string;
-    requestedArchetype?: string;
-    memoryFact?: string;
-    userMood?: string;
-  };
+        const groqOut = await callGroqChatFallback({
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          whisperModel: attempt.whisperModel,
+          timeoutMs: attempt.timeoutMs,
+          textInput: params.textInput,
+          audioBase64: params.audioBase64,
+          audioMimeType: params.audioMimeType,
+          lockedLanguage: preResolvedLang,
+          hintLanguage: preResolvedLang ? hintLang : undefined,
+          nativeCheckTargetLanguage,
+          memories,
+          moodProfile: preTurnMoodProfile,
+          archetypeId: settings.personalityArchetype,
+          recentMessages,
+        });
+
+        return {
+          userTranscript: groqOut.transcript,
+          reply: groqOut.reply,
+          emotionId: groqOut.emotionId,
+          secondaryEmotionId: groqOut.secondaryEmotionId,
+          detectedLanguage: groqOut.detectedLanguage,
+          explicitLanguageSwitch: groqOut.explicitLanguageSwitch ?? undefined,
+          requestedArchetype: groqOut.requestedArchetype ?? undefined,
+          memoryFact: groqOut.memoryFact ?? undefined,
+          userMood: groqOut.userMood ?? undefined,
+        };
+      },
+    }))
+  );
 
   const userTranscript = (params.textInput?.trim() || parsed.userTranscript || '').trim();
   const reply = (parsed.reply || '').trim();
@@ -650,23 +612,24 @@ export async function runNovaChatTurn(params: {
         },
       };
 
-      const ttsAi = getTtsAiClient();
-      const ttsResponse = await callWithRetryAndFallback(
-        () =>
-          ttsAi.models.generateContent({
-            model: 'gemini-3.8-flash-tts',
-            contents: ttsContents,
-            config: ttsConfig,
-          }),
-        () =>
-          ttsAi.models.generateContent({
-            model: 'gemini-3.8-flash-lite-tts',
-            contents: ttsContents,
-            config: ttsConfig,
-          }),
-        6000,
-        9000,
-        'tts'
+      const ttsAttempts = buildAiTtsAttempts(process.env, {
+        defaultPrimaryModel: 'gemini-3.8-flash-tts',
+        defaultFallbackModel: 'gemini-3.8-flash-lite-tts',
+      });
+      const ttsResponse = await executeOrderedAttempts(
+        ttsAttempts.map((attempt) => ({
+          label: `tts:${attempt.label}`,
+          run: () =>
+            withTimeout(
+              getTtsAiClient(attempt.apiKey).models.generateContent({
+                model: attempt.model,
+                contents: ttsContents,
+                config: ttsConfig,
+              }),
+              attempt.timeoutMs,
+              `tts:${attempt.label}`
+            ),
+        }))
       );
 
       const wavData =
@@ -798,7 +761,6 @@ export async function synthesizeMessageSpeech(params: {
     ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with authentic pronunciation, natural cadence, and zero foreign accent.`
     : `Speak natively in ${targetLang} with natural pronunciation and cadence.`;
 
-  const ttsAi = getTtsAiClient();
   const ttsContents = [
     {
       role: 'user',
@@ -821,22 +783,24 @@ export async function synthesizeMessageSpeech(params: {
     },
   };
 
-  const ttsResponse = await callWithRetryAndFallback(
-    () =>
-      ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: ttsContents,
-        config: ttsConfig,
-      }),
-    () =>
-      ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-tts',
-        contents: ttsContents,
-        config: ttsConfig,
-      }),
-    12000,
-    16000,
-    'listen_tts'
+  const ttsAttempts = buildAiTtsAttempts(process.env, {
+    defaultPrimaryModel: 'gemini-3.8-flash-lite-tts',
+    defaultFallbackModel: 'gemini-3.8-flash-tts',
+  });
+  const ttsResponse = await executeOrderedAttempts(
+    ttsAttempts.map((attempt) => ({
+      label: `listen_tts:${attempt.label}`,
+      run: () =>
+        withTimeout(
+          getTtsAiClient(attempt.apiKey).models.generateContent({
+            model: attempt.model,
+            contents: ttsContents,
+            config: ttsConfig,
+          }),
+          attempt.timeoutMs,
+          `listen_tts:${attempt.label}`
+        ),
+    }))
   );
 
   const wavData =
@@ -1582,7 +1546,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
                 JSON.stringify({
                   type: 'error',
                   fallbackRecommended: true,
-                  message: err instanceof Error ? err.message : 'Live voice connection error',
+                  message: formatFriendlyAiError(err),
                 })
               );
             }
@@ -1643,10 +1607,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
           JSON.stringify({
             type: 'error',
             fallbackRecommended: true,
-            message:
-              err instanceof Error
-                ? err.message
-                : 'Unable to start Gemini Live audio session.',
+            message: formatFriendlyAiError(err),
           })
         );
       }

@@ -1074,4 +1074,256 @@ test('NOVA_KV credits 100m Stars package, splits boundary free->paid usage in ba
   }
 });
 
+test('edgeApiHandler tries GEMINI_API_KEY first, then auto-fails over to GEMINI_FALLBACK_API_KEY on 503', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TEST_FAILOVER_BOT';
+  const tgUserId = 88990011;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'primary-key-overloaded',
+    GEMINI_FALLBACK_API_KEY: 'fallback-key-healthy',
+    GEMINI_MODEL: 'gemini-3.5-flash-lite',
+    GEMINI_FALLBACK_MODEL: 'gemini-4-hydrogen',
+  };
+
+  const originalFetch = globalThis.fetch;
+  const seenKeyModelPairs: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const match = urlStr.match(/models\/([^:]+):generateContent\?key=([^&]+)/);
+    if (match) {
+      const model = decodeURIComponent(match[1]);
+      const key = decodeURIComponent(match[2]);
+      seenKeyModelPairs.push(`${key}::${model}`);
+
+      if (key === 'primary-key-overloaded') {
+        return new Response(
+          JSON.stringify({
+            error: { code: 503, message: 'This model is currently experiencing high demand', status: 'UNAVAILABLE' },
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (key === 'fallback-key-healthy') {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        transcript: 'Привет, как дела?',
+                        reply: 'Привет! Всё отлично, я рядом.',
+                        emotionId: 'warmwelcome',
+                        detectedLanguage: 'ru-RU',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          audioBase64: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=',
+          audioMimeType: 'audio/wav',
+          generateVoice: false,
+          elapsedSeconds: 5,
+        }),
+      }),
+      env
+    );
+
+    assert.equal(res!.status, 200);
+    const json = (await res!.json()) as {
+      reply: string;
+      freeSeconds: number;
+      history: Array<{ role: string; content: string }>;
+    };
+    assert.equal(json.reply, 'Привет! Всё отлично, я рядом.');
+    assert.equal(seenKeyModelPairs[0], 'primary-key-overloaded::gemini-3.5-flash-lite');
+    assert.equal(seenKeyModelPairs[1], 'fallback-key-healthy::gemini-3.5-flash-lite');
+    assert.equal(json.freeSeconds, 1795);
+    assert.equal(json.history.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('edgeApiHandler cascades from Gemini 429/timeout to GROQ_API_KEY seamlessly', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TEST_GROQ_BOT';
+  const tgUserId = 88990022;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'primary-key-rate-limited',
+    GROQ_API_KEY: 'groq-backup-key',
+    GROQ_MODEL: 'llama-3.3-70b-versatile',
+  };
+
+  const originalFetch = globalThis.fetch;
+  const callSequence: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      callSequence.push('gemini');
+      return new Response(
+        JSON.stringify({ error: { code: 429, message: 'Quota exceeded', status: 'RESOURCE_EXHAUSTED' } }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (urlStr === 'https://api.groq.com/openai/v1/chat/completions') {
+      callSequence.push('groq');
+      const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+      assert.equal(authHeader, 'Bearer groq-backup-key');
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  transcript: 'How are you?',
+                  reply: "I'm doing great! I switched smoothly so we can keep talking.",
+                  emotionId: 'happy',
+                  detectedLanguage: 'en-US',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          textInput: 'How are you?',
+          generateVoice: false,
+        }),
+      }),
+      env
+    );
+
+    assert.equal(res!.status, 200);
+    const json = (await res!.json()) as { reply: string };
+    assert.ok(json.reply.includes('switched smoothly'));
+    assert.ok(callSequence.includes('gemini'));
+    assert.equal(callSequence[callSequence.length - 1], 'groq');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('edgeApiHandler never shows raw JSON error and never deducts minutes when primary & fallback AI fail with 503', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TEST_FAILED_TURN_BOT';
+  const tgUserId = 88990033;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'primary-key-down',
+    GEMINI_FALLBACK_API_KEY: 'fallback-key-down',
+  };
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        error: {
+          code: 503,
+          message: 'This model is currently experiencing high demand.',
+          status: 'UNAVAILABLE',
+        },
+      }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          audioBase64: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=',
+          audioMimeType: 'audio/wav',
+          generateVoice: true,
+          elapsedSeconds: 12,
+        }),
+      }),
+      env
+    );
+
+    assert.equal(res!.status, 503);
+    const errJson = (await res!.json()) as {
+      error: string;
+      minutesDeducted: boolean;
+      freeSeconds: number;
+      balance: { totalSecondsRemaining: number };
+    };
+
+    assert.equal(errJson.minutesDeducted, false);
+    assert.equal(errJson.freeSeconds, 1800);
+    assert.equal(errJson.balance.totalSecondsRemaining, 1800);
+    assert.ok(!errJson.error.includes('{'));
+    assert.ok(!errJson.error.includes('}'));
+    assert.ok(!errJson.error.includes('"code"'));
+
+    // Verify NOVA_KV still holds untouched 1800 seconds and zero deduction entries
+    const checkState = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const stateJson = (await checkState!.json()) as {
+      freeSeconds: number;
+      remainingSeconds: number;
+      minuteLedger: Array<{ deltaSeconds: number }>;
+    };
+    assert.equal(stateJson.freeSeconds, 1800);
+    assert.equal(stateJson.remainingSeconds, 1800);
+    assert.equal(
+      stateJson.minuteLedger.filter((item) => item.deltaSeconds < 0).length,
+      0
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

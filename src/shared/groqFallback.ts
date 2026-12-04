@@ -1,0 +1,229 @@
+import { fetchWithTimeout } from './aiFailover';
+import { getEmotionSpec, inferEmotionFromText } from './emotions';
+import { getLanguageSpec, normalizeToBcp47 } from './languageLock';
+import { extractKnownUserName } from './memoryHelpers';
+import { buildNovaSystemInstruction } from './novaPrompt';
+import { type ConversationalStyleProfile, getPersonalityArchetypeSpec } from './personality';
+
+export interface EdgeChatTurnOutput {
+  transcript: string;
+  reply: string;
+  emotionId: string;
+  secondaryEmotionId?: string;
+  detectedLanguage: string;
+  explicitLanguageSwitch?: string | null;
+  requestedArchetype?: string | null;
+  memoryFact?: string | null;
+  userMood?: string | null;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const normalized = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+  if (typeof atob === 'function') {
+    const bin = atob(normalized);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+  const buf = Buffer.from(normalized, 'base64');
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function extensionForMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('mp4') || lower.includes('m4a')) return 'm4a';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  return 'webm';
+}
+
+export async function transcribeWithGroqWhisper(params: {
+  apiKey: string;
+  whisperModel: string;
+  audioBase64: string;
+  audioMimeType: string;
+  timeoutMs: number;
+}): Promise<{ text: string; detectedLanguage: string | null }> {
+  const bytes = base64ToUint8Array(params.audioBase64);
+  const ext = extensionForMime(params.audioMimeType);
+  const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
+    type: params.audioMimeType || 'audio/webm',
+  });
+  const formData = new FormData();
+  formData.append('file', blob, `voice.${ext}`);
+  formData.append('model', params.whisperModel);
+  formData.append('response_format', 'verbose_json');
+
+  const res = await fetchWithTimeout(
+    'https://api.groq.com/openai/v1/audio/transcriptions',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: formData,
+    },
+    params.timeoutMs
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+  }
+
+  const data = (await res.json()) as { text?: string; language?: string };
+  return {
+    text: (data.text || '').trim(),
+    detectedLanguage: normalizeToBcp47(data.language),
+  };
+}
+
+export async function callGroqChatFallback(params: {
+  apiKey: string;
+  model: string;
+  whisperModel: string;
+  timeoutMs: number;
+  textInput?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  lockedLanguage?: string | null;
+  hintLanguage?: string | null;
+  nativeCheckTargetLanguage?: string | null;
+  memories?: Array<{ fact: string }>;
+  moodProfile?: ConversationalStyleProfile;
+  archetypeId: string;
+  recentMessages?: Array<{ role: string; content: string }>;
+}): Promise<EdgeChatTurnOutput> {
+  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
+  const recentList = (params.recentMessages || []).slice(-14);
+  const memoriesList = params.memories || [];
+
+  let userText = (params.textInput || '').trim();
+  let whisperDetectedLanguage: string | null = null;
+
+  if (!userText && params.audioBase64 && params.audioMimeType) {
+    const stt = await transcribeWithGroqWhisper({
+      apiKey: params.apiKey,
+      whisperModel: params.whisperModel,
+      audioBase64: params.audioBase64,
+      audioMimeType: params.audioMimeType,
+      timeoutMs: params.timeoutMs,
+    });
+    userText = stt.text;
+    whisperDetectedLanguage = stt.detectedLanguage;
+    if (!userText || userText.length < 2) {
+      return {
+        transcript: '',
+        reply: '',
+        emotionId: 'activelistening',
+        detectedLanguage: params.lockedLanguage || params.hintLanguage || 'en-US',
+      };
+    }
+  }
+
+  const sysPrompt = `${buildNovaSystemInstruction({
+    memories: memoriesList,
+    recentMessages: recentList,
+    lockedLanguage: params.lockedLanguage,
+    hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
+    nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
+    moodProfile: params.moodProfile,
+    isLiveVoice: false,
+  })}
+
+Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+
+  let userPrompt = userText;
+  if (!userPrompt) {
+    const greetLang = params.lockedLanguage || params.hintLanguage || 'en-US';
+    const greetSpec = getLanguageSpec(greetLang);
+    const knownName = extractKnownUserName(memoriesList);
+    userPrompt = `The user just tapped the microphone to start talking with you in ${
+      greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
+    }. Greet them warmly in their national cultural spirit, clearly introduce yourself as NOVA, explain how you can help as a true friend, and ${
+      knownName ? `welcome ${knownName} warmly by name.` : 'ask for their name so you can get to know them.'
+    }`;
+  } else if (whisperDetectedLanguage && !params.lockedLanguage) {
+    userPrompt = `[Voice transcript, spoken language detected: ${whisperDetectedLanguage} | Active archetype: ${archetype.label}]\n${userText}`;
+  }
+
+  const res = await fetchWithTimeout(
+    'https://api.groq.com/openai/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.7,
+      }),
+    },
+    params.timeoutMs
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const rawText = (data.choices?.[0]?.message?.content || '{}')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  let parsed: {
+    transcript?: string;
+    reply?: string;
+    emotionId?: string;
+    secondaryEmotionId?: string;
+    detectedLanguage?: string;
+    explicitLanguageSwitch?: string | null;
+    requestedArchetype?: string | null;
+    memoryFact?: string | null;
+    userMood?: string | null;
+  } = {};
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = { reply: rawText };
+  }
+
+  const reply = (parsed.reply || '').trim();
+  const emotionId = parsed.emotionId
+    ? getEmotionSpec(parsed.emotionId).id
+    : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
+  const detectedLanguage =
+    normalizeToBcp47(parsed.detectedLanguage) ||
+    whisperDetectedLanguage ||
+    normalizeToBcp47(params.lockedLanguage) ||
+    'en-US';
+
+  return {
+    transcript: (parsed.transcript || userText || '').trim(),
+    reply: reply || "I'm right here with you. Tell me what's on your mind.",
+    emotionId,
+    secondaryEmotionId: parsed.secondaryEmotionId
+      ? getEmotionSpec(parsed.secondaryEmotionId).id
+      : undefined,
+    detectedLanguage,
+    explicitLanguageSwitch: parsed.explicitLanguageSwitch
+      ? normalizeToBcp47(parsed.explicitLanguageSwitch)
+      : null,
+    requestedArchetype: parsed.requestedArchetype?.trim() || null,
+    memoryFact: parsed.memoryFact?.trim() || null,
+    userMood: parsed.userMood?.trim() || null,
+  };
+}

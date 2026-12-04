@@ -9,8 +9,14 @@ export interface Env {
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   GEMINI_API_KEY?: string;
+  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
+  GEMINI_FALLBACK_TTS_MODEL?: string;
+  GROQ_API_KEY?: string;
+  GROQ_MODEL?: string;
+  GROQ_WHISPER_MODEL?: string;
   SESSION_SECRET?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELE_BOT_TOKEN?: string;

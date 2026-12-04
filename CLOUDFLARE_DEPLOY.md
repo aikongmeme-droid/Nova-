@@ -31,6 +31,9 @@
    npx wrangler secret put GEMINI_API_KEY
    npx wrangler secret put TELEGRAM_BOT_TOKEN
    npx wrangler secret put SESSION_SECRET
+   # Опционально для автопереключения при 503 / 429 / таймауте:
+   npx wrangler secret put GEMINI_FALLBACK_API_KEY
+   npx wrangler secret put GROQ_API_KEY
    ```
    *(Поддерживаются также резервные имена токена: `TELE_BOT_TOKEN` и `BOT_TOKEN`.)*
 - **KV (`NOVA_KV`)**: в `wrangler.jsonc` уже добавлена секция `kv_namespaces` с `binding: "NOVA_KV"`, чтобы при деплоях через GitHub привязка создавалась и сохранялась автоматически. Единый профиль пользователя (`user:<telegram_user_id>`) с балансом, историей платежей Stars, журналом минут и сообщениями загружается и сохраняется через `GET/POST /api/user-state` (при отсутствии `NOVA_KV` срабатывает безопасный fallback).
@@ -42,5 +45,5 @@
 - **Framework preset**: `None` (отключить автоопределение, не Hydrogen)
 - **Build command**: `npm run build:cf`
 - **Deploy command**: `npx wrangler deploy`
-- **Variables and Secrets**: `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN` (или `TELE_BOT_TOKEN` / `BOT_TOKEN`)
+- **Variables and Secrets**: `GEMINI_API_KEY`, `GEMINI_FALLBACK_API_KEY`, `GROQ_API_KEY`, `TELEGRAM_BOT_TOKEN` (или `TELE_BOT_TOKEN` / `BOT_TOKEN`)
 - **KV Namespace Binding**: `NOVA_KV` (автоматически подключается из `wrangler.jsonc`)
