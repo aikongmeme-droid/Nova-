@@ -1,4 +1,4 @@
-import { fetchWithTimeout } from './aiFailover';
+import { fetchWithTimeout, parseAiJsonTurnPayload } from './aiFailover';
 import { getEmotionSpec, inferEmotionFromText } from './emotions';
 import { getLanguageSpec, normalizeToBcp47 } from './languageLock';
 import { extractKnownUserName } from './memoryHelpers';
@@ -166,7 +166,7 @@ Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId
           { role: 'user', content: userPrompt },
         ],
         temperature: 0.65,
-        max_tokens: 180,
+        max_tokens: 280,
       }),
     },
     params.timeoutMs
@@ -180,27 +180,8 @@ Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
-  const rawText = (data.choices?.[0]?.message?.content || '{}')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  let parsed: {
-    transcript?: string;
-    reply?: string;
-    emotionId?: string;
-    secondaryEmotionId?: string;
-    detectedLanguage?: string;
-    explicitLanguageSwitch?: string | null;
-    requestedArchetype?: string | null;
-    memoryFact?: string | null;
-    userMood?: string | null;
-  } = {};
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    parsed = { reply: rawText };
-  }
+  const rawText = (data.choices?.[0]?.message?.content || '{}').trim();
+  const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();
   const emotionId = parsed.emotionId

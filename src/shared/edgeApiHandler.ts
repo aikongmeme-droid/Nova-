@@ -61,6 +61,7 @@ import {
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   isRetryableAiStatus,
+  parseAiJsonTurnPayload,
 } from './aiFailover';
 import { callGroqChatFallback, type EdgeChatTurnOutput } from './groqFallback';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
@@ -1170,12 +1171,12 @@ async function callGeminiTtsEdge(params: {
       }
 
       const hasMore = i < attempts.length - 1;
-      if (!hasMore || !isRetryableAiStatus(attemptRes.status)) {
+      if (!hasMore || (!isRetryableAiStatus(attemptRes.status) && attemptRes.status !== 404)) {
         return '';
       }
     } catch (err) {
       const hasMore = i < attempts.length - 1;
-      if (!hasMore || !isRetryableAiFailure(err)) {
+      if (!hasMore) {
         return '';
       }
     }
@@ -1260,26 +1261,8 @@ async function callSingleGeminiChatEdge(params: {
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  let parsed: {
-    transcript?: string;
-    reply?: string;
-    emotionId?: string;
-    secondaryEmotionId?: string;
-    detectedLanguage?: string;
-    explicitLanguageSwitch?: string | null;
-    requestedArchetype?: string | null;
-    memoryFact?: string | null;
-    userMood?: string | null;
-  } = {};
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    parsed = { reply: rawText };
-  }
+  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}').trim();
+  const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();
   const emotionId = parsed.emotionId
@@ -1410,7 +1393,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       return { output, usedProvider: 'groq' };
     } catch (err) {
       lastError = err;
-      if (!hasNext || !isRetryableAiFailure(err)) {
+      if (!hasNext) {
         throw err;
       }
     }

@@ -129,7 +129,9 @@ export default function App() {
   const inFlightTurnCountRef = useRef<number>(0);
   const heldTurnSecondsRef = useRef<number>(0);
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
+  const memoryEnabledRef = useRef<boolean>(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
+  const subtitlesEnabledRef = useRef<boolean>(true);
   const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
   const lockedLanguageRef = useRef<string | null>(null);
   const [personalityArchetype, setPersonalityArchetype] =
@@ -229,6 +231,14 @@ export default function App() {
     minuteLedgerRef.current = minuteLedger;
   }, [minuteLedger]);
 
+  useEffect(() => {
+    memoryEnabledRef.current = memoryEnabled;
+  }, [memoryEnabled]);
+
+  useEffect(() => {
+    subtitlesEnabledRef.current = subtitlesEnabled;
+  }, [subtitlesEnabled]);
+
   const persistLocalSnapshot = useCallback(() => {
     if (!stateHydratedRef.current) return;
     saveLocalUserState({
@@ -240,15 +250,15 @@ export default function App() {
       payments: paymentsRef.current,
       minuteLedger: minuteLedgerRef.current,
       settings: {
-        memoryEnabled,
-        subtitlesEnabled,
+        memoryEnabled: memoryEnabledRef.current,
+        subtitlesEnabled: subtitlesEnabledRef.current,
         lockedLanguage: lockedLanguageRef.current,
         personalityArchetype: personalityArchetypeRef.current,
         personalityTraits: personalityTraitsRef.current,
       },
       updatedAt: Date.now(),
     });
-  }, [memoryEnabled, subtitlesEnabled]);
+  }, []);
 
   useEffect(() => {
     persistLocalSnapshot();
@@ -1108,11 +1118,13 @@ export default function App() {
           });
         } catch {
           refundFailedHeldTurnSeconds();
-          if (payload.fromVoiceSession) {
-            stopAllAudioPipeline();
+          if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
+            syncStatus('listening');
+            applyEmotionState('activelistening');
+          } else if (!isActiveRef.current) {
+            syncStatus('idle');
+            applyEmotionState('friendlysmile');
           }
-          syncStatus('idle');
-          applyEmotionState('friendlysmile');
           return;
         }
 
@@ -1132,11 +1144,13 @@ export default function App() {
 
         if (!res.ok) {
           refundFailedHeldTurnSeconds();
-          if (payload.fromVoiceSession) {
-            stopAllAudioPipeline();
+          if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
+            syncStatus('listening');
+            applyEmotionState('activelistening');
+          } else if (!isActiveRef.current) {
+            syncStatus('idle');
+            applyEmotionState('friendlysmile');
           }
-          syncStatus('idle');
-          applyEmotionState('friendlysmile');
           return;
         }
 
@@ -1264,11 +1278,17 @@ export default function App() {
             playbackRate: turnProsody.wavPlaybackRate,
             onProgress: (progress) => onPlaybackProgress(progress),
           })
-          .catch(() => {
-            if (isActiveRef.current) {
-              syncStatus('listening');
-            } else {
-              syncStatus('idle');
+          .catch(async () => {
+            if (data.reply && shouldSpeakOutLoud) {
+              await speechSyncRef.current.speakWithSynthesis(
+                data.reply,
+                data.lockedLanguage || data.detectedLanguage,
+                {
+                  rate: turnProsody.speakingRate,
+                  pitch: turnProsody.pitchShift,
+                  onProgress: (progress) => onPlaybackProgress(progress),
+                }
+              );
             }
           });
         if (shouldAwaitPlayback) {
@@ -1325,7 +1345,7 @@ export default function App() {
     [applyEmotionState, stopAllAudioPipeline, syncStatus]
   );
 
-  // Fallback VAD + MediaRecorder loop when WebSocket Live API isn't used
+  // Continuous fallback voice loop (SpeechRecognition auto-restart + MediaRecorder VAD) when WebSocket Live API isn't used
   const startFallbackVoiceLoop = useCallback(
     async (stream: MediaStream, sessionSeq: number) => {
       if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
@@ -1338,29 +1358,21 @@ export default function App() {
         try {
           await runTurnRequest({ fromVoiceSession: true });
         } catch {
-          stopAllAudioPipeline();
-          syncStatus('idle');
+          // Keep microphone listening continuously even if initial greeting request fails
         }
       } else {
         applyEmotionState('activelistening');
       }
 
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-
-      if (typeof MediaRecorder === 'undefined') {
-        stopAllAudioPipeline();
-        syncStatus('idle');
+      if (
+        !isActiveRef.current ||
+        voiceSessionSeqRef.current !== sessionSeq ||
+        balanceRef.current.totalSecondsRemaining <= 0
+      ) {
         return;
       }
-
-      const preferredMimeType =
-        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-          ? 'audio/webm;codecs=opus'
-          : MediaRecorder.isTypeSupported('audio/mp4')
-            ? 'audio/mp4'
-            : MediaRecorder.isTypeSupported('audio/webm')
-              ? 'audio/webm'
-              : '';
+      syncStatus('listening');
+      silenceTrackerRef.current.onVoiceActivity();
 
       const ctx =
         inputAudioCtxRef.current && inputAudioCtxRef.current.state !== 'closed'
@@ -1401,142 +1413,322 @@ export default function App() {
       );
 
       const dataArr = new Float32Array(analyser.fftSize);
-      let isRecordingSpeech = false;
-      let speechStartedAt = 0;
-      let silenceStartedAt = 0;
 
-      const recordNextUtterance = () => {
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-        let recorder: MediaRecorder;
-        try {
-          recorder = preferredMimeType
-            ? new MediaRecorder(stream, { mimeType: preferredMimeType })
-            : new MediaRecorder(stream);
-        } catch {
-          recorder = new MediaRecorder(stream);
+      const startMediaRecorderLoop = () => {
+        if (
+          !isActiveRef.current ||
+          voiceSessionSeqRef.current !== sessionSeq ||
+          balanceRef.current.totalSecondsRemaining <= 0
+        ) {
+          return;
         }
-        const effectiveMimeType = (recorder.mimeType || preferredMimeType || 'audio/webm').split(
-          ';'
-        )[0];
-
-        mediaRecorderRef.current = recorder;
-        fallbackChunksRef.current = [];
-        isRecordingSpeech = false;
-        speechStartedAt = 0;
-        silenceStartedAt = 0;
-        let discardSilentRoll = false;
-        let listeningStartedAt = Date.now();
-
-        recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) fallbackChunksRef.current.push(ev.data);
-        };
-
-        recorder.onstop = async () => {
-          if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
-            fallbackChunksRef.current = [];
-            return;
-          }
-          if (fallbackChunksRef.current.length === 0) {
-            fallbackTimerRef.current = window.setTimeout(() => {
-              fallbackTimerRef.current = null;
-              if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-                recordNextUtterance();
-              }
-            }, 120);
-            return;
-          }
-          if (discardSilentRoll) {
-            fallbackChunksRef.current = [];
-            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-              recordNextUtterance();
-            }
-            return;
-          }
-          const resolvedMimeType = (recorder.mimeType || effectiveMimeType || 'audio/webm').split(
-            ';'
-          )[0];
-          const blob = new Blob(fallbackChunksRef.current, { type: resolvedMimeType });
-          fallbackChunksRef.current = [];
-          if (blob.size < 1200 || inFlightFallbackTurnRef.current) {
-            if (statusRef.current === 'thinking') {
-              syncStatus('listening');
-            }
-            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-              recordNextUtterance();
-            }
-            return;
-          }
-          syncStatus('thinking');
-          inFlightFallbackTurnRef.current = true;
-          try {
-            const b64 = await blobToBase64(blob);
-            await runTurnRequest({
-              audioBase64: b64,
-              audioMimeType: resolvedMimeType,
-              fromVoiceSession: true,
-            });
-          } catch {
-            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-              stopAllAudioPipeline();
-              syncStatus('idle');
-            }
-          } finally {
-            inFlightFallbackTurnRef.current = false;
-          }
-          if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-            recordNextUtterance();
-          }
-        };
-
-        recorder.onerror = () => {
-          if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-          fallbackChunksRef.current = [];
-          if (fallbackTimerRef.current !== null) {
-            window.clearTimeout(fallbackTimerRef.current);
-            fallbackTimerRef.current = null;
-          }
-          fallbackTimerRef.current = window.setTimeout(() => {
-            fallbackTimerRef.current = null;
-            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-              recordNextUtterance();
-            }
-          }, 300);
-        };
-
-        try {
-          recorder.start(250);
-        } catch {
-          try {
-            recorder.start();
-          } catch {
-            stopAllAudioPipeline();
-            syncStatus('idle');
-            return;
-          }
+        if (typeof MediaRecorder === 'undefined') {
+          return;
         }
 
-        const pollVad = () => {
+        const preferredMimeType =
+          MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : MediaRecorder.isTypeSupported('audio/webm')
+                ? 'audio/webm'
+                : '';
+
+        let isRecordingSpeech = false;
+        let speechStartedAt = 0;
+        let silenceStartedAt = 0;
+
+        const recordNextUtterance = () => {
           if (
             !isActiveRef.current ||
             voiceSessionSeqRef.current !== sessionSeq ||
-            recorder.state !== 'recording'
+            balanceRef.current.totalSecondsRemaining <= 0
           ) {
             return;
           }
+          let recorder: MediaRecorder;
+          try {
+            recorder = preferredMimeType
+              ? new MediaRecorder(stream, { mimeType: preferredMimeType })
+              : new MediaRecorder(stream);
+          } catch {
+            try {
+              recorder = new MediaRecorder(stream);
+            } catch {
+              fallbackTimerRef.current = window.setTimeout(() => {
+                fallbackTimerRef.current = null;
+                recordNextUtterance();
+              }, 300);
+              return;
+            }
+          }
+          const effectiveMimeType = (recorder.mimeType || preferredMimeType || 'audio/webm').split(
+            ';'
+          )[0];
 
-          if (ctx.state === 'suspended') {
-            void ctx.resume().catch(() => {});
+          mediaRecorderRef.current = recorder;
+          fallbackChunksRef.current = [];
+          isRecordingSpeech = false;
+          speechStartedAt = 0;
+          silenceStartedAt = 0;
+          let discardSilentRoll = false;
+          let listeningStartedAt = Date.now();
+
+          recorder.ondataavailable = (ev) => {
+            if (ev.data.size > 0) fallbackChunksRef.current.push(ev.data);
+          };
+
+          recorder.onstop = async () => {
+            if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
+              fallbackChunksRef.current = [];
+              return;
+            }
+            if (fallbackChunksRef.current.length === 0) {
+              fallbackTimerRef.current = window.setTimeout(() => {
+                fallbackTimerRef.current = null;
+                recordNextUtterance();
+              }, 160);
+              return;
+            }
+            if (discardSilentRoll) {
+              fallbackChunksRef.current = [];
+              recordNextUtterance();
+              return;
+            }
+            const resolvedMimeType = (recorder.mimeType || effectiveMimeType || 'audio/webm').split(
+              ';'
+            )[0];
+            const blob = new Blob(fallbackChunksRef.current, { type: resolvedMimeType });
+            fallbackChunksRef.current = [];
+            if (blob.size < 900 || inFlightFallbackTurnRef.current) {
+              if (statusRef.current === 'thinking') {
+                syncStatus('listening');
+              }
+              recordNextUtterance();
+              return;
+            }
+            syncStatus('thinking');
+            inFlightFallbackTurnRef.current = true;
+            try {
+              const b64 = await blobToBase64(blob);
+              await runTurnRequest({
+                audioBase64: b64,
+                audioMimeType: resolvedMimeType,
+                fromVoiceSession: true,
+              });
+            } catch {
+              // Never stop microphone on transient AI/request failures; continue continuous dialogue
+            } finally {
+              inFlightFallbackTurnRef.current = false;
+            }
+            if (
+              isActiveRef.current &&
+              voiceSessionSeqRef.current === sessionSeq &&
+              balanceRef.current.totalSecondsRemaining > 0
+            ) {
+              silenceTrackerRef.current.onVoiceActivity();
+              syncStatus('listening');
+              recordNextUtterance();
+            }
+          };
+
+          recorder.onerror = () => {
+            if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
+            fallbackChunksRef.current = [];
+            if (fallbackTimerRef.current !== null) {
+              window.clearTimeout(fallbackTimerRef.current);
+              fallbackTimerRef.current = null;
+            }
+            fallbackTimerRef.current = window.setTimeout(() => {
+              fallbackTimerRef.current = null;
+              recordNextUtterance();
+            }, 250);
+          };
+
+          try {
+            recorder.start(250);
+          } catch {
+            try {
+              recorder.start();
+            } catch {
+              fallbackTimerRef.current = window.setTimeout(() => {
+                fallbackTimerRef.current = null;
+                recordNextUtterance();
+              }, 300);
+              return;
+            }
           }
 
-          // Do not record NOVA's own speaker output while she is speaking or thinking
-          if (statusRef.current !== 'listening') {
-            isRecordingSpeech = false;
-            silenceStartedAt = 0;
-            listeningStartedAt = Date.now();
+          const pollVad = () => {
+            if (
+              !isActiveRef.current ||
+              voiceSessionSeqRef.current !== sessionSeq ||
+              recorder.state !== 'recording'
+            ) {
+              return;
+            }
+
+            if (ctx.state === 'suspended') {
+              void ctx.resume().catch(() => {});
+            }
+
+            // Pause capture evaluation while NOVA is thinking or speaking
+            if (statusRef.current !== 'listening') {
+              isRecordingSpeech = false;
+              silenceStartedAt = 0;
+              listeningStartedAt = Date.now();
+              fallbackTimerRef.current = window.setTimeout(pollVad, 120);
+              return;
+            }
+
+            analyser.getFloatTimeDomainData(dataArr);
+            const rms = computeRmsLevel(dataArr);
+            setAudioLevel(rms);
+
+            const now = Date.now();
+            const silenceEval = silenceTrackerRef.current.evaluateSample({
+              status: statusRef.current,
+              rms,
+              nowMs: now,
+              timeoutMs: SILENCE_AUTO_STOP_MS,
+            });
+            if (silenceEval.shouldStop) {
+              discardSilentRoll = true;
+              stopAllAudioPipeline();
+              return;
+            }
+
+            if (rms > 0.015) {
+              if (!isRecordingSpeech) {
+                isRecordingSpeech = true;
+                speechStartedAt = now;
+              }
+              silenceStartedAt = 0;
+              if (now - speechStartedAt > 14000) {
+                isRecordingSpeech = false;
+                silenceStartedAt = 0;
+                recorder.stop();
+                return;
+              }
+            } else if (isRecordingSpeech) {
+              if (silenceStartedAt === 0) {
+                silenceStartedAt = now;
+              } else if (now - silenceStartedAt > 850) {
+                isRecordingSpeech = false;
+                silenceStartedAt = 0;
+                syncStatus('thinking');
+                recorder.stop();
+                return;
+              }
+            } else if (now - listeningStartedAt > 12000) {
+              discardSilentRoll = true;
+              recorder.stop();
+              return;
+            }
             fallbackTimerRef.current = window.setTimeout(pollVad, 120);
+          };
+
+          pollVad();
+        };
+
+        recordNextUtterance();
+      };
+
+      const canUseSpeechRec = speechSyncRef.current.isRecognitionSupported();
+      if (!canUseSpeechRec) {
+        startMediaRecorderLoop();
+        return;
+      }
+
+      let recognitionSwitchedToRecorder = false;
+      let sawRecognitionActivity = false;
+      let loudVoiceWithoutRecognitionSince = 0;
+
+      const switchToMediaRecorder = () => {
+        if (recognitionSwitchedToRecorder) return;
+        recognitionSwitchedToRecorder = true;
+        if (fallbackTimerRef.current !== null) {
+          window.clearTimeout(fallbackTimerRef.current);
+          fallbackTimerRef.current = null;
+        }
+        speechSyncRef.current.stopRecognition();
+        startMediaRecorderLoop();
+      };
+
+      const srStarted = speechSyncRef.current.startRecognition(
+        async (cleanTranscript) => {
+          sawRecognitionActivity = true;
+          loudVoiceWithoutRecognitionSince = 0;
+          if (
+            !isActiveRef.current ||
+            voiceSessionSeqRef.current !== sessionSeq ||
+            inFlightFallbackTurnRef.current
+          ) {
             return;
           }
+          silenceTrackerRef.current.onVoiceActivity();
+          speechSyncRef.current.pauseRecognition();
+          inFlightFallbackTurnRef.current = true;
+          syncStatus('thinking');
+          try {
+            await runTurnRequest({
+              textInput: cleanTranscript,
+              fromVoiceSession: true,
+            });
+          } catch {
+            // Never stop microphone on transient AI/request failures; stay listening
+          } finally {
+            inFlightFallbackTurnRef.current = false;
+          }
+          if (
+            isActiveRef.current &&
+            voiceSessionSeqRef.current === sessionSeq &&
+            !recognitionSwitchedToRecorder &&
+            balanceRef.current.totalSecondsRemaining > 0
+          ) {
+            silenceTrackerRef.current.onVoiceActivity();
+            syncStatus('listening');
+            applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
+            const resumed = speechSyncRef.current.resumeRecognition();
+            if (!resumed) {
+              switchToMediaRecorder();
+            }
+          }
+        },
+        undefined,
+        {
+          onSpeechActivity: () => {
+            sawRecognitionActivity = true;
+            loudVoiceWithoutRecognitionSince = 0;
+            silenceTrackerRef.current.onVoiceActivity();
+          },
+          onFatalError: () => {
+            if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+              switchToMediaRecorder();
+            }
+          },
+        }
+      );
 
+      if (!srStarted) {
+        switchToMediaRecorder();
+        return;
+      }
+
+      // Lightweight analyser loop for audio halo, 30s silence detection, and dead-SR auto-fallback
+      const pollSrAnalyser = () => {
+        if (
+          recognitionSwitchedToRecorder ||
+          !isActiveRef.current ||
+          voiceSessionSeqRef.current !== sessionSeq
+        ) {
+          return;
+        }
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        if (statusRef.current === 'listening') {
           analyser.getFloatTimeDomainData(dataArr);
           const rms = computeRmsLevel(dataArr);
           setAudioLevel(rms);
@@ -1549,45 +1741,25 @@ export default function App() {
             timeoutMs: SILENCE_AUTO_STOP_MS,
           });
           if (silenceEval.shouldStop) {
-            discardSilentRoll = true;
+            speechSyncRef.current.stopRecognition();
             stopAllAudioPipeline();
             return;
           }
 
-          if (rms > 0.022) {
-            if (!isRecordingSpeech) {
-              isRecordingSpeech = true;
-              speechStartedAt = now;
-            }
-            silenceStartedAt = 0;
-            if (now - speechStartedAt > 14000) {
-              isRecordingSpeech = false;
-              silenceStartedAt = 0;
-              recorder.stop();
+          if (rms > 0.025 && !sawRecognitionActivity) {
+            if (loudVoiceWithoutRecognitionSince === 0) {
+              loudVoiceWithoutRecognitionSince = now;
+            } else if (now - loudVoiceWithoutRecognitionSince > 2800) {
+              switchToMediaRecorder();
               return;
             }
-          } else if (isRecordingSpeech) {
-            if (silenceStartedAt === 0) {
-              silenceStartedAt = now;
-            } else if (now - silenceStartedAt > 850) {
-              isRecordingSpeech = false;
-              silenceStartedAt = 0;
-              syncStatus('thinking');
-              recorder.stop();
-              return;
-            }
-          } else if (now - listeningStartedAt > 12000) {
-            discardSilentRoll = true;
-            recorder.stop();
-            return;
+          } else {
+            loudVoiceWithoutRecognitionSince = 0;
           }
-          fallbackTimerRef.current = window.setTimeout(pollVad, 120);
-        };
-
-        pollVad();
+        }
+        fallbackTimerRef.current = window.setTimeout(pollSrAnalyser, 180);
       };
-
-      recordNextUtterance();
+      pollSrAnalyser();
     },
     [applyEmotionState, releaseAudioNodes, runTurnRequest, stopAllAudioPipeline, syncStatus]
   );
@@ -2030,11 +2202,8 @@ export default function App() {
         } else if (msg.type === 'live_closed') {
           triggerFallback();
         } else if (msg.type === 'error') {
-          if (msg.fallbackRecommended) {
+          if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
             triggerFallback();
-          } else if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
-            stopAllAudioPipeline();
-            syncStatus('idle');
           }
         }
       } catch {

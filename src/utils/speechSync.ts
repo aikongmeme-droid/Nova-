@@ -186,12 +186,32 @@ export function selectNativeFemaleVoice(
   return selectBestCompatibleVoice(voices, bcp47);
 }
 
+export const SPEECH_RECOGNITION_RESTART_DELAY_MS = 250;
+
+const FATAL_RECOGNITION_ERRORS = new Set([
+  'not-allowed',
+  'service-not-allowed',
+  'audio-capture',
+  'language-not-supported',
+  'network',
+]);
+
+export interface StartRecognitionOptions {
+  onSpeechActivity?: () => void;
+  onFatalError?: (err: string) => void;
+  recognitionCtor?: SpeechRecognitionCtor;
+}
+
 export class SpeechSyncController {
   private currentLang: string;
   private recognition: BrowserSpeechRecognition | null = null;
+  private recognitionCtorOverride: SpeechRecognitionCtor | null = null;
   private isListening = false;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private onTranscriptCb: ((text: string) => void) | null = null;
   private onErrorCb: ((err: string) => void) | null = null;
+  private onSpeechActivityCb: (() => void) | null = null;
+  private onFatalErrorCb: ((err: string) => void) | null = null;
   private activeSynthCleanup: ((fromCancel: boolean) => void) | null = null;
 
   constructor(initialLang = 'en-US') {
@@ -206,21 +226,14 @@ export class SpeechSyncController {
         // ignore synthesis warmup errors
       }
     }
-    const Ctor = getSpeechRecognitionCtor();
-    if (Ctor) {
-      try {
-        this.recognition = new Ctor();
-        this.recognition.lang = initialLang;
-        this.recognition.continuous = true;
-        this.recognition.interimResults = false;
-      } catch {
-        this.recognition = null;
-      }
-    }
   }
 
   public getLanguage(): string {
     return this.currentLang;
+  }
+
+  public isRecognitionActive(): boolean {
+    return this.isListening;
   }
 
   public setLanguage(nextLang: string | null | undefined): void {
@@ -234,34 +247,80 @@ export class SpeechSyncController {
         try {
           this.recognition.stop();
         } catch {
-          // ignore
+          // ignore; onend will schedule clean restart in new language
         }
       }
     }
   }
 
   public isRecognitionSupported(): boolean {
-    return getSpeechRecognitionCtor() !== null;
+    return (this.recognitionCtorOverride ?? getSpeechRecognitionCtor()) !== null;
   }
 
-  public startRecognition(
-    onTranscript: (text: string) => void,
-    onError?: (err: string) => void
-  ): boolean {
-    const Ctor = getSpeechRecognitionCtor();
+  private clearRestartTimer(): void {
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
+  private teardownActiveRecognitionInstance(): void {
+    this.clearRestartTimer();
+    if (this.recognition) {
+      try {
+        this.recognition.onresult = null;
+        this.recognition.onerror = null;
+        this.recognition.onend = null;
+        this.recognition.stop();
+      } catch {
+        // ignore
+      }
+      this.recognition = null;
+    }
+  }
+
+  private scheduleRecognitionRestart(expectedRec: BrowserSpeechRecognition): void {
+    if (!this.isListening || this.recognition !== expectedRec) return;
+    if (this.restartTimer !== null) return;
+
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (!this.isListening || this.recognition !== expectedRec) return;
+      const targetLang =
+        this.currentLang ||
+        (typeof navigator !== 'undefined' && navigator.language) ||
+        'ru-RU';
+      expectedRec.lang = targetLang;
+      try {
+        expectedRec.start();
+      } catch {
+        // If reusing the same instance throws (common in Chrome/WebView after onend/no-speech),
+        // spin up a fresh instance immediately with the same callbacks.
+        if (this.isListening) {
+          this.spawnAndStartRecognition();
+        }
+      }
+    }, SPEECH_RECOGNITION_RESTART_DELAY_MS);
+  }
+
+  private spawnAndStartRecognition(): boolean {
+    const Ctor = this.recognitionCtorOverride ?? getSpeechRecognitionCtor();
     if (!Ctor) return false;
 
-    this.stopRecognition();
-    this.onTranscriptCb = onTranscript;
-    this.onErrorCb = onError ?? null;
-    this.isListening = true;
+    this.teardownActiveRecognitionInstance();
+    if (!this.isListening) return false;
 
     const rec = new Ctor();
-    rec.lang = this.currentLang;
+    const targetLang =
+      this.currentLang ||
+      (typeof navigator !== 'undefined' && navigator.language) ||
+      'ru-RU';
+    rec.lang = targetLang;
     rec.continuous = true;
-    rec.interimResults = false;
+    rec.interimResults = true;
 
     rec.onresult = (event) => {
+      this.onSpeechActivityCb?.();
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
         if (res.isFinal) {
@@ -274,18 +333,25 @@ export class SpeechSyncController {
     };
 
     rec.onerror = (ev) => {
-      if (ev.error === 'aborted' || ev.error === 'no-speech') return;
-      this.onErrorCb?.(ev.error);
+      const errCode = String(ev?.error || '');
+      if (errCode === 'no-speech' || errCode === 'aborted') {
+        // Auto-restart via 200-300ms backoff while active
+        this.scheduleRecognitionRestart(rec);
+        return;
+      }
+      this.onErrorCb?.(errCode);
+      if (FATAL_RECOGNITION_ERRORS.has(errCode)) {
+        this.isListening = false;
+        this.teardownActiveRecognitionInstance();
+        this.onFatalErrorCb?.(errCode);
+        return;
+      }
+      this.scheduleRecognitionRestart(rec);
     };
 
     rec.onend = () => {
       if (this.isListening && this.recognition === rec) {
-        rec.lang = this.currentLang;
-        try {
-          rec.start();
-        } catch {
-          // ignore rapid restart errors
-        }
+        this.scheduleRecognitionRestart(rec);
       }
     };
 
@@ -294,23 +360,55 @@ export class SpeechSyncController {
       rec.start();
       return true;
     } catch {
-      this.recognition = null;
+      if (this.recognition === rec) {
+        this.recognition = null;
+      }
       this.isListening = false;
       return false;
     }
   }
 
+  public startRecognition(
+    onTranscript: (text: string) => void,
+    onError?: (err: string) => void,
+    options?: StartRecognitionOptions
+  ): boolean {
+    if (options?.recognitionCtor) {
+      this.recognitionCtorOverride = options.recognitionCtor;
+    }
+    const Ctor = this.recognitionCtorOverride ?? getSpeechRecognitionCtor();
+    if (!Ctor) return false;
+
+    this.pauseRecognition();
+    this.onTranscriptCb = onTranscript;
+    this.onErrorCb = onError ?? null;
+    this.onSpeechActivityCb = options?.onSpeechActivity ?? null;
+    this.onFatalErrorCb = options?.onFatalError ?? null;
+    this.isListening = true;
+
+    return this.spawnAndStartRecognition();
+  }
+
+  public pauseRecognition(): void {
+    this.isListening = false;
+    this.teardownActiveRecognitionInstance();
+  }
+
+  public resumeRecognition(): boolean {
+    if (!this.onTranscriptCb) return false;
+    const Ctor = this.recognitionCtorOverride ?? getSpeechRecognitionCtor();
+    if (!Ctor) return false;
+    this.isListening = true;
+    return this.spawnAndStartRecognition();
+  }
+
   public stopRecognition(): void {
     this.isListening = false;
-    if (this.recognition) {
-      try {
-        this.recognition.onend = null;
-        this.recognition.stop();
-      } catch {
-        // ignore
-      }
-      this.recognition = null;
-    }
+    this.onTranscriptCb = null;
+    this.onErrorCb = null;
+    this.onSpeechActivityCb = null;
+    this.onFatalErrorCb = null;
+    this.teardownActiveRecognitionInstance();
   }
 
   public speakWithSynthesis(
@@ -341,8 +439,8 @@ export class SpeechSyncController {
     return new Promise((resolve) => {
       let settled = false;
       const estimatedMs = Math.min(
-        28000,
-        Math.max(2200, Math.round((text.length * 88) / rate))
+        18000,
+        Math.max(1800, Math.round((text.length * 88) / rate))
       );
       const startedAt = Date.now();
       let boundarySeen = false;

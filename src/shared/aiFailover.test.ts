@@ -9,11 +9,12 @@ import {
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
+  parseAiJsonTurnPayload,
   restoreFailedTurnSeconds,
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts sets 5s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
+test('buildAiChatAttempts sets 8s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
     GEMINI_MODEL: 'gemini-3.5-flash-lite',
@@ -27,7 +28,7 @@ test('buildAiChatAttempts sets 5s timeout on primary Gemini and switches immedia
   assert.equal(attempts[0].apiKey, 'primary-gemini-key');
   assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
-  assert.equal(attempts[0].timeoutMs, 5000);
+  assert.equal(attempts[0].timeoutMs, 8000);
 
   // Groq must be tried immediately next (zero extra pauses) using fast llama-3.1-8b-instant
   assert.equal(attempts[1].provider, 'groq');
@@ -140,3 +141,21 @@ test('restoreFailedTurnSeconds accurately refunds free and paid seconds back up 
   assert.equal(restored.paidSecondsRemaining, 100);
   assert.equal(restored.totalSecondsRemaining, 103);
 });
+
+test('parseAiJsonTurnPayload handles fenced JSON, prose wrappers, userTranscript fallback, and plain text', () => {
+  const fenced = parseAiJsonTurnPayload('```json\n{"userTranscript":"Привет","reply":"Привет! Рада тебя слышать.","emotionId":"happy"}\n```');
+  assert.equal(fenced.transcript, 'Привет');
+  assert.equal(fenced.reply, 'Привет! Рада тебя слышать.');
+  assert.equal(fenced.emotionId, 'happy');
+
+  const proseWrapped = parseAiJsonTurnPayload('Here is JSON:\n{"reply":"Всё хорошо!","detectedLanguage":"ru-RU"}\nDone.');
+  assert.equal(proseWrapped.reply, 'Всё хорошо!');
+  assert.equal(proseWrapped.detectedLanguage, 'ru-RU');
+
+  const plain = parseAiJsonTurnPayload('Привет, я здесь и слушаю тебя.');
+  assert.equal(plain.reply, 'Привет, я здесь и слушаю тебя.');
+
+  const empty = parseAiJsonTurnPayload('   ');
+  assert.equal(empty.reply, '');
+});
+

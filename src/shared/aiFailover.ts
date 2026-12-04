@@ -1,15 +1,15 @@
-export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const DEFAULT_GROQ_CHAT_MODEL = 'llama-3.1-8b-instant';
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const PRIMARY_GEMINI_TIMEOUT_MS = 5000;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 5000;
-export const GROQ_FAST_TIMEOUT_MS = 6000;
-export const PRIMARY_TTS_TIMEOUT_MS = 2800;
-export const FALLBACK_TTS_TIMEOUT_MS = 2800;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 8000;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
+export const GROQ_FAST_TIMEOUT_MS = 8000;
+export const PRIMARY_TTS_TIMEOUT_MS = 4500;
+export const FALLBACK_TTS_TIMEOUT_MS = 4500;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
@@ -53,7 +53,7 @@ function cleanEnvValue(value: string | undefined | null): string {
 
 function resolvePrimaryGeminiTimeoutMs(env: AiFailoverEnvConfig): number {
   const parsed = Number(env.GEMINI_PRIMARY_TIMEOUT_MS);
-  if (Number.isFinite(parsed) && parsed >= 1000 && parsed <= 10000) {
+  if (Number.isFinite(parsed) && parsed >= 1000 && parsed <= 15000) {
     return Math.round(parsed);
   }
   return PRIMARY_GEMINI_TIMEOUT_MS;
@@ -443,3 +443,74 @@ export function restoreFailedTurnSeconds<
     totalSecondsRemaining: nextTotal,
   };
 }
+
+export interface NormalizedAiTurnJson {
+  transcript?: string;
+  userTranscript?: string;
+  reply?: string;
+  emotionId?: string;
+  secondaryEmotionId?: string;
+  detectedLanguage?: string;
+  explicitLanguageSwitch?: string | null;
+  requestedArchetype?: string | null;
+  memoryFact?: string | null;
+  userMood?: string | null;
+}
+
+/**
+ * Parses model output reliably into unified `{ transcript, reply, ... }` JSON
+ * even when upstream wraps JSON in markdown fences or extra prose.
+ */
+export function parseAiJsonTurnPayload(rawText: string): NormalizedAiTurnJson {
+  const trimmed = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!trimmed) {
+    return { reply: '' };
+  }
+
+  const tryParseObject = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const val = JSON.parse(candidate);
+      return val && typeof val === 'object' && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let obj = tryParseObject(trimmed);
+  if (!obj) {
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      obj = tryParseObject(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+  }
+
+  if (!obj) {
+    return { reply: trimmed };
+  }
+
+  const pickStr = (key: string): string | undefined =>
+    typeof obj?.[key] === 'string' ? (obj[key] as string) : undefined;
+  const pickNullableStr = (key: string): string | null | undefined =>
+    obj?.[key] === null ? null : typeof obj?.[key] === 'string' ? (obj[key] as string) : undefined;
+
+  const transcript = pickStr('transcript') ?? pickStr('userTranscript');
+  return {
+    transcript,
+    userTranscript: pickStr('userTranscript') ?? transcript,
+    reply: pickStr('reply') ?? pickStr('text') ?? pickStr('message') ?? '',
+    emotionId: pickStr('emotionId'),
+    secondaryEmotionId: pickStr('secondaryEmotionId'),
+    detectedLanguage: pickStr('detectedLanguage'),
+    explicitLanguageSwitch: pickNullableStr('explicitLanguageSwitch'),
+    requestedArchetype: pickNullableStr('requestedArchetype'),
+    memoryFact: pickNullableStr('memoryFact'),
+    userMood: pickNullableStr('userMood'),
+  };
+}
+

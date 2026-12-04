@@ -64,6 +64,7 @@ import {
   buildAiTtsAttempts,
   formatFriendlyAiError,
   isRetryableAiFailure,
+  parseAiJsonTurnPayload,
 } from '../src/shared/aiFailover';
 import { callGroqChatFallback } from '../src/shared/groqFallback';
 import { verifySessionToken } from './auth';
@@ -149,7 +150,7 @@ async function executeOrderedAttempts<T>(
       return await attempts[i].run();
     } catch (err) {
       lastError = err;
-      if (!hasNext || !isRetryableAiFailure(err)) {
+      if (!hasNext) {
         throw err;
       }
     }
@@ -370,17 +371,21 @@ export async function runNovaChatTurn(params: {
             attempt.label
           );
           const rawText = (response.text ?? '{}').trim();
+          const parsedObj = parseAiJsonTurnPayload(rawText);
+          if (!parsedObj.reply && !(params.audioBase64 && !params.textInput?.trim())) {
+            throw new Error('Gemini returned empty reply');
+          }
           usedChatProvider = 'gemini';
-          return JSON.parse(rawText) as {
-            userTranscript?: string;
-            reply?: string;
-            emotionId?: string;
-            secondaryEmotionId?: string;
-            detectedLanguage?: string;
-            explicitLanguageSwitch?: string;
-            requestedArchetype?: string;
-            memoryFact?: string;
-            userMood?: string;
+          return {
+            userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
+            reply: parsedObj.reply,
+            emotionId: parsedObj.emotionId,
+            secondaryEmotionId: parsedObj.secondaryEmotionId,
+            detectedLanguage: parsedObj.detectedLanguage,
+            explicitLanguageSwitch: parsedObj.explicitLanguageSwitch ?? undefined,
+            requestedArchetype: parsedObj.requestedArchetype ?? undefined,
+            memoryFact: parsedObj.memoryFact ?? undefined,
+            userMood: parsedObj.userMood ?? undefined,
           };
         }
 
@@ -693,7 +698,7 @@ async function detectLanguageWithAi(sampleText: string): Promise<string | null> 
   try {
     const res = await withTimeout(
       getAiClient().models.generateContent({
-        model: 'gemini-3.5-flash-lite',
+        model: 'gemini-3.1-flash-lite',
         contents: `Identify the exact BCP-47 language tag (for example: en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES, fr-FR, de-DE, zh-CN, ja-JP, ko-KR, fi-FI, cs-CZ, id-ID) of this message. Return only JSON.\n\nMessage: ${JSON.stringify(
           sampleText.slice(0, 320)
         )}`,
@@ -845,7 +850,7 @@ async function extractMemoryInBackground(userId: string, userText: string, assis
 
     const ai = getAiClient();
     const resp = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
+      model: 'gemini-3.1-flash-lite',
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.\n\nUser: ${userText}\nNOVA: ${assistantText}`,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
