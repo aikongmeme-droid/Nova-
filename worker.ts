@@ -30,15 +30,33 @@ export interface Env {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const apiResponse = await handleEdgeApiRequest(request, {
-      ...env,
-      runtimeName: 'cloudflare-worker',
-    });
-    if (apiResponse) {
-      return apiResponse;
-    }
+    try {
+      const apiResponse = await handleEdgeApiRequest(request, {
+        ...env,
+        runtimeName: 'cloudflare-worker',
+      });
+      if (apiResponse) {
+        return apiResponse;
+      }
 
-    // Serve static dist/ assets and SPA index.html
-    return env.ASSETS.fetch(request);
+      // Serve static dist/ assets and SPA index.html
+      return env.ASSETS.fetch(request);
+    } catch (err) {
+      const url = new URL(request.url);
+      if (url.pathname.startsWith('/api/')) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : 'Unexpected server error',
+            minutesDeducted: false,
+          }),
+          {
+            status: url.pathname === '/api/chat' || url.pathname === '/api/chat/turn' ? 200 : 500,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
+      return env.ASSETS.fetch(request);
+    }
   },
 };

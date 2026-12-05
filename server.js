@@ -6,8 +6,8 @@ import path3 from "node:path";
 import express from "express";
 
 // src/shared/aiFailover.ts
-var DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash";
-var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+var DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.1-flash-lite";
+var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen";
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
 var DEFAULT_GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
@@ -61,42 +61,45 @@ function buildAiChatAttempts(env) {
   const fallbackKey = cleanEnvValue(env.GEMINI_FALLBACK_API_KEY);
   const groqKey = cleanEnvValue(env.GROQ_API_KEY);
   const primaryModel = cleanEnvValue(env.GEMINI_MODEL) || DEFAULT_GEMINI_CHAT_MODEL;
-  const fallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL) || DEFAULT_GEMINI_FALLBACK_MODEL;
+  const explicitFallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL);
+  const fallbackModel = explicitFallbackModel || DEFAULT_GEMINI_FALLBACK_MODEL;
   const groqModel = cleanEnvValue(env.GROQ_MODEL) || DEFAULT_GROQ_CHAT_MODEL;
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
   const attempts = [];
   const seenGemini = /* @__PURE__ */ new Set();
-  const pushGemini = (label, apiKey, model, timeoutMs) => {
+  const pushGemini = (usedKey, label, apiKey, model, timeoutMs) => {
     if (!apiKey || !model) return;
     const dedupeKey = `${apiKey}::${model}`;
     if (seenGemini.has(dedupeKey)) return;
     seenGemini.add(dedupeKey);
     attempts.push({
       provider: "gemini",
+      usedKey,
       label,
       apiKey,
       model,
       timeoutMs
     });
   };
+  pushGemini("key1", "primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (groqKey) {
     attempts.push({
       provider: "groq",
-      label: "groq_primary",
+      usedKey: "key2",
+      label: "groq_fallback",
       apiKey: groqKey,
       model: groqModel,
       whisperModel: groqWhisperModel,
       timeoutMs: GROQ_FAST_TIMEOUT_MS
     });
   }
-  pushGemini("primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (fallbackKey && fallbackKey !== primaryKey) {
-    pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
-    pushGemini("fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
+    pushGemini("key2", "fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
+    pushGemini("key2", "fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
-  if (primaryKey && fallbackModel !== primaryModel) {
-    pushGemini("primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
+  if (primaryKey && explicitFallbackModel && explicitFallbackModel !== primaryModel) {
+    pushGemini("key1", "primary_key_fallback_model", primaryKey, explicitFallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
   return attempts;
 }
@@ -107,25 +110,26 @@ function buildAiTtsAttempts(env, options) {
   const fallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_TTS_MODEL) || options?.defaultFallbackModel || DEFAULT_GEMINI_FALLBACK_TTS_MODEL;
   const attempts = [];
   const seen = /* @__PURE__ */ new Set();
-  const push = (label, apiKey, model, timeoutMs) => {
+  const push = (usedKey, label, apiKey, model, timeoutMs) => {
     if (!apiKey || !model) return;
     const dedupeKey = `${apiKey}::${model}`;
     if (seen.has(dedupeKey)) return;
     seen.add(dedupeKey);
     attempts.push({
       provider: "gemini",
+      usedKey,
       label,
       apiKey,
       model,
       timeoutMs
     });
   };
-  push("primary", primaryKey, primaryModel, PRIMARY_TTS_TIMEOUT_MS);
+  push("key1", "primary", primaryKey, primaryModel, PRIMARY_TTS_TIMEOUT_MS);
   if (fallbackKey && fallbackKey !== primaryKey) {
-    push("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_TTS_TIMEOUT_MS);
-    push("fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
+    push("key2", "fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_TTS_TIMEOUT_MS);
+    push("key2", "fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
   } else if (primaryKey && fallbackModel !== primaryModel) {
-    push("primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
+    push("key1", "primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
   }
   return attempts;
 }
@@ -4597,11 +4601,14 @@ ${userText}`;
   const rawText = (data.choices?.[0]?.message?.content || "{}").trim();
   const parsed = parseAiJsonTurnPayload(rawText);
   const reply = (parsed.reply || "").trim();
+  if (!reply && !(params.audioBase64 && !params.textInput)) {
+    throw new Error("Groq returned empty reply");
+  }
   const emotionId = parsed.emotionId ? getEmotionSpec(parsed.emotionId).id : inferEmotionFromText(reply || "I'm here with you.", "assistant").id;
   const detectedLanguage = normalizeToBcp47(parsed.detectedLanguage) || whisperDetectedLanguage || normalizeToBcp47(params.lockedLanguage) || "en-US";
   return {
     transcript: (parsed.transcript || userText || "").trim(),
-    reply: reply || "I'm right here with you. Tell me what's on your mind.",
+    reply,
     emotionId,
     secondaryEmotionId: parsed.secondaryEmotionId ? getEmotionSpec(parsed.secondaryEmotionId).id : void 0,
     detectedLanguage,
@@ -5100,6 +5107,7 @@ async function runNovaChatTurn(params) {
     }
   };
   let usedChatProvider = "gemini";
+  let usedChatKey = "key1";
   const chatAttempts = buildAiChatAttempts(process.env);
   const parsed = await executeOrderedAttempts(
     chatAttempts.map((attempt) => ({
@@ -5127,6 +5135,7 @@ async function runNovaChatTurn(params) {
             throw new Error("Gemini returned empty reply");
           }
           usedChatProvider = "gemini";
+          usedChatKey = attempt.usedKey;
           return {
             userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
             reply: parsedObj.reply,
@@ -5156,6 +5165,7 @@ async function runNovaChatTurn(params) {
           recentMessages
         });
         usedChatProvider = "groq";
+        usedChatKey = attempt.usedKey;
         return {
           userTranscript: groqOut.transcript,
           reply: groqOut.reply,
@@ -5353,6 +5363,7 @@ async function runNovaChatTurn(params) {
     userTranscript,
     reply,
     provider: usedChatProvider,
+    usedKey: usedChatKey,
     emotionId: emotionSpec.id,
     emotionFile: emotionSpec.file,
     emotionLabel: emotionSpec.label,
@@ -6561,9 +6572,10 @@ async function startServer() {
       const memories = getUserMemories(userId, 100);
       const payments = getAllPaymentOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
-      res.json({
+      res.status(200).json({
         ok: true,
         ...result,
+        usedKey: result.usedKey || "key1",
         provider: result.provider || "gemini",
         mode: resolveNovaMode(balance),
         balance,
@@ -6578,9 +6590,19 @@ async function startServer() {
       });
     } catch (err) {
       console.error("Chat turn error:", err);
-      const currentUserId = authenticateExistingRequest(req);
-      const currentBalance = currentUserId ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0) : void 0;
-      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+      let currentBalance;
+      try {
+        const currentUserId = authenticateExistingRequest(req);
+        if (currentUserId) {
+          currentBalance = getOrRefreshUserBalance(
+            currentUserId,
+            Number(req.body?.tzOffsetMinutes) || 0
+          );
+        }
+      } catch {
+        currentBalance = void 0;
+      }
+      res.status(200).json({
         ok: false,
         error: formatFriendlyAiError(err),
         minutesDeducted: false,

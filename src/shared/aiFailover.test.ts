@@ -17,47 +17,49 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts prioritizes fast Groq (4000ms) first and switches immediately to Gemini (8000ms) on failure/timeout', () => {
+test('buildAiChatAttempts strictly puts Key #1 GEMINI_API_KEY (usedKey: key1) first and Key #2 GROQ_API_KEY (usedKey: key2) second', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
-    GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
-    GEMINI_FALLBACK_MODEL: 'gemini-3.1-flash-lite',
-    GROQ_API_KEY: 'primary-groq-key',
+    GROQ_API_KEY: 'secondary-groq-key',
   });
 
   assert.equal(HISTORY_CONTEXT_LIMIT, 6);
-  assert.equal(attempts[0].provider, 'groq');
-  assert.equal(attempts[0].label, 'groq_primary');
-  assert.equal(attempts[0].apiKey, 'primary-groq-key');
+  assert.equal(attempts.length, 2);
+
+  // Key #1: GEMINI_API_KEY (8000ms timeout) runs exclusively first
+  assert.equal(attempts[0].provider, 'gemini');
+  assert.equal(attempts[0].usedKey, 'key1');
+  assert.equal(attempts[0].label, 'primary');
+  assert.equal(attempts[0].apiKey, 'primary-gemini-key');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.equal(attempts[0].timeoutMs, 8000);
+
+  // Key #2: GROQ_API_KEY (4000ms timeout) runs ONLY sequentially if Key #1 fails/missing
+  assert.equal(attempts[1].provider, 'groq');
+  assert.equal(attempts[1].usedKey, 'key2');
+  assert.equal(attempts[1].label, 'groq_fallback');
+  assert.equal(attempts[1].apiKey, 'secondary-groq-key');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[0].timeoutMs, GROQ_FAST_TIMEOUT_MS);
-  assert.equal(attempts[0].timeoutMs, 4000);
-
-  // Key #2 (GEMINI_API_KEY, default gemini-2.5-flash, 8000ms timeout) runs next with zero pause
-  assert.equal(attempts[1].provider, 'gemini');
-  assert.equal(attempts[1].label, 'primary');
-  assert.equal(attempts[1].apiKey, 'primary-gemini-key');
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash');
-  assert.equal(attempts[1].model, 'gemini-2.5-flash');
-  assert.equal(attempts[1].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
-  assert.equal(attempts[1].timeoutMs, 8000);
-
-  // Secondary Gemini fallback key still remains available in reserve
-  assert.ok(attempts.slice(2).some((a) => a.provider === 'gemini' && a.apiKey === 'fallback-gemini-key'));
+  assert.equal(attempts[1].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[1].timeoutMs, GROQ_FAST_TIMEOUT_MS);
+  assert.equal(attempts[1].timeoutMs, 4000);
 });
 
-test('buildAiChatAttempts uses GEMINI_API_KEY (8000ms) -> GEMINI_FALLBACK_API_KEY cleanly when GROQ_API_KEY is absent', () => {
+test('buildAiChatAttempts uses GEMINI_API_KEY -> GEMINI_FALLBACK_API_KEY cleanly when GROQ_API_KEY is absent', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
     GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
   });
 
   assert.equal(attempts[0].provider, 'gemini');
+  assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'primary-gemini-key');
-  assert.equal(attempts[0].model, 'gemini-2.5-flash');
+  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
   assert.equal(attempts[0].timeoutMs, 8000);
   assert.equal(attempts[1].provider, 'gemini');
+  assert.equal(attempts[1].usedKey, 'key2');
   assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
 });
 

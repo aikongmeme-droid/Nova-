@@ -184,6 +184,9 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1
   const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();
+  if (!reply && !(params.audioBase64 && !params.textInput)) {
+    throw new Error('Groq returned empty reply');
+  }
   const emotionId = parsed.emotionId
     ? getEmotionSpec(parsed.emotionId).id
     : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
@@ -195,7 +198,7 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1
 
   return {
     transcript: (parsed.transcript || userText || '').trim(),
-    reply: reply || "I'm right here with you. Tell me what's on your mind.",
+    reply,
     emotionId,
     secondaryEmotionId: parsed.secondaryEmotionId
       ? getEmotionSpec(parsed.secondaryEmotionId).id

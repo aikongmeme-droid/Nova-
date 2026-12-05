@@ -174,6 +174,7 @@ export async function runNovaChatTurn(params: {
   userTranscript: string;
   reply: string;
   provider?: 'gemini' | 'groq';
+  usedKey?: 'key1' | 'key2';
   emotionId: string;
   emotionFile: string;
   emotionLabel?: string;
@@ -354,6 +355,7 @@ export async function runNovaChatTurn(params: {
   };
 
   let usedChatProvider: 'gemini' | 'groq' = 'gemini';
+  let usedChatKey: 'key1' | 'key2' = 'key1';
   const chatAttempts = buildAiChatAttempts(process.env);
   const parsed = await executeOrderedAttempts(
     chatAttempts.map((attempt) => ({
@@ -386,6 +388,7 @@ export async function runNovaChatTurn(params: {
             throw new Error('Gemini returned empty reply');
           }
           usedChatProvider = 'gemini';
+          usedChatKey = attempt.usedKey;
           return {
             userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
             reply: parsedObj.reply,
@@ -417,6 +420,7 @@ export async function runNovaChatTurn(params: {
         });
 
         usedChatProvider = 'groq';
+        usedChatKey = attempt.usedKey;
         return {
           userTranscript: groqOut.transcript,
           reply: groqOut.reply,
@@ -675,6 +679,7 @@ export async function runNovaChatTurn(params: {
     userTranscript,
     reply,
     provider: usedChatProvider,
+    usedKey: usedChatKey,
     emotionId: emotionSpec.id,
     emotionFile: emotionSpec.file,
     emotionLabel: emotionSpec.label,

@@ -1266,6 +1266,9 @@ async function callSingleGeminiChatEdge(params: {
   const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();
+  if (!reply && !(params.audioBase64 && !params.textInput)) {
+    throw new Error('Gemini returned empty reply');
+  }
   const emotionId = parsed.emotionId
     ? getEmotionSpec(parsed.emotionId).id
     : inferEmotionFromText(reply || "I'm here with you.", 'assistant').id;
@@ -1276,11 +1279,7 @@ async function callSingleGeminiChatEdge(params: {
 
   return {
     transcript: (parsed.transcript || params.textInput || '').trim(),
-    reply:
-      reply ||
-      (params.audioBase64 && !params.textInput
-        ? ''
-        : "I'm right here with you. Tell me what's on your mind."),
+    reply,
     emotionId,
     secondaryEmotionId: parsed.secondaryEmotionId
       ? getEmotionSpec(parsed.secondaryEmotionId).id
@@ -1307,7 +1306,7 @@ async function callAiChatWithFallbackEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
-}): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq' }> {
+}): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq'; usedKey: 'key1' | 'key2' }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
@@ -1355,6 +1354,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   }
 
   const attempts = buildAiChatAttempts(params.env);
+  if (attempts.length === 0) {
+    throw new Error('AI keys are not configured on the server.');
+  }
   let lastError: unknown;
 
   for (let i = 0; i < attempts.length; i++) {
@@ -1372,7 +1374,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           audioBase64: params.audioBase64,
           lockedLanguage: params.lockedLanguage,
         });
-        return { output, usedProvider: 'gemini' };
+        return { output, usedProvider: 'gemini', usedKey: attempt.usedKey };
       }
 
       const output = await callGroqChatFallback({
@@ -1391,7 +1393,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         archetypeId: params.archetypeId,
         recentMessages: params.recentMessages,
       });
-      return { output, usedProvider: 'groq' };
+      return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
     } catch (err) {
       lastError = err;
       if (!hasNext) {
@@ -2332,156 +2334,115 @@ export async function handleEdgeApiRequest(
   }
 
   if ((pathname === '/api/chat' || pathname === '/api/chat/turn') && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
-      userId?: string;
-      tgInitData?: string;
-      sessionToken?: string;
-      tzOffsetMinutes?: number;
-      elapsedSeconds?: number;
-      textInput?: string;
-      message?: string;
-      transcript?: string;
-      audioBase64?: string;
-      audioMimeType?: string;
-      hintLanguage?: string;
-      lockedLanguage?: string | null;
-      personalityArchetype?: string;
-      personalityTraits?: PersonalityTraits;
-      clientHistory?: Array<{
-        id: number;
-        role: string;
-        content: string;
-        language?: string | null;
-        emotion?: string | null;
-        createdAt: number | string;
-      }>;
-      generateVoice?: boolean;
-    };
+    let recordForError: EdgeUserRecord | null = null;
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        userId?: string;
+        tgInitData?: string;
+        sessionToken?: string;
+        tzOffsetMinutes?: number;
+        elapsedSeconds?: number;
+        textInput?: string;
+        message?: string;
+        transcript?: string;
+        audioBase64?: string;
+        audioMimeType?: string;
+        hintLanguage?: string;
+        lockedLanguage?: string | null;
+        personalityArchetype?: string;
+        personalityTraits?: PersonalityTraits;
+        clientHistory?: Array<{
+          id: number;
+          role: string;
+          content: string;
+          language?: string | null;
+          emotion?: string | null;
+          createdAt: number | string;
+        }>;
+        generateVoice?: boolean;
+      };
 
-    const rawText =
-      typeof body.textInput === 'string'
-        ? body.textInput
-        : typeof body.message === 'string'
-          ? body.message
-          : typeof body.transcript === 'string'
-            ? body.transcript
-            : '';
+      const rawText =
+        typeof body.textInput === 'string'
+          ? body.textInput
+          : typeof body.message === 'string'
+            ? body.message
+            : typeof body.transcript === 'string'
+              ? body.transcript
+              : '';
 
-    const userId = await authenticateEdgeRequest(
-      request,
-      url,
-      body as Record<string, unknown>,
-      botToken,
-      sessionSecret
-    );
-    if (!userId) {
-      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
-    }
-
-    const tz = Number(body.tzOffsetMinutes) || 0;
-    const { record } = await getOrCreateUserRecord(kv, userId, tz);
-
-    const isTextOnlyTurn = Boolean(rawText) && !body.audioBase64;
-    const isVoiceTurn = !isTextOnlyTurn;
-    const balanceNow = formatBalanceWithTotal(record.balance);
-    if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
-      return edgeJsonResponse(
-        {
-          ok: false,
-          code: 'TIME_EXHAUSTED',
-          mode: 'TEXT_ONLY',
-          error: 'Your free time is over. Continue talking with NOVA.',
-          balance: balanceNow,
-        },
-        402
+      const userId = await authenticateEdgeRequest(
+        request,
+        url,
+        body as Record<string, unknown>,
+        botToken,
+        sessionSecret
       );
-    }
+      if (!userId) {
+        return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
+      }
 
-    const cleanText = rawText ? sanitizeUserMessage(rawText).cleanText : '';
-    if (!cleanText && !body.audioBase64) {
-      return edgeJsonResponse({
-        ok: true,
-        ignored: true,
-        reason: 'SHORT_INPUT_IGNORED',
-        reply: '',
-        mode: resolveNovaMode(balanceNow),
-        balance: balanceNow,
-        history: record.history,
-        memories: record.memories,
-      });
-    }
+      const tz = Number(body.tzOffsetMinutes) || 0;
+      const { record } = await getOrCreateUserRecord(kv, userId, tz);
+      recordForError = record;
 
-    const priorHistory =
-      record.history.length > 0
-        ? record.history.slice(-HISTORY_CONTEXT_LIMIT)
-        : Array.isArray(body.clientHistory)
-          ? body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
-          : [];
-    const archetypeId = normalizePersonalityArchetype(
-      body.personalityArchetype ?? record.settings?.personalityArchetype
-    );
-    const archetypeSpec = getPersonalityArchetypeSpec(archetypeId);
-    const effectiveLockedLang =
-      body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings?.lockedLanguage;
+      const isTextOnlyTurn = Boolean(rawText) && !body.audioBase64;
+      const isVoiceTurn = !isTextOnlyTurn;
+      const balanceNow = formatBalanceWithTotal(record.balance);
+      if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
+        return edgeJsonResponse(
+          {
+            ok: false,
+            code: 'TIME_EXHAUSTED',
+            mode: 'TEXT_ONLY',
+            error: 'Your free time is over. Continue talking with NOVA.',
+            balance: balanceNow,
+          },
+          402
+        );
+      }
 
-    if (!hasAnyAiProviderConfigured(env)) {
-      const prosody = resolveVoiceProsody({
-        emotionId: 'gentleconcern',
-        archetypeId,
-      });
-      const setupReply =
-        'NOVA server is live! Add GEMINI_API_KEY in Environment Variables / Secrets to enable live AI replies.';
-      const now = Date.now();
-      const lang = effectiveLockedLang || 'en-US';
-      if (cleanText) {
-        record.history.push({
-          id: now,
-          role: 'user',
-          content: cleanText,
-          language: lang,
-          emotion: 'activelistening',
-          createdAt: now,
+      const cleanText = rawText ? sanitizeUserMessage(rawText).cleanText : '';
+      if (!cleanText && !body.audioBase64) {
+        return edgeJsonResponse({
+          ok: true,
+          ignored: true,
+          reason: 'SHORT_INPUT_IGNORED',
+          reply: '',
+          mode: resolveNovaMode(balanceNow),
+          balance: balanceNow,
+          history: record.history,
+          memories: record.memories,
         });
       }
-      record.history.push({
-        id: now + 1,
-        role: 'assistant',
-        content: setupReply,
-        language: lang,
-        emotion: 'gentleconcern',
-        createdAt: now + 1,
-      });
-      if (record.history.length > MAX_HISTORY_ITEMS) {
-        record.history = record.history.slice(-MAX_HISTORY_ITEMS);
+
+      const priorHistory =
+        record.history.length > 0
+          ? record.history.slice(-HISTORY_CONTEXT_LIMIT)
+          : Array.isArray(body.clientHistory)
+            ? body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
+            : [];
+      const archetypeId = normalizePersonalityArchetype(
+        body.personalityArchetype ?? record.settings?.personalityArchetype
+      );
+      const archetypeSpec = getPersonalityArchetypeSpec(archetypeId);
+      const effectiveLockedLang =
+        body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings?.lockedLanguage;
+
+      if (!hasAnyAiProviderConfigured(env)) {
+        return edgeJsonResponse(
+          {
+            ok: false,
+            error: 'AI API keys are not configured on the server.',
+            minutesDeducted: false,
+            mode: resolveNovaMode(balanceNow),
+            balance: balanceNow,
+            freeSeconds: balanceNow.freeSeconds,
+            paidSeconds: balanceNow.paidSeconds,
+          },
+          200
+        );
       }
-      record.updatedAt = now;
-      await kv.putJson(userKvKey(record.userId), record);
-
-      const nextBal = formatBalanceWithTotal(record.balance);
-      return edgeJsonResponse({
-        reply: setupReply,
-        emotionId: 'gentleconcern',
-        lockedLanguage: lang,
-        userMood: 'neutral',
-        adaptedStyle: archetypeSpec.label,
-        personalityArchetype: archetypeId,
-        personalityTraits: record.settings.personalityTraits,
-        voiceProsody: prosody,
-        emotionTimeline: buildEmotionTimeline({
-          replyText: setupReply,
-          primaryEmotionId: 'gentleconcern',
-          archetypeId,
-        }),
-        mode: resolveNovaMode(nextBal),
-        balance: nextBal,
-        history: record.history,
-        memories: record.memories,
-        payments: record.payments,
-        minuteLedger: record.minuteLedger,
-      });
-    }
-
-    try {
       const memoriesList = record.settings.memoryEnabled ? record.memories : [];
       const nativeCheckTargetLanguage = cleanText ? detectNativeCheckRequest(cleanText) : null;
       const preMoodProfile = analyzeConversationMoodProfile({
@@ -2677,48 +2638,56 @@ export async function handleEdgeApiRequest(
       await kv.putJson(userKvKey(record.userId), record);
 
       const nextBal = formatBalanceWithTotal(record.balance);
-      return edgeJsonResponse({
-        ok: true,
-        provider: chatTurnResult.usedProvider,
-        transcript: ai.transcript,
-        userTranscript: userMsgText,
-        reply: ai.reply,
-        emotionId: chosenEmotion,
-        secondaryEmotionId: ai.secondaryEmotionId,
-        detectedLanguage: ai.detectedLanguage,
-        lockedLanguage: effectiveLang,
-        languageSwitched: langState.didSwitch,
-        userMood: ai.userMood || sentiment.mood,
-        adaptedStyle: postMoodProfile.styleName,
-        personalityArchetype: effectiveArchetype,
-        personalityTraits: nextTraits,
-        voiceProsody,
-        emotionTimeline,
-        audioBase64,
-        audioMimeType: audioBase64 ? 'audio/wav' : undefined,
-        mode: resolveNovaMode(nextBal),
-        balance: nextBal,
-        freeSeconds: nextBal.freeSeconds,
-        paidSeconds: nextBal.paidSeconds,
-        lastFreeResetAt: nextBal.lastFreeResetAt,
-        history: record.history,
-        memories: record.memories,
-        payments: record.payments,
-        minuteLedger: record.minuteLedger,
-        balanceHistory: record.minuteLedger,
-      });
+      return edgeJsonResponse(
+        {
+          ok: true,
+          usedKey: chatTurnResult.usedKey,
+          provider: chatTurnResult.usedProvider,
+          transcript: ai.transcript,
+          userTranscript: userMsgText,
+          reply: ai.reply,
+          emotionId: chosenEmotion,
+          secondaryEmotionId: ai.secondaryEmotionId,
+          detectedLanguage: ai.detectedLanguage,
+          lockedLanguage: effectiveLang,
+          languageSwitched: langState.didSwitch,
+          userMood: ai.userMood || sentiment.mood,
+          adaptedStyle: postMoodProfile.styleName,
+          personalityArchetype: effectiveArchetype,
+          personalityTraits: nextTraits,
+          voiceProsody,
+          emotionTimeline,
+          audioBase64,
+          audioMimeType: audioBase64 ? 'audio/wav' : undefined,
+          mode: resolveNovaMode(nextBal),
+          balance: nextBal,
+          freeSeconds: nextBal.freeSeconds,
+          paidSeconds: nextBal.paidSeconds,
+          lastFreeResetAt: nextBal.lastFreeResetAt,
+          history: record.history,
+          memories: record.memories,
+          payments: record.payments,
+          minuteLedger: record.minuteLedger,
+          balanceHistory: record.minuteLedger,
+        },
+        200
+      );
     } catch (err) {
-      const currentBal = formatBalanceWithTotal(record.balance);
+      const currentBal = recordForError ? formatBalanceWithTotal(recordForError.balance) : undefined;
       return edgeJsonResponse(
         {
           ok: false,
           error: formatFriendlyAiError(err),
           minutesDeducted: false,
-          balance: currentBal,
-          freeSeconds: currentBal.freeSeconds,
-          paidSeconds: currentBal.paidSeconds,
+          ...(currentBal
+            ? {
+                balance: currentBal,
+                freeSeconds: currentBal.freeSeconds,
+                paidSeconds: currentBal.paidSeconds,
+              }
+            : {}),
         },
-        isRetryableAiFailure(err) ? 503 : 500
+        200
       );
     }
   }

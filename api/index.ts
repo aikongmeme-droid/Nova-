@@ -81,11 +81,15 @@ export default async function handler(
     const text = await apiResponse.text();
     res.end(text);
   } catch (err) {
-    res.statusCode = 500;
+    const reqUrl = String(req.url || '');
+    const isChatPath = reqUrl.startsWith('/api/chat');
+    res.statusCode = isChatPath ? 200 : 500;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.end(
       JSON.stringify({
+        ok: false,
         error: err instanceof Error ? err.message : 'Vercel API handler failed',
+        minutesDeducted: false,
       })
     );
   }

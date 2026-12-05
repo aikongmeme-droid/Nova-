@@ -517,9 +517,10 @@ async function startServer() {
       const payments = getAllPaymentOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
 
-      res.json({
+      res.status(200).json({
         ok: true,
         ...result,
+        usedKey: result.usedKey || 'key1',
         provider: result.provider || 'gemini',
         mode: resolveNovaMode(balance),
         balance,
@@ -534,11 +535,19 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Chat turn error:', err);
-      const currentUserId = authenticateExistingRequest(req);
-      const currentBalance = currentUserId
-        ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0)
-        : undefined;
-      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+      let currentBalance: ReturnType<typeof getOrRefreshUserBalance> | undefined;
+      try {
+        const currentUserId = authenticateExistingRequest(req);
+        if (currentUserId) {
+          currentBalance = getOrRefreshUserBalance(
+            currentUserId,
+            Number(req.body?.tzOffsetMinutes) || 0
+          );
+        }
+      } catch {
+        currentBalance = undefined;
+      }
+      res.status(200).json({
         ok: false,
         error: formatFriendlyAiError(err),
         minutesDeducted: false,
