@@ -18,7 +18,7 @@ import {
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
-import { restoreFailedTurnSeconds } from './shared/aiFailover';
+import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
 import { resolveMessagePlaybackLanguage } from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -73,6 +73,13 @@ import {
   buildKeepaliveUserStateBody,
   dispatchUserStateFlush,
 } from './utils/unloadFlush';
+import {
+  VOICE_TTS_TIMEOUT_MS,
+  type VoiceLoopEvent,
+  type VoiceLoopState,
+  mapVoiceStateToUiStatus,
+  transitionVoiceLoopState,
+} from './utils/voiceStateMachine';
 
 interface BalanceState {
   freeSecondsRemaining: number;
@@ -143,6 +150,7 @@ export default function App() {
   const personalityTraitsRef = useRef<PersonalityTraits>(personalityTraits);
 
   const [status, setStatus] = useState<NovaVoiceStatus>('idle');
+  const [voiceState, setVoiceState] = useState<VoiceLoopState>('IDLE');
   const [voiceInitPhase, setVoiceInitPhase] = useState<VoiceInitPhase>('idle');
   const [audioNodesStatus, setAudioNodesStatus] = useState<string>('none');
   const [emotionId, setEmotionId] = useState<string>('friendlysmile');
@@ -182,6 +190,7 @@ export default function App() {
   const inFlightFallbackTurnRef = useRef<boolean>(false);
   const voiceSessionSeqRef = useRef<number>(0);
   const statusRef = useRef<NovaVoiceStatus>('idle');
+  const voiceStateRef = useRef<VoiceLoopState>('IDLE');
   const isActiveRef = useRef<boolean>(false);
   const hasGreetedRef = useRef<boolean>(false);
   const currentEmotionRef = useRef<string>('friendlysmile');
@@ -326,7 +335,8 @@ export default function App() {
       setVoiceInitPhase('stopping');
     }
     isActiveRef.current = false;
-    statusRef.current = 'paused';
+    voiceStateRef.current = 'IDLE';
+    statusRef.current = 'idle';
     voiceSessionSeqRef.current += 1;
     silenceTrackerRef.current.reset();
 
@@ -428,7 +438,8 @@ export default function App() {
     if (!isUnloading) {
       setSpeakingMessageId(null);
       setAudioLevel(0);
-      setStatus('paused');
+      setVoiceState('IDLE');
+      setStatus('idle');
       setVoiceInitPhase('idle');
       applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
     }
@@ -525,10 +536,24 @@ export default function App() {
 
   const syncStatus = useCallback(
     (next: NovaVoiceStatus | ((prev: NovaVoiceStatus) => NovaVoiceStatus)) => {
+      const updateStateMachine = (resolvedStatus: NovaVoiceStatus) => {
+        const mappedState: VoiceLoopState =
+          resolvedStatus === 'speaking'
+            ? 'SPEAKING'
+            : resolvedStatus === 'thinking'
+              ? 'THINKING'
+              : resolvedStatus === 'listening' || resolvedStatus === 'connecting'
+                ? 'LISTENING'
+                : 'IDLE';
+        voiceStateRef.current = mappedState;
+        setVoiceState(mappedState);
+      };
+
       if (typeof next === 'function') {
         setStatus((prev) => {
           const resolved = next(prev);
           statusRef.current = resolved;
+          updateStateMachine(resolved);
           if (resolved !== 'listening') {
             silenceTrackerRef.current.reset();
           }
@@ -536,11 +561,31 @@ export default function App() {
         });
       } else {
         statusRef.current = next;
+        updateStateMachine(next);
         if (next !== 'listening') {
           silenceTrackerRef.current.reset();
         }
         setStatus(next);
       }
+    },
+    []
+  );
+
+  const dispatchVoiceEvent = useCallback(
+    (event: VoiceLoopEvent) => {
+      const nextState = transitionVoiceLoopState(voiceStateRef.current, event, {
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+        stopRequested: !isActiveRef.current && event.type !== 'START_SESSION',
+      });
+      voiceStateRef.current = nextState;
+      setVoiceState(nextState);
+      const nextStatus = mapVoiceStateToUiStatus(nextState);
+      statusRef.current = nextStatus;
+      if (nextStatus !== 'listening') {
+        silenceTrackerRef.current.reset();
+      }
+      setStatus(nextStatus);
+      return nextState;
     },
     []
   );
@@ -1057,8 +1102,9 @@ export default function App() {
 
       const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
         identityRef.current;
+      const turnSessionSeq = voiceSessionSeqRef.current;
       if (payload.fromVoiceSession) {
-        syncStatus('thinking');
+        dispatchVoiceEvent({ type: 'RECOGNITION_TRANSCRIPT' });
       }
       const thinkingEmotion = payload.textInput
         ? selectEditorialThinkingEmotion(payload.textInput).id
@@ -1066,8 +1112,6 @@ export default function App() {
       applyEmotionState(thinkingEmotion);
 
       const hintLanguage = lockedLanguageRef.current || '';
-      const allowPaidVoice =
-        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
       const trackVoiceBilling = Boolean(payload.fromVoiceSession);
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
@@ -1092,13 +1136,13 @@ export default function App() {
       try {
         let res: Response;
         try {
-          res = await fetch('/api/chat/turn', {
+          res = await fetch('/api/chat', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
             },
-            signal: AbortSignal.timeout(55000),
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               userId,
               telegram_user_id: telegramUserId,
@@ -1108,8 +1152,9 @@ export default function App() {
               lockedLanguage: lockedLanguageRef.current,
               personalityArchetype: personalityArchetypeRef.current,
               personalityTraits: personalityTraitsRef.current,
-              clientHistory: historyRef.current.slice(-20),
-              generateVoice: allowPaidVoice,
+              clientHistory: historyRef.current.slice(-HISTORY_CONTEXT_LIMIT),
+              // Keep /api/chat sub-second JSON response; voice playback fetches /api/tts or falls back to speechSynthesis cleanly with 5s timeout
+              generateVoice: false,
               textInput: payload.textInput,
               audioBase64: payload.audioBase64,
               audioMimeType: payload.audioMimeType,
@@ -1119,10 +1164,10 @@ export default function App() {
         } catch {
           refundFailedHeldTurnSeconds();
           if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
-            syncStatus('listening');
+            dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
-            syncStatus('idle');
+            dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
           return;
@@ -1138,17 +1183,18 @@ export default function App() {
         if (res.status === 402 || data.code === 'TIME_EXHAUSTED') {
           heldTurnSecondsRef.current = 0;
           if (data.balance) setBalance(data.balance as BalanceState);
+          dispatchVoiceEvent({ type: 'TIME_EXHAUSTED' });
           stopAllAudioPipeline();
           return;
         }
 
-        if (!res.ok) {
+        if (!res.ok || data.ok === false) {
           refundFailedHeldTurnSeconds();
           if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
-            syncStatus('listening');
+            dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
-            syncStatus('idle');
+            dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
           return;
@@ -1157,10 +1203,10 @@ export default function App() {
         if (data.ignored) {
           refundFailedHeldTurnSeconds();
           if (isActiveRef.current) {
-            syncStatus('listening');
+            dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else {
-            syncStatus('idle');
+            dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
           return;
@@ -1271,58 +1317,90 @@ export default function App() {
       const shouldAwaitPlayback = payload.awaitPlayback !== false;
       const shouldSpeakOutLoud = Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
 
-      if (data.audioBase64 && playerRef.current) {
-        syncStatus('speaking');
-        const playPromise = playerRef.current
-          .playWavBase64(data.audioBase64, {
-            playbackRate: turnProsody.wavPlaybackRate,
-            onProgress: (progress) => onPlaybackProgress(progress),
-          })
-          .catch(async () => {
-            if (data.reply && shouldSpeakOutLoud) {
-              await speechSyncRef.current.speakWithSynthesis(
-                data.reply,
-                data.lockedLanguage || data.detectedLanguage,
-                {
-                  rate: turnProsody.speakingRate,
-                  pitch: turnProsody.pitchShift,
-                  onProgress: (progress) => onPlaybackProgress(progress),
+      if (data.reply && shouldSpeakOutLoud && isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq) {
+        dispatchVoiceEvent({ type: 'AI_REPLY_RECEIVED', shouldSpeak: true });
+
+        const playReplyWith5sTimeout = async () => {
+          const replyLang = data.lockedLanguage || data.detectedLanguage;
+          const startedAt = Date.now();
+          let audioToPlay = typeof data.audioBase64 === 'string' ? data.audioBase64 : '';
+
+          if (!audioToPlay) {
+            try {
+              const ttsRes = await fetch('/api/tts', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+                },
+                signal: AbortSignal.timeout(VOICE_TTS_TIMEOUT_MS),
+                body: JSON.stringify({
+                  userId,
+                  telegram_user_id: telegramUserId,
+                  tgInitData,
+                  text: data.reply,
+                  language: replyLang,
+                  emotion: resolvedPrimaryId,
+                }),
+              });
+              if (ttsRes.ok) {
+                const ttsJson = (await ttsRes.json().catch(() => ({}))) as { audioBase64?: string };
+                if (typeof ttsJson.audioBase64 === 'string' && ttsJson.audioBase64) {
+                  audioToPlay = ttsJson.audioBase64;
                 }
-              );
+              }
+            } catch {
+              // /api/tts failed or hit 5s timeout -> fall through cleanly
             }
+          }
+
+          if (!isActiveRef.current || voiceSessionSeqRef.current !== turnSessionSeq) {
+            return;
+          }
+
+          if (audioToPlay && playerRef.current) {
+            try {
+              await playerRef.current.playWavBase64(audioToPlay, {
+                playbackRate: turnProsody.wavPlaybackRate,
+                onProgress: (progress) => onPlaybackProgress(progress),
+              });
+              return;
+            } catch {
+              // AudioContext playback failed -> fall back to browser speechSynthesis
+            }
+          }
+
+          const remainingBudgetMs = VOICE_TTS_TIMEOUT_MS - (Date.now() - startedAt);
+          if (remainingBudgetMs <= 500) {
+            // 5s TTS timeout budget already reached; return immediately to LISTENING
+            return;
+          }
+
+          await speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
+            rate: turnProsody.speakingRate,
+            pitch: turnProsody.pitchShift,
+            maxDurationMs: remainingBudgetMs,
+            onProgress: (progress) => onPlaybackProgress(progress),
           });
+        };
+
+        const playbackPromise = playReplyWith5sTimeout().finally(() => {
+          if (isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq) {
+            dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
+            applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
+          } else if (!isActiveRef.current) {
+            dispatchVoiceEvent({ type: 'STOP_SESSION' });
+          }
+        });
+
         if (shouldAwaitPlayback) {
-          await playPromise;
-        }
-      } else if (data.reply && shouldSpeakOutLoud) {
-        // Synchronized browser speechSynthesis fallback with matching utterance.lang, dynamic rate/pitch & video timeline cues
-        syncStatus('speaking');
-        const synthPromise = speechSyncRef.current
-          .speakWithSynthesis(
-            data.reply,
-            data.lockedLanguage || data.detectedLanguage,
-            {
-              rate: turnProsody.speakingRate,
-              pitch: turnProsody.pitchShift,
-              onProgress: (progress) => onPlaybackProgress(progress),
-            }
-          )
-          .finally(() => {
-            if (isActiveRef.current) {
-              syncStatus('listening');
-              const listenSpec = selectPostSpeechListeningEmotion(currentEmotionRef.current);
-              applyEmotionState(listenSpec.id);
-            } else if (statusRef.current === 'speaking') {
-              syncStatus('idle');
-            }
-          });
-        if (shouldAwaitPlayback) {
-          await synthPromise;
+          await playbackPromise;
         }
       } else {
-        // Silent text reply: keep voice status idle until user clicks Listen or Mic, while expressing the reply's visual emotion shift
         if (!isActiveRef.current) {
-          syncStatus('idle');
+          dispatchVoiceEvent({ type: 'STOP_SESSION' });
+        } else if (payload.fromVoiceSession) {
+          dispatchVoiceEvent({ type: 'AI_REPLY_RECEIVED', shouldSpeak: false });
         }
         const nextCue = timeline[1];
         if (nextCue && nextCue.emotionId !== resolvedPrimaryId) {
@@ -1332,26 +1410,20 @@ export default function App() {
           }, 2200);
         }
       }
-
-      if (shouldAwaitPlayback && shouldSpeakOutLoud) {
-        if (isActiveRef.current) {
-          syncStatus('listening');
-          applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
-        } else {
-          syncStatus('idle');
-        }
-      }
     },
-    [applyEmotionState, stopAllAudioPipeline, syncStatus]
+    [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline]
   );
 
-  // Continuous fallback voice loop (SpeechRecognition auto-restart + MediaRecorder VAD) when WebSocket Live API isn't used
+  // Continuous fallback voice loop (State Machine: LISTENING -> THINKING -> SPEAKING -> LISTENING)
   const startFallbackVoiceLoop = useCallback(
     async (stream: MediaStream, sessionSeq: number) => {
       if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
       usingFallbackRef.current = true;
       setVoiceInitPhase('fallback_active');
-      syncStatus('listening');
+      dispatchVoiceEvent({
+        type: 'START_SESSION',
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+      });
       if (!hasGreetedRef.current && Boolean(lockedLanguageRef.current)) {
         applyEmotionState('warmwelcome');
         hasGreetedRef.current = true;
@@ -1761,7 +1833,7 @@ export default function App() {
       };
       pollSrAnalyser();
     },
-    [applyEmotionState, releaseAudioNodes, runTurnRequest, stopAllAudioPipeline, syncStatus]
+    [applyEmotionState, dispatchVoiceEvent, releaseAudioNodes, runTurnRequest, stopAllAudioPipeline, syncStatus]
   );
 
   const startVoiceConversation = useCallback(async () => {
@@ -2631,6 +2703,7 @@ export default function App() {
       data-balance-loaded={String(balanceLoaded)}
       data-mic-locked={String(timeExhausted)}
       data-voice-status={status}
+      data-voice-state={voiceState}
       data-voice-init-phase={voiceInitPhase}
       data-audio-nodes={audioNodesStatus}
       data-locked-language={lockedLanguage ?? ''}

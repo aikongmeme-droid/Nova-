@@ -251,9 +251,19 @@ export class PcmAudioPlayer {
     };
 
     return new Promise((resolve) => {
-      source.onended = () => {
+      let settled = false;
+      let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (safetyTimer !== null) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
         this.cancelProgressLoop();
         try {
+          source.onended = null;
           source.disconnect();
           analyser.disconnect();
         } catch {
@@ -267,6 +277,18 @@ export class PcmAudioPlayer {
         }
         resolve();
       };
+
+      const guardMs = Math.max(5000, Math.round(effectiveDuration * 1000) + 1500);
+      safetyTimer = setTimeout(() => {
+        try {
+          source.stop();
+        } catch {
+          // ignore
+        }
+        finish();
+      }, guardMs);
+
+      source.onended = finish;
       source.start(0);
       if (typeof requestAnimationFrame === 'function') {
         this.progressRafId = requestAnimationFrame(tickProgress);

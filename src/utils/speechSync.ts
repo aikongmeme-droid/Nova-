@@ -186,7 +186,7 @@ export function selectNativeFemaleVoice(
   return selectBestCompatibleVoice(voices, bcp47);
 }
 
-export const SPEECH_RECOGNITION_RESTART_DELAY_MS = 250;
+export const SPEECH_RECOGNITION_RESTART_DELAY_MS = 200;
 
 const FATAL_RECOGNITION_ERRORS = new Set([
   'not-allowed',
@@ -418,6 +418,7 @@ export class SpeechSyncController {
       rate?: number;
       pitch?: number;
       volume?: number;
+      maxDurationMs?: number;
       onProgress?: (progress: number) => void;
     }
   ): Promise<void> {
@@ -435,12 +436,13 @@ export class SpeechSyncController {
     const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? 0.96));
     const pitch = Math.max(0.88, Math.min(1.15, options?.pitch ?? 1.04));
     const volume = Math.max(0.2, Math.min(1, options?.volume ?? 1));
+    const maxTimeoutMs = Math.max(1500, Math.min(12000, options?.maxDurationMs ?? 5000));
 
     return new Promise((resolve) => {
       let settled = false;
       const estimatedMs = Math.min(
-        18000,
-        Math.max(1800, Math.round((text.length * 88) / rate))
+        maxTimeoutMs,
+        Math.max(1400, Math.round((text.length * 88) / rate))
       );
       const startedAt = Date.now();
       let boundarySeen = false;

@@ -1168,35 +1168,56 @@ test('edgeApiHandler tries GEMINI_API_KEY first, then auto-fails over to GEMINI_
   }
 });
 
-test('edgeApiHandler cascades from Gemini 429/timeout to GROQ_API_KEY seamlessly', async () => {
+test('edgeApiHandler /api/chat calls GROQ_API_KEY first, slices prompt context to last 6 messages, and saves full history in NOVA_KV', async () => {
   const kv = createMockKv();
-  const botToken = '991122:TEST_GROQ_BOT';
+  const botToken = '991122:TEST_GROQ_FIRST_BOT';
   const tgUserId = 88990022;
   const initData = signTestTelegramInitData(botToken, tgUserId);
   const env = {
     NOVA_KV: kv,
     TELEGRAM_BOT_TOKEN: botToken,
-    GEMINI_API_KEY: 'primary-key-rate-limited',
-    GROQ_API_KEY: 'groq-backup-key',
-    GROQ_MODEL: 'llama-3.3-70b-versatile',
+    GEMINI_API_KEY: 'gemini-secondary-key',
+    GROQ_API_KEY: 'groq-primary-key',
+    GROQ_MODEL: 'llama-3.1-8b-instant',
   };
+
+  // Seed 8 existing messages in NOVA_KV via /api/user-state so prompt slicing (6 messages) vs full KV storage (10 total) is verifiable
+  await handleEdgeApiRequest(
+    new Request('https://nova.example.workers.dev/api/user-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        telegram_user_id: String(tgUserId),
+        tgInitData: initData,
+        history: Array.from({ length: 8 }, (_, idx) => ({
+          id: 1000 + idx,
+          role: idx % 2 === 0 ? 'user' : 'assistant',
+          content: `HIST_${idx + 1}`,
+          language: 'en-US',
+          emotion: 'happy',
+          createdAt: Date.now() - (8 - idx) * 1000,
+        })),
+      }),
+    }),
+    env
+  );
 
   const originalFetch = globalThis.fetch;
   const callSequence: string[] = [];
+  let groqPayloadMessages: Array<{ role: string; content: string }> = [];
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (urlStr.includes('generativelanguage.googleapis.com')) {
-      callSequence.push('gemini');
-      return new Response(
-        JSON.stringify({ error: { code: 429, message: 'Quota exceeded', status: 'RESOURCE_EXHAUSTED' } }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
     if (urlStr === 'https://api.groq.com/openai/v1/chat/completions') {
       callSequence.push('groq');
       const authHeader = (init?.headers as Record<string, string>)?.Authorization;
-      assert.equal(authHeader, 'Bearer groq-backup-key');
+      assert.equal(authHeader, 'Bearer groq-primary-key');
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        model?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
+      assert.equal(body.model, 'llama-3.1-8b-instant');
+      groqPayloadMessages = body.messages || [];
       return new Response(
         JSON.stringify({
           choices: [
@@ -1204,7 +1225,7 @@ test('edgeApiHandler cascades from Gemini 429/timeout to GROQ_API_KEY seamlessly
               message: {
                 content: JSON.stringify({
                   transcript: 'How are you?',
-                  reply: "I'm doing great! I switched smoothly so we can keep talking.",
+                  reply: "I'm doing great! Let's keep going.",
                   emotionId: 'happy',
                   detectedLanguage: 'en-US',
                 }),
@@ -1215,12 +1236,15 @@ test('edgeApiHandler cascades from Gemini 429/timeout to GROQ_API_KEY seamlessly
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      callSequence.push('gemini');
+    }
     return new Response('{}', { status: 404 });
   }) as typeof fetch;
 
   try {
     const res = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/chat/turn', {
+      new Request('https://nova.example.workers.dev/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1234,10 +1258,28 @@ test('edgeApiHandler cascades from Gemini 429/timeout to GROQ_API_KEY seamlessly
     );
 
     assert.equal(res!.status, 200);
-    const json = (await res!.json()) as { reply: string };
-    assert.ok(json.reply.includes('switched smoothly'));
-    assert.ok(callSequence.includes('gemini'));
-    assert.equal(callSequence[callSequence.length - 1], 'groq');
+    const json = (await res!.json()) as {
+      ok: boolean;
+      reply: string;
+      provider: string;
+      history: Array<{ role: string; content: string }>;
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.provider, 'groq');
+    assert.ok(json.reply.includes("I'm doing great"));
+    // Groq answered on first try, so Gemini was never needed
+    assert.deepEqual(callSequence, ['groq']);
+    // System message includes only last 6 messages (HIST_3..HIST_8), NOT HIST_1/HIST_2
+    const systemPromptText = groqPayloadMessages.find((m) => m.role === 'system')?.content || '';
+    assert.ok(!systemPromptText.includes('HIST_1'));
+    assert.ok(!systemPromptText.includes('HIST_2'));
+    assert.ok(systemPromptText.includes('HIST_3'));
+    assert.ok(systemPromptText.includes('HIST_8'));
+    // Chat array passed to Groq contains max 6 recent turns + 1 current user turn
+    const nonSystemTurns = groqPayloadMessages.filter((m) => m.role !== 'system');
+    assert.ok(nonSystemTurns.length <= 7);
+    // Full conversation history (8 seeded + 2 new = 10) remains stored in NOVA_KV
+    assert.equal(json.history.length, 10);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1271,7 +1313,7 @@ test('edgeApiHandler never shows raw JSON error and never deducts minutes when p
 
   try {
     const res = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/chat/turn', {
+      new Request('https://nova.example.workers.dev/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1288,12 +1330,14 @@ test('edgeApiHandler never shows raw JSON error and never deducts minutes when p
 
     assert.equal(res!.status, 503);
     const errJson = (await res!.json()) as {
+      ok: boolean;
       error: string;
       minutesDeducted: boolean;
       freeSeconds: number;
       balance: { totalSecondsRemaining: number };
     };
 
+    assert.equal(errJson.ok, false);
     assert.equal(errJson.minutesDeducted, false);
     assert.equal(errJson.freeSeconds, 1800);
     assert.equal(errJson.balance.totalSecondsRemaining, 1800);
@@ -1326,59 +1370,53 @@ test('edgeApiHandler never shows raw JSON error and never deducts minutes when p
   }
 });
 
-test('edgeApiHandler aborts hung primary Gemini after tight timeout and switches immediately to fast Groq llama-3.1-8b-instant', async () => {
+test('edgeApiHandler /api/chat fails over immediately from Groq 429/503 to GEMINI_API_KEY (gemini-2.5-flash)', async () => {
   const kv = createMockKv();
-  const botToken = '991122:TEST_FAST_GROQ_BOT';
+  const botToken = '991122:TEST_GROQ_TO_GEMINI_BOT';
   const tgUserId = 88990044;
   const initData = signTestTelegramInitData(botToken, tgUserId);
   const env = {
     NOVA_KV: kv,
     TELEGRAM_BOT_TOKEN: botToken,
-    GEMINI_API_KEY: 'primary-key-hung',
-    GEMINI_PRIMARY_TIMEOUT_MS: 1500,
-    GROQ_API_KEY: 'groq-fast-key',
+    GROQ_API_KEY: 'groq-rate-limited-key',
+    GEMINI_API_KEY: 'gemini-healthy-key',
   };
 
   const originalFetch = globalThis.fetch;
-  const seenUrls: string[] = [];
-  let groqModelSent = '';
+  const seenCalls: string[] = [];
 
-  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = ((input: string | URL | Request) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    seenUrls.push(urlStr);
-
-    if (urlStr.includes('generativelanguage.googleapis.com')) {
-      return new Promise<Response>((_resolve, reject) => {
-        if (init?.signal) {
-          if (init.signal.aborted) {
-            reject(new DOMException('Aborted', 'AbortError'));
-            return;
-          }
-          init.signal.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            { once: true }
-          );
-        }
-      });
-    }
 
     if (urlStr === 'https://api.groq.com/openai/v1/chat/completions') {
-      const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string; max_tokens?: number };
-      groqModelSent = parsedBody.model || '';
-      assert.ok((parsedBody.max_tokens || 0) <= 300);
+      seenCalls.push('groq');
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ error: { message: 'Rate limit reached', type: 'tokens', code: 'rate_limit_exceeded' } }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    }
+
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      const modelMatch = urlStr.match(/models\/([^:]+):generateContent/);
+      seenCalls.push(`gemini:${modelMatch ? decodeURIComponent(modelMatch[1]) : 'unknown'}`);
       return Promise.resolve(
         new Response(
           JSON.stringify({
-            choices: [
+            candidates: [
               {
-                message: {
-                  content: JSON.stringify({
-                    transcript: 'Привет!',
-                    reply: 'Привет! Я здесь, давай поболтаем!',
-                    emotionId: 'warmwelcome',
-                    detectedLanguage: 'ru-RU',
-                  }),
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        transcript: 'Привет!',
+                        reply: 'Привет! Я здесь, давай поболтаем!',
+                        emotionId: 'warmwelcome',
+                        detectedLanguage: 'ru-RU',
+                      }),
+                    },
+                  ],
                 },
               },
             ],
@@ -1392,31 +1430,26 @@ test('edgeApiHandler aborts hung primary Gemini after tight timeout and switches
   }) as typeof fetch;
 
   try {
-    const started = Date.now();
     const res = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/chat/turn', {
+      new Request('https://nova.example.workers.dev/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           telegram_user_id: String(tgUserId),
           tgInitData: initData,
           textInput: 'Привет!',
-          generateVoice: true,
+          generateVoice: false,
         }),
       }),
       env
     );
-    const elapsedMs = Date.now() - started;
 
     assert.equal(res!.status, 200);
-    const json = (await res!.json()) as { reply: string; audioBase64?: string };
+    const json = (await res!.json()) as { ok: boolean; reply: string; provider: string };
+    assert.equal(json.ok, true);
+    assert.equal(json.provider, 'gemini');
     assert.equal(json.reply, 'Привет! Я здесь, давай поболтаем!');
-    assert.equal(groqModelSent, 'llama-3.1-8b-instant');
-    // Confirm primary Gemini was attempted once, then immediate Groq, and slow Gemini TTS was skipped
-    assert.equal(seenUrls.filter((u) => u.includes('generativelanguage.googleapis.com')).length, 1);
-    assert.equal(seenUrls[seenUrls.length - 1], 'https://api.groq.com/openai/v1/chat/completions');
-    assert.equal(json.audioBase64, undefined);
-    assert.ok(elapsedMs < 2500);
+    assert.deepEqual(seenCalls, ['groq', 'gemini:gemini-2.5-flash']);
   } finally {
     globalThis.fetch = originalFetch;
   }

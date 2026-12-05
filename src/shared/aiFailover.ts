@@ -1,15 +1,16 @@
-export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.1-flash-lite';
-export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const DEFAULT_GROQ_CHAT_MODEL = 'llama-3.1-8b-instant';
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
+export const GROQ_FAST_TIMEOUT_MS = 4000;
 export const PRIMARY_GEMINI_TIMEOUT_MS = 8000;
 export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
-export const GROQ_FAST_TIMEOUT_MS = 8000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
+export const HISTORY_CONTEXT_LIMIT = 6;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
@@ -38,7 +39,7 @@ export interface GeminiAttemptTarget {
 
 export interface GroqAttemptTarget {
   provider: 'groq';
-  label: 'groq_fallback';
+  label: 'groq_primary' | 'groq_fallback';
   apiKey: string;
   model: string;
   whisperModel: string;
@@ -128,11 +129,10 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
 }
 
 /**
- * Builds a fast 2-key failover chain for voice & chat completions:
- * 1. Primary GEMINI_API_KEY + primary model with a 5-second timeout.
- * 2. Immediate zero-pause switch on 503/429/timeout/error to the backup key:
- *    - GROQ_API_KEY (llama-3.1-8b-instant / configured GROQ_MODEL + Whisper), and/or
- *    - GEMINI_FALLBACK_API_KEY (configured GEMINI_FALLBACK_MODEL / primary model).
+ * Builds the strict 2-key speed-first orchestrator chain for `/api/chat`:
+ * 1. Key #1: GROQ_API_KEY (llama-3.1-8b-instant / llama-3.3-70b-versatile, 4000ms timeout).
+ * 2. Key #2: GEMINI_API_KEY (gemini-2.5-flash, 8000ms timeout) if Groq is missing/fails/times out.
+ * 3. Secondary safety keys/models in reserve (GEMINI_FALLBACK_API_KEY / gemini-3.1-flash-lite).
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -166,14 +166,11 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   };
 
-  // Step 1: Primary key + primary model (5s timeout)
-  pushGemini('primary', primaryKey, primaryModel, primaryTimeoutMs);
-
-  // Step 2: Immediate zero-pause switch to Groq backup key if configured
+  // Step 1: Ultra-fast Key #1 — GROQ_API_KEY (4000ms timeout)
   if (groqKey) {
     attempts.push({
       provider: 'groq',
-      label: 'groq_fallback',
+      label: 'groq_primary',
       apiKey: groqKey,
       model: groqModel,
       whisperModel: groqWhisperModel,
@@ -181,16 +178,16 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   }
 
-  // Step 3: Dedicated fallback Gemini key (immediate when Groq is absent, secondary otherwise)
+  // Step 2: Key #2 — GEMINI_API_KEY with gemini-2.5-flash (8000ms timeout)
+  pushGemini('primary', primaryKey, primaryModel, primaryTimeoutMs);
+
+  // Step 3: Dedicated fallback Gemini key / model if configured
   if (fallbackKey && fallbackKey !== primaryKey) {
-    if (!groqKey) {
-      pushGemini('fallback_key_primary_model', fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
-    }
+    pushGemini('fallback_key_primary_model', fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
     pushGemini('fallback_key_fallback_model', fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
 
-  // Step 4: Alternate Gemini model on primary key only when no second API key is configured
-  if (!groqKey && !(fallbackKey && fallbackKey !== primaryKey) && primaryKey && fallbackModel !== primaryModel) {
+  if (primaryKey && fallbackModel !== primaryModel) {
     pushGemini('primary_key_fallback_model', primaryKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
 

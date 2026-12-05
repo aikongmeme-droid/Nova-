@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
-import { hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
+import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { NOVA_EMOTION_CATALOG } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
@@ -423,32 +423,43 @@ async function startServer() {
     }
   });
 
-  app.post('/api/chat/turn', async (req, res) => {
+  const handleChatRequest = async (req: express.Request, res: express.Response) => {
     try {
       const userId = authenticateExistingRequest(req);
       if (!userId) {
-        res.status(401).json({ error: 'Unauthorized session' });
+        res.status(401).json({ ok: false, error: 'Unauthorized session' });
         return;
       }
 
+      const body = req.body ?? {};
       const {
-        textInput,
         audioBase64,
         audioMimeType,
         hintLanguage,
         generateVoice = true,
         tzOffsetMinutes = 0,
         elapsedSeconds = 0,
-      } = req.body ?? {};
+        clientHistory,
+      } = body;
+
+      const rawTextInput =
+        typeof body.textInput === 'string'
+          ? body.textInput
+          : typeof body.message === 'string'
+            ? body.message
+            : typeof body.transcript === 'string'
+              ? body.transcript
+              : undefined;
 
       const tz = Number(tzOffsetMinutes) || 0;
       let balance = getOrRefreshUserBalance(userId, tz);
 
-      const isTextOnlyTurn = typeof textInput === 'string' && !audioBase64;
+      const isTextOnlyTurn = typeof rawTextInput === 'string' && !audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
 
       if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
         res.status(402).json({
+          ok: false,
           code: 'TIME_EXHAUSTED',
           mode: 'TEXT_ONLY',
           error: 'Your free time is over. Continue talking with NOVA.',
@@ -457,13 +468,15 @@ async function startServer() {
         return;
       }
 
-      if (typeof textInput === 'string' && !audioBase64) {
-        const { valid, cleanText } = sanitizeUserMessage(textInput);
+      let cleanTextInput = rawTextInput;
+      if (typeof rawTextInput === 'string' && !audioBase64) {
+        const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
         if (!valid) {
-          console.log('Слишком короткий звук проигнорирован');
           res.json({
+            ok: true,
             ignored: true,
             reason: 'SHORT_INPUT_IGNORED',
+            reply: '',
             mode: resolveNovaMode(balance),
             balance,
             history: getRecentMessages(userId, 50),
@@ -471,20 +484,25 @@ async function startServer() {
           });
           return;
         }
-        req.body.textInput = cleanText;
+        cleanTextInput = cleanText;
       }
 
       const effectiveGenerateVoice =
         balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
 
+      const trimmedClientHistory = Array.isArray(clientHistory)
+        ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
+        : undefined;
+
       const result = await runNovaChatTurn({
         userId,
-        textInput: req.body?.textInput,
+        textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
         hintLanguage: typeof hintLanguage === 'string' ? hintLanguage : undefined,
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
+        clientHistory: trimmedClientHistory,
       });
 
       if (!result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
@@ -500,7 +518,9 @@ async function startServer() {
       const minuteLedger = getMinuteLedger(userId, 500);
 
       res.json({
+        ok: true,
         ...result,
+        provider: result.provider || 'gemini',
         mode: resolveNovaMode(balance),
         balance,
         freeSeconds: balance.freeSeconds,
@@ -519,6 +539,7 @@ async function startServer() {
         ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0)
         : undefined;
       res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+        ok: false,
         error: formatFriendlyAiError(err),
         minutesDeducted: false,
         ...(currentBalance
@@ -530,7 +551,10 @@ async function startServer() {
           : {}),
       });
     }
-  });
+  };
+
+  app.post('/api/chat', handleChatRequest);
+  app.post('/api/chat/turn', handleChatRequest);
 
   app.get('/api/history', (req, res) => {
     const userId = authenticateExistingRequest(req);

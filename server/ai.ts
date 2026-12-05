@@ -60,6 +60,7 @@ import {
   updateUserSettings,
 } from './db';
 import {
+  HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   formatFriendlyAiError,
@@ -166,10 +167,13 @@ export async function runNovaChatTurn(params: {
   hintLanguage?: string;
   generateVoice?: boolean;
   tzOffsetMinutes?: number;
+  clientHistory?: Array<{ role: string; content: string }>;
 }): Promise<{
   ignored?: boolean;
+  reason?: string;
   userTranscript: string;
   reply: string;
+  provider?: 'gemini' | 'groq';
   emotionId: string;
   emotionFile: string;
   emotionLabel?: string;
@@ -189,7 +193,13 @@ export async function runNovaChatTurn(params: {
 }> {
   const settings = getUserSettings(params.userId);
   const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
-  const recentMessages = getRecentMessages(params.userId, 24);
+  const dbRecent = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
+  const recentMessages =
+    dbRecent.length > 0
+      ? dbRecent.slice(-HISTORY_CONTEXT_LIMIT)
+      : Array.isArray(params.clientHistory)
+        ? params.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
+        : [];
 
   const preResolvedLang = params.textInput?.trim()
     ? resolveNextConversationLanguage({
@@ -664,6 +674,7 @@ export async function runNovaChatTurn(params: {
   return {
     userTranscript,
     reply,
+    provider: usedChatProvider,
     emotionId: emotionSpec.id,
     emotionFile: emotionSpec.file,
     emotionLabel: emotionSpec.label,

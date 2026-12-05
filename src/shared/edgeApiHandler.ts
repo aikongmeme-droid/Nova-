@@ -54,6 +54,7 @@ import {
 import {
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
+  HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   fetchWithTimeout,
@@ -1308,7 +1309,7 @@ async function callAiChatWithFallbackEdge(params: {
   recentMessages?: Array<{ role: string; content: string }>;
 }): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq' }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = (params.recentMessages || []).slice(-14);
+  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
@@ -2330,7 +2331,7 @@ export async function handleEdgeApiRequest(
     });
   }
 
-  if (pathname === '/api/chat/turn' && request.method === 'POST') {
+  if ((pathname === '/api/chat' || pathname === '/api/chat/turn') && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
       userId?: string;
       tgInitData?: string;
@@ -2338,6 +2339,8 @@ export async function handleEdgeApiRequest(
       tzOffsetMinutes?: number;
       elapsedSeconds?: number;
       textInput?: string;
+      message?: string;
+      transcript?: string;
       audioBase64?: string;
       audioMimeType?: string;
       hintLanguage?: string;
@@ -2355,6 +2358,15 @@ export async function handleEdgeApiRequest(
       generateVoice?: boolean;
     };
 
+    const rawText =
+      typeof body.textInput === 'string'
+        ? body.textInput
+        : typeof body.message === 'string'
+          ? body.message
+          : typeof body.transcript === 'string'
+            ? body.transcript
+            : '';
+
     const userId = await authenticateEdgeRequest(
       request,
       url,
@@ -2363,18 +2375,19 @@ export async function handleEdgeApiRequest(
       sessionSecret
     );
     if (!userId) {
-      return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
+      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
     }
 
     const tz = Number(body.tzOffsetMinutes) || 0;
     const { record } = await getOrCreateUserRecord(kv, userId, tz);
 
-    const isTextOnlyTurn = typeof body.textInput === 'string' && !body.audioBase64;
+    const isTextOnlyTurn = Boolean(rawText) && !body.audioBase64;
     const isVoiceTurn = !isTextOnlyTurn;
     const balanceNow = formatBalanceWithTotal(record.balance);
     if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
       return edgeJsonResponse(
         {
+          ok: false,
           code: 'TIME_EXHAUSTED',
           mode: 'TEXT_ONLY',
           error: 'Your free time is over. Continue talking with NOVA.',
@@ -2384,11 +2397,13 @@ export async function handleEdgeApiRequest(
       );
     }
 
-    const cleanText = body.textInput ? sanitizeUserMessage(body.textInput).cleanText : '';
+    const cleanText = rawText ? sanitizeUserMessage(rawText).cleanText : '';
     if (!cleanText && !body.audioBase64) {
       return edgeJsonResponse({
+        ok: true,
         ignored: true,
         reason: 'SHORT_INPUT_IGNORED',
+        reply: '',
         mode: resolveNovaMode(balanceNow),
         balance: balanceNow,
         history: record.history,
@@ -2398,16 +2413,16 @@ export async function handleEdgeApiRequest(
 
     const priorHistory =
       record.history.length > 0
-        ? record.history
+        ? record.history.slice(-HISTORY_CONTEXT_LIMIT)
         : Array.isArray(body.clientHistory)
-          ? body.clientHistory
+          ? body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
           : [];
     const archetypeId = normalizePersonalityArchetype(
-      body.personalityArchetype ?? record.settings.personalityArchetype
+      body.personalityArchetype ?? record.settings?.personalityArchetype
     );
     const archetypeSpec = getPersonalityArchetypeSpec(archetypeId);
     const effectiveLockedLang =
-      body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings.lockedLanguage;
+      body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings?.lockedLanguage;
 
     if (!hasAnyAiProviderConfigured(env)) {
       const prosody = resolveVoiceProsody({
@@ -2663,6 +2678,8 @@ export async function handleEdgeApiRequest(
 
       const nextBal = formatBalanceWithTotal(record.balance);
       return edgeJsonResponse({
+        ok: true,
+        provider: chatTurnResult.usedProvider,
         transcript: ai.transcript,
         userTranscript: userMsgText,
         reply: ai.reply,
@@ -2694,6 +2711,7 @@ export async function handleEdgeApiRequest(
       const currentBal = formatBalanceWithTotal(record.balance);
       return edgeJsonResponse(
         {
+          ok: false,
           error: formatFriendlyAiError(err),
           minutesDeducted: false,
           balance: currentBal,

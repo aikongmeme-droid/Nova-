@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GROQ_CHAT_MODEL,
+  GROQ_FAST_TIMEOUT_MS,
+  HISTORY_CONTEXT_LIMIT,
   PRIMARY_GEMINI_TIMEOUT_MS,
   PRIMARY_TTS_TIMEOUT_MS,
   buildAiChatAttempts,
@@ -14,33 +17,37 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts sets 8s timeout on primary Gemini and switches immediately to fast Groq before fallback keys', () => {
+test('buildAiChatAttempts prioritizes fast Groq (4000ms) first and switches immediately to Gemini (8000ms) on failure/timeout', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
-    GEMINI_MODEL: 'gemini-3.5-flash-lite',
     GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
-    GEMINI_FALLBACK_MODEL: 'gemini-4-hydrogen',
-    GROQ_API_KEY: 'fallback-groq-key',
+    GEMINI_FALLBACK_MODEL: 'gemini-3.1-flash-lite',
+    GROQ_API_KEY: 'primary-groq-key',
   });
 
-  assert.equal(attempts[0].provider, 'gemini');
-  assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].apiKey, 'primary-gemini-key');
-  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
-  assert.equal(attempts[0].timeoutMs, 8000);
-
-  // Groq must be tried immediately next (zero extra pauses) using fast llama-3.1-8b-instant
-  assert.equal(attempts[1].provider, 'groq');
-  assert.equal(attempts[1].apiKey, 'fallback-groq-key');
+  assert.equal(HISTORY_CONTEXT_LIMIT, 6);
+  assert.equal(attempts[0].provider, 'groq');
+  assert.equal(attempts[0].label, 'groq_primary');
+  assert.equal(attempts[0].apiKey, 'primary-groq-key');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(attempts[1].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[0].timeoutMs, GROQ_FAST_TIMEOUT_MS);
+  assert.equal(attempts[0].timeoutMs, 4000);
 
-  // Secondary Gemini fallback key still remains available after Groq
+  // Key #2 (GEMINI_API_KEY, default gemini-2.5-flash, 8000ms timeout) runs next with zero pause
+  assert.equal(attempts[1].provider, 'gemini');
+  assert.equal(attempts[1].label, 'primary');
+  assert.equal(attempts[1].apiKey, 'primary-gemini-key');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash');
+  assert.equal(attempts[1].model, 'gemini-2.5-flash');
+  assert.equal(attempts[1].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.equal(attempts[1].timeoutMs, 8000);
+
+  // Secondary Gemini fallback key still remains available in reserve
   assert.ok(attempts.slice(2).some((a) => a.provider === 'gemini' && a.apiKey === 'fallback-gemini-key'));
 });
 
-test('buildAiChatAttempts uses GEMINI_FALLBACK_API_KEY immediately after primary when GROQ_API_KEY is absent', () => {
+test('buildAiChatAttempts uses GEMINI_API_KEY (8000ms) -> GEMINI_FALLBACK_API_KEY cleanly when GROQ_API_KEY is absent', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'primary-gemini-key',
     GEMINI_FALLBACK_API_KEY: 'fallback-gemini-key',
@@ -48,11 +55,13 @@ test('buildAiChatAttempts uses GEMINI_FALLBACK_API_KEY immediately after primary
 
   assert.equal(attempts[0].provider, 'gemini');
   assert.equal(attempts[0].apiKey, 'primary-gemini-key');
+  assert.equal(attempts[0].model, 'gemini-2.5-flash');
+  assert.equal(attempts[0].timeoutMs, 8000);
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
 });
 
-test('buildAiTtsAttempts uses fast 2.8s primary timeout and prioritizes fallback key cleanly', () => {
+test('buildAiTtsAttempts uses fast TTS timeout and prioritizes fallback key cleanly', () => {
   const attempts = buildAiTtsAttempts({
     GEMINI_API_KEY: 'pk',
     GEMINI_FALLBACK_API_KEY: 'fk',
@@ -64,10 +73,14 @@ test('buildAiTtsAttempts uses fast 2.8s primary timeout and prioritizes fallback
   assert.ok(attempts.some((a) => a.apiKey === 'fk'));
 });
 
-test('buildNovaSystemInstruction enforces 1-2 short spoken sentences for fast voice dialogue', () => {
+test('buildNovaSystemInstruction enforces 1-2 short spoken sentences and slices recentMessages to 6', () => {
+  const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
+    role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `MSG_${idx + 1}`,
+  }));
   const voicePrompt = buildNovaSystemInstruction({
     memories: [],
-    recentMessages: [],
+    recentMessages: tenMessages,
     isLiveVoice: false,
   });
   const livePrompt = buildNovaSystemInstruction({
@@ -78,6 +91,10 @@ test('buildNovaSystemInstruction enforces 1-2 short spoken sentences for fast vo
 
   assert.ok(voicePrompt.includes('1 to 2 sentences'));
   assert.ok(voicePrompt.includes('1–2 lively spoken sentences'));
+  assert.ok(!voicePrompt.includes('MSG_1\n'));
+  assert.ok(!voicePrompt.includes('MSG_4'));
+  assert.ok(voicePrompt.includes('MSG_5'));
+  assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(livePrompt.includes('1 to 2 sentences'));
   assert.ok(livePrompt.includes('1–2 short sentences'));
 });
