@@ -6,23 +6,24 @@ import path3 from "node:path";
 import express from "express";
 
 // src/shared/aiFailover.ts
-var DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite";
-var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen";
+var DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash";
+var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
 var DEFAULT_GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var PRIMARY_GEMINI_TIMEOUT_MS = 5e3;
-var FALLBACK_GEMINI_TIMEOUT_MS = 5e3;
-var GROQ_FAST_TIMEOUT_MS = 6e3;
-var PRIMARY_TTS_TIMEOUT_MS = 2800;
-var FALLBACK_TTS_TIMEOUT_MS = 2800;
+var GROQ_FAST_TIMEOUT_MS = 4e3;
+var PRIMARY_GEMINI_TIMEOUT_MS = 8e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 8e3;
+var PRIMARY_TTS_TIMEOUT_MS = 4500;
+var FALLBACK_TTS_TIMEOUT_MS = 4500;
+var HISTORY_CONTEXT_LIMIT = 6;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 function resolvePrimaryGeminiTimeoutMs(env) {
   const parsed = Number(env.GEMINI_PRIMARY_TIMEOUT_MS);
-  if (Number.isFinite(parsed) && parsed >= 1e3 && parsed <= 1e4) {
+  if (Number.isFinite(parsed) && parsed >= 1e3 && parsed <= 15e3) {
     return Math.round(parsed);
   }
   return PRIMARY_GEMINI_TIMEOUT_MS;
@@ -79,24 +80,22 @@ function buildAiChatAttempts(env) {
       timeoutMs
     });
   };
-  pushGemini("primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (groqKey) {
     attempts.push({
       provider: "groq",
-      label: "groq_fallback",
+      label: "groq_primary",
       apiKey: groqKey,
       model: groqModel,
       whisperModel: groqWhisperModel,
       timeoutMs: GROQ_FAST_TIMEOUT_MS
     });
   }
+  pushGemini("primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (fallbackKey && fallbackKey !== primaryKey) {
-    if (!groqKey) {
-      pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
-    }
+    pushGemini("fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
     pushGemini("fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
-  if (!groqKey && !(fallbackKey && fallbackKey !== primaryKey) && primaryKey && fallbackModel !== primaryModel) {
+  if (primaryKey && fallbackModel !== primaryModel) {
     pushGemini("primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
   return attempts;
@@ -182,6 +181,46 @@ function formatFriendlyAiError(err) {
     return "NOVA could not complete this request right now. Your minutes were not deducted \u2014 please try again.";
   }
   return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
+}
+function parseAiJsonTurnPayload(rawText) {
+  const trimmed = String(rawText || "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  if (!trimmed) {
+    return { reply: "" };
+  }
+  const tryParseObject = (candidate) => {
+    try {
+      const val = JSON.parse(candidate);
+      return val && typeof val === "object" && !Array.isArray(val) ? val : null;
+    } catch {
+      return null;
+    }
+  };
+  let obj = tryParseObject(trimmed);
+  if (!obj) {
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      obj = tryParseObject(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+  }
+  if (!obj) {
+    return { reply: trimmed };
+  }
+  const pickStr = (key) => typeof obj?.[key] === "string" ? obj[key] : void 0;
+  const pickNullableStr = (key) => obj?.[key] === null ? null : typeof obj?.[key] === "string" ? obj[key] : void 0;
+  const transcript = pickStr("transcript") ?? pickStr("userTranscript");
+  return {
+    transcript,
+    userTranscript: pickStr("userTranscript") ?? transcript,
+    reply: pickStr("reply") ?? pickStr("text") ?? pickStr("message") ?? "",
+    emotionId: pickStr("emotionId"),
+    secondaryEmotionId: pickStr("secondaryEmotionId"),
+    detectedLanguage: pickStr("detectedLanguage"),
+    explicitLanguageSwitch: pickNullableStr("explicitLanguageSwitch"),
+    requestedArchetype: pickNullableStr("requestedArchetype"),
+    memoryFact: pickNullableStr("memoryFact"),
+    userMood: pickNullableStr("userMood")
+  };
 }
 
 // src/shared/billing.ts
@@ -4041,7 +4080,7 @@ WHAT YOU REMEMBER ABOUT THIS USER:
 ${params.memories.map((m) => `- ${m.fact}`).join("\n")}` : "\nNo saved long-term memories about this user yet. Learn naturally as you talk.";
   const historyBlock = params.recentMessages.length > 0 ? `
 RECENT CONVERSATION CONTEXT:
-${params.recentMessages.slice(-14).map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
+${params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT).map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
   const paletteGuide = formatEmotionPaletteForPrompt();
   const langSpec = getLanguageSpec(params.lockedLanguage);
   const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.lockedLanguage || null;
@@ -4091,17 +4130,17 @@ ${languageRuleBlock}
 ${nativeCoachBlock}
 ${personalityBlock}
 SPOKEN DIALOGUE STYLE (FAST, LIVELY, CONCISE VOICE REPLIES):
-- Speak like a close friend in a real-time voice conversation \u2014 warm, expressive, spontaneous, and natural.
-- STRICT BREVITY (1\u20132 SENTENCES): Reply in short, lively spoken phrases (**1 to 2 sentences maximum**). Never write long monologues, lectures, multi-paragraph explanations, or bulleted lists unless explicitly asked, so text generation and voice playback take just 1\u20132 seconds.
+- Speak like a natural, lively native speaker (including effortless everyday American English when conversing in English) in a real-time voice call.
+- STRICT BREVITY (1\u20132 SENTENCES): Reply in short, natural spoken phrases (**1 to 2 sentences maximum**). Never write long monologues, lectures, bulleted/numbered lists, or markdown formatting symbols (\`*\`, \`#\`, \`-\`, backticks) so text generation and voice playback start instantaneously.
 
 EDITORIAL EMOTION PALETTE (ALL 72 EXPRESSIONS \u2014 PICK THE EXACT RIGHT MOMENT):
 ${paletteGuide}
 
 ${params.isLiveVoice ? `VOICE, PROSODY & REAL-TIME EMOTION DIRECTION:
 - Speak with the gentle, soft, sincere, realistic vocal timbre of a warm 18-year-old young woman \u2014 pure native pronunciation with zero foreign accent in whichever language the user speaks.
-- Dynamically shape vocal softness, breath pauses, warmth, pitch, and tempo to fit the moment: tender and unhurried when comforting pain; bright, smiling, and lightly teasing for humor/wins; curious and lively when exploring ideas. Keep every spoken reply crisp (1\u20132 short sentences).
+- Dynamically shape vocal softness, breath pauses, warmth, pitch, and tempo to fit the moment: tender and unhurried when comforting pain; bright, smiling, and lightly teasing for humor/wins; curious and lively when exploring ideas. Keep every spoken reply crisp (1\u20132 short sentences) with zero markdown.
 - Match facial expression in real time by calling \`set_emotion\` with the exact nuanced emotionId from the 72-expression palette whenever the emotional beat shifts.` : `EDITORIAL EMOTION DIRECTION:
-- Keep \`reply\` strictly concise (1\u20132 lively spoken sentences) while keeping full warmth, personality, and empathy.
+- Keep \`reply\` strictly concise (1\u20132 lively spoken sentences) with plain natural speech only (no markdown symbols or lists), while keeping full warmth, personality, and empathy.
 - Always pick the single most accurate, nuanced \`emotionId\` from the 72-expression palette above that matches BOTH NOVA's active style and the exact emotional moment (never default lazily to \`friendlysmile\` when a richer emotion fits).
 - Set \`secondaryEmotionId\` if your reply naturally shifts emotional beat partway through (e.g., \`deepempathy\` -> \`reassuringconfidence\`, or \`Intriguedexpression\` -> \`exciteddiscovery\`, or \`playfulteasing\` -> \`naturallaughter\`).`}
 ${memoryBlock}
@@ -4485,7 +4524,7 @@ async function transcribeWithGroqWhisper(params) {
 }
 async function callGroqChatFallback(params) {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = (params.recentMessages || []).slice(-14);
+  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
   let userText = (params.textInput || "").trim();
   let whisperDetectedLanguage = null;
@@ -4518,7 +4557,7 @@ async function callGroqChatFallback(params) {
     isLiveVoice: false
   })}
 
-Return ONLY valid JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-2 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
   let userPrompt = userText;
   if (!userPrompt) {
     const greetLang = params.lockedLanguage || params.hintLanguage || "en-US";
@@ -4545,7 +4584,7 @@ ${userText}`;
           { role: "user", content: userPrompt }
         ],
         temperature: 0.65,
-        max_tokens: 180
+        max_tokens: 280
       })
     },
     params.timeoutMs
@@ -4555,13 +4594,8 @@ ${userText}`;
     throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
   }
   const data = await res.json();
-  const rawText = (data.choices?.[0]?.message?.content || "{}").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-  let parsed = {};
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    parsed = { reply: rawText };
-  }
+  const rawText = (data.choices?.[0]?.message?.content || "{}").trim();
+  const parsed = parseAiJsonTurnPayload(rawText);
   const reply = (parsed.reply || "").trim();
   const emotionId = parsed.emotionId ? getEmotionSpec(parsed.emotionId).id : inferEmotionFromText(reply || "I'm here with you.", "assistant").id;
   const detectedLanguage = normalizeToBcp47(parsed.detectedLanguage) || whisperDetectedLanguage || normalizeToBcp47(params.lockedLanguage) || "en-US";
@@ -4932,7 +4966,7 @@ async function executeOrderedAttempts(attempts) {
       return await attempts[i].run();
     } catch (err) {
       lastError = err;
-      if (!hasNext || !isRetryableAiFailure(err)) {
+      if (!hasNext) {
         throw err;
       }
     }
@@ -4942,7 +4976,8 @@ async function executeOrderedAttempts(attempts) {
 async function runNovaChatTurn(params) {
   const settings = getUserSettings(params.userId);
   const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
-  const recentMessages = getRecentMessages(params.userId, 24);
+  const dbRecent = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
+  const recentMessages = dbRecent.length > 0 ? dbRecent.slice(-HISTORY_CONTEXT_LIMIT) : Array.isArray(params.clientHistory) ? params.clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : [];
   const preResolvedLang = params.textInput?.trim() ? resolveNextConversationLanguage({
     currentLanguage: settings.lockedLanguage,
     userText: params.textInput
@@ -5087,8 +5122,22 @@ async function runNovaChatTurn(params) {
             attempt.label
           );
           const rawText = (response.text ?? "{}").trim();
+          const parsedObj = parseAiJsonTurnPayload(rawText);
+          if (!parsedObj.reply && !(params.audioBase64 && !params.textInput?.trim())) {
+            throw new Error("Gemini returned empty reply");
+          }
           usedChatProvider = "gemini";
-          return JSON.parse(rawText);
+          return {
+            userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
+            reply: parsedObj.reply,
+            emotionId: parsedObj.emotionId,
+            secondaryEmotionId: parsedObj.secondaryEmotionId,
+            detectedLanguage: parsedObj.detectedLanguage,
+            explicitLanguageSwitch: parsedObj.explicitLanguageSwitch ?? void 0,
+            requestedArchetype: parsedObj.requestedArchetype ?? void 0,
+            memoryFact: parsedObj.memoryFact ?? void 0,
+            userMood: parsedObj.userMood ?? void 0
+          };
         }
         const groqOut = await callGroqChatFallback({
           apiKey: attempt.apiKey,
@@ -5303,6 +5352,7 @@ async function runNovaChatTurn(params) {
   return {
     userTranscript,
     reply,
+    provider: usedChatProvider,
     emotionId: emotionSpec.id,
     emotionFile: emotionSpec.file,
     emotionLabel: emotionSpec.label,
@@ -5326,7 +5376,7 @@ async function detectLanguageWithAi(sampleText) {
   try {
     const res = await withTimeout(
       getAiClient().models.generateContent({
-        model: "gemini-3.5-flash-lite",
+        model: "gemini-3.1-flash-lite",
         contents: `Identify the exact BCP-47 language tag (for example: en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES, fr-FR, de-DE, zh-CN, ja-JP, ko-KR, fi-FI, cs-CZ, id-ID) of this message. Return only JSON.
 
 Message: ${JSON.stringify(
@@ -5452,7 +5502,7 @@ async function extractMemoryInBackground(userId, userText, assistantText) {
     if (!userText.trim() || userText.trim().length < 2) return;
     const ai = getAiClient();
     const resp = await ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
+      model: "gemini-3.1-flash-lite",
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.
 
 User: ${userText}
@@ -6439,28 +6489,31 @@ async function startServer() {
       });
     }
   });
-  app.post("/api/chat/turn", async (req, res) => {
+  const handleChatRequest = async (req, res) => {
     try {
       const userId = authenticateExistingRequest(req);
       if (!userId) {
-        res.status(401).json({ error: "Unauthorized session" });
+        res.status(401).json({ ok: false, error: "Unauthorized session" });
         return;
       }
+      const body = req.body ?? {};
       const {
-        textInput,
         audioBase64,
         audioMimeType,
         hintLanguage,
         generateVoice = true,
         tzOffsetMinutes = 0,
-        elapsedSeconds = 0
-      } = req.body ?? {};
+        elapsedSeconds = 0,
+        clientHistory
+      } = body;
+      const rawTextInput = typeof body.textInput === "string" ? body.textInput : typeof body.message === "string" ? body.message : typeof body.transcript === "string" ? body.transcript : void 0;
       const tz = Number(tzOffsetMinutes) || 0;
       let balance = getOrRefreshUserBalance(userId, tz);
-      const isTextOnlyTurn = typeof textInput === "string" && !audioBase64;
+      const isTextOnlyTurn = typeof rawTextInput === "string" && !audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
       if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
         res.status(402).json({
+          ok: false,
           code: "TIME_EXHAUSTED",
           mode: "TEXT_ONLY",
           error: "Your free time is over. Continue talking with NOVA.",
@@ -6468,13 +6521,15 @@ async function startServer() {
         });
         return;
       }
-      if (typeof textInput === "string" && !audioBase64) {
-        const { valid, cleanText } = sanitizeUserMessage(textInput);
+      let cleanTextInput = rawTextInput;
+      if (typeof rawTextInput === "string" && !audioBase64) {
+        const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
         if (!valid) {
-          console.log("\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043A\u043E\u0440\u043E\u0442\u043A\u0438\u0439 \u0437\u0432\u0443\u043A \u043F\u0440\u043E\u0438\u0433\u043D\u043E\u0440\u0438\u0440\u043E\u0432\u0430\u043D");
           res.json({
+            ok: true,
             ignored: true,
             reason: "SHORT_INPUT_IGNORED",
+            reply: "",
             mode: resolveNovaMode(balance),
             balance,
             history: getRecentMessages(userId, 50),
@@ -6482,17 +6537,19 @@ async function startServer() {
           });
           return;
         }
-        req.body.textInput = cleanText;
+        cleanTextInput = cleanText;
       }
       const effectiveGenerateVoice = balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
+      const trimmedClientHistory = Array.isArray(clientHistory) ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : void 0;
       const result = await runNovaChatTurn({
         userId,
-        textInput: req.body?.textInput,
+        textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
         hintLanguage: typeof hintLanguage === "string" ? hintLanguage : void 0,
         generateVoice: effectiveGenerateVoice,
-        tzOffsetMinutes: tz
+        tzOffsetMinutes: tz,
+        clientHistory: trimmedClientHistory
       });
       if (!result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
         const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
@@ -6505,7 +6562,9 @@ async function startServer() {
       const payments = getAllPaymentOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
       res.json({
+        ok: true,
         ...result,
+        provider: result.provider || "gemini",
         mode: resolveNovaMode(balance),
         balance,
         freeSeconds: balance.freeSeconds,
@@ -6522,6 +6581,7 @@ async function startServer() {
       const currentUserId = authenticateExistingRequest(req);
       const currentBalance = currentUserId ? getOrRefreshUserBalance(currentUserId, Number(req.body?.tzOffsetMinutes) || 0) : void 0;
       res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+        ok: false,
         error: formatFriendlyAiError(err),
         minutesDeducted: false,
         ...currentBalance ? {
@@ -6531,7 +6591,9 @@ async function startServer() {
         } : {}
       });
     }
-  });
+  };
+  app.post("/api/chat", handleChatRequest);
+  app.post("/api/chat/turn", handleChatRequest);
   app.get("/api/history", (req, res) => {
     const userId = authenticateExistingRequest(req);
     if (!userId) {
