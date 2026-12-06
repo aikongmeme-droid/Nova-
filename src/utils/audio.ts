@@ -297,6 +297,7 @@ export class PcmAudioPlayer {
   }
 
   public stop(): void {
+    const hadActive = this.activeSources.size > 0;
     this.playGen += 1;
     this.cancelProgressLoop();
     for (const source of this.activeSources) {
@@ -309,7 +310,9 @@ export class PcmAudioPlayer {
     this.activeSources.clear();
     this.nextStartTime = 0;
     this.onLevelChange?.(0);
-    this.onPlaybackStateChange?.(false);
+    if (hadActive) {
+      this.onPlaybackStateChange?.(false);
+    }
   }
 
   public dispose(): void {

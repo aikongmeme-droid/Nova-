@@ -201,6 +201,7 @@ function buildNodeUnifiedUserState(
     userId,
     telegram_user_id: numericTgId,
     kvBound: false,
+    liveWsSupported: true,
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,

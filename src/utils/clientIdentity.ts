@@ -10,6 +10,7 @@ export interface TelegramWebAppUser {
 
 export interface TelegramWebAppBridge {
   initData?: string;
+  platform?: string;
   initDataUnsafe?: {
     user?: TelegramWebAppUser;
   };

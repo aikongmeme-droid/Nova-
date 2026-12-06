@@ -611,6 +611,7 @@ function buildUnifiedStateResponse(
     userId: record.userId,
     telegram_user_id: record.telegramUserId,
     kvBound: kv.isCloudflareKv,
+    liveWsSupported: false,
     kvKey: userKvKey(record.userId),
     mode: resolveNovaMode(balance),
     balance,

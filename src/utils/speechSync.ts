@@ -16,7 +16,8 @@ interface BrowserSpeechRecognition {
   continuous: boolean;
   interimResults: boolean;
   onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((ev: { error: string }) => void) | null;
+  onspeechstart?: (() => void) | null;
+  onerror: ((ev: { error: string; message?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -187,11 +188,46 @@ export function selectNativeFemaleVoice(
 }
 
 export const SPEECH_RECOGNITION_RESTART_DELAY_MS = 200;
+export const SPEECH_RECOGNITION_BUSY_RETRY_DELAY_MS = 700;
+export const SPEECH_RECOGNITION_MAX_BUSY_RETRIES = 3;
+
+const AUDIO_BUSY_MESSAGE_HINTS = [
+  'cannot record now',
+  'telegram is recording',
+  'audio-capture',
+  'microphone is busy',
+  'mic is busy',
+  'already recording',
+  'audio stream busy',
+  'device in use',
+];
+
+export function isAudioBusyRecognitionError(
+  errCode?: string | null,
+  errMessage?: string | null
+): boolean {
+  const code = String(errCode ?? '').trim().toLowerCase();
+  const message = String(errMessage ?? '').trim().toLowerCase();
+  if (code === 'audio-capture') return true;
+  return AUDIO_BUSY_MESSAGE_HINTS.some(
+    (hint) => code.includes(hint) || message.includes(hint)
+  );
+}
+
+export function shouldPreferSingleStreamSpeechRecognition(params: {
+  recognitionSupported: boolean;
+  liveWsSupported: boolean;
+  isTelegramWebView: boolean;
+  isMobileDevice: boolean;
+}): boolean {
+  if (!params.recognitionSupported) return false;
+  if (params.isTelegramWebView || params.isMobileDevice) return true;
+  return !params.liveWsSupported;
+}
 
 const FATAL_RECOGNITION_ERRORS = new Set([
   'not-allowed',
   'service-not-allowed',
-  'audio-capture',
   'language-not-supported',
   'network',
 ]);
@@ -208,6 +244,8 @@ export class SpeechSyncController {
   private recognitionCtorOverride: SpeechRecognitionCtor | null = null;
   private isListening = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private busyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private busyRetryCount = 0;
   private onTranscriptCb: ((text: string) => void) | null = null;
   private onErrorCb: ((err: string) => void) | null = null;
   private onSpeechActivityCb: (() => void) | null = null;
@@ -262,6 +300,10 @@ export class SpeechSyncController {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    if (this.busyRetryTimer !== null) {
+      clearTimeout(this.busyRetryTimer);
+      this.busyRetryTimer = null;
+    }
   }
 
   private teardownActiveRecognitionInstance(): void {
@@ -269,6 +311,7 @@ export class SpeechSyncController {
     if (this.recognition) {
       try {
         this.recognition.onresult = null;
+        this.recognition.onspeechstart = null;
         this.recognition.onerror = null;
         this.recognition.onend = null;
         this.recognition.stop();
@@ -303,6 +346,26 @@ export class SpeechSyncController {
     }, SPEECH_RECOGNITION_RESTART_DELAY_MS);
   }
 
+  private scheduleBusyRecognitionRetry(errCode: string): boolean {
+    if (!this.isListening) return false;
+    if (this.busyRetryCount >= SPEECH_RECOGNITION_MAX_BUSY_RETRIES) {
+      this.isListening = false;
+      this.teardownActiveRecognitionInstance();
+      this.onFatalErrorCb?.(errCode || 'audio-capture');
+      return false;
+    }
+    this.busyRetryCount += 1;
+    this.teardownActiveRecognitionInstance();
+    if (!this.isListening) return false;
+
+    this.busyRetryTimer = setTimeout(() => {
+      this.busyRetryTimer = null;
+      if (!this.isListening) return;
+      this.spawnAndStartRecognition();
+    }, SPEECH_RECOGNITION_BUSY_RETRY_DELAY_MS);
+    return true;
+  }
+
   private spawnAndStartRecognition(): boolean {
     const Ctor = this.recognitionCtorOverride ?? getSpeechRecognitionCtor();
     if (!Ctor) return false;
@@ -319,7 +382,13 @@ export class SpeechSyncController {
     rec.continuous = true;
     rec.interimResults = true;
 
+    rec.onspeechstart = () => {
+      this.busyRetryCount = 0;
+      this.onSpeechActivityCb?.();
+    };
+
     rec.onresult = (event) => {
+      this.busyRetryCount = 0;
       this.onSpeechActivityCb?.();
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
@@ -334,6 +403,12 @@ export class SpeechSyncController {
 
     rec.onerror = (ev) => {
       const errCode = String(ev?.error || '');
+      const errMessage = typeof ev?.message === 'string' ? ev.message : '';
+      if (isAudioBusyRecognitionError(errCode, errMessage)) {
+        this.onErrorCb?.(errCode || 'audio-capture');
+        this.scheduleBusyRecognitionRetry(errCode || 'audio-capture');
+        return;
+      }
       if (errCode === 'no-speech' || errCode === 'aborted') {
         // Auto-restart via 200-300ms backoff while active
         this.scheduleRecognitionRestart(rec);
@@ -359,11 +434,27 @@ export class SpeechSyncController {
     try {
       rec.start();
       return true;
-    } catch {
+    } catch (startErr) {
+      const errObj = startErr as { name?: string; message?: string } | null;
+      const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+      const errMessage =
+        typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof startErr === 'string'
+            ? startErr
+            : '';
+      if (isAudioBusyRecognitionError(errName, errMessage)) {
+        this.onErrorCb?.('audio-capture');
+        return this.scheduleBusyRecognitionRetry('audio-capture');
+      }
       if (this.recognition === rec) {
         this.recognition = null;
       }
       this.isListening = false;
+      const lowerMsg = `${errName} ${errMessage}`.toLowerCase();
+      if (lowerMsg.includes('notallowed') || lowerMsg.includes('permission') || lowerMsg.includes('not-allowed')) {
+        this.onFatalErrorCb?.('not-allowed');
+      }
       return false;
     }
   }
@@ -380,6 +471,7 @@ export class SpeechSyncController {
     if (!Ctor) return false;
 
     this.pauseRecognition();
+    this.busyRetryCount = 0;
     this.onTranscriptCb = onTranscript;
     this.onErrorCb = onError ?? null;
     this.onSpeechActivityCb = options?.onSpeechActivity ?? null;
@@ -398,12 +490,14 @@ export class SpeechSyncController {
     if (!this.onTranscriptCb) return false;
     const Ctor = this.recognitionCtorOverride ?? getSpeechRecognitionCtor();
     if (!Ctor) return false;
+    this.busyRetryCount = 0;
     this.isListening = true;
     return this.spawnAndStartRecognition();
   }
 
   public stopRecognition(): void {
     this.isListening = false;
+    this.busyRetryCount = 0;
     this.onTranscriptCb = null;
     this.onErrorCb = null;
     this.onSpeechActivityCb = null;
