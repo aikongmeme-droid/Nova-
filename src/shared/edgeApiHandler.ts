@@ -20,6 +20,7 @@ import {
   detectExplicitLanguageSwitch,
   detectNativeCheckRequest,
   getLanguageSpec,
+  inferDominantLanguageWithConfidence,
   normalizeToBcp47,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
@@ -54,6 +55,8 @@ import {
 import {
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
+  GEMINI_LIVE_MODEL,
+  GEMINI_LIVE_VOICE_NAME,
   HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
@@ -62,9 +65,14 @@ import {
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   isRetryableAiStatus,
+  mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
 } from './aiFailover';
-import { callGroqChatFallback, type EdgeChatTurnOutput } from './groqFallback';
+import {
+  callGroqChatFallback,
+  transcribeWithGroqWhisper,
+  type EdgeChatTurnOutput,
+} from './groqFallback';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 
@@ -1240,11 +1248,14 @@ async function callSingleGeminiChatEdge(params: {
             },
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
-          ...(params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
-            ? { thinkingConfig: { thinkingLevel: 'LOW' } }
-            : params.model.startsWith('gemini-2.5-')
-              ? { thinkingConfig: { thinkingBudget: 0 } }
-              : {}),
+          maxOutputTokens: 420,
+          ...(params.model.startsWith('gemini-3.1-')
+            ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
+            : params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
+              ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+              : params.model.startsWith('gemini-2.5-')
+                ? { thinkingConfig: { thinkingBudget: 0 } }
+                : {}),
         },
       }),
     },
@@ -1358,11 +1369,56 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   if (attempts.length === 0) {
     throw new Error('AI keys are not configured on the server.');
   }
+
+  let groqPreText: string | undefined = params.textInput?.trim() || undefined;
+  let groqPreLang: string | null = null;
+  let groqWhisperFailed = false;
+
+  if (
+    !groqPreText &&
+    params.audioBase64 &&
+    params.audioMimeType &&
+    attempts[0]?.provider === 'groq'
+  ) {
+    try {
+      const stt = await transcribeWithGroqWhisper({
+        apiKey: attempts[0].apiKey,
+        whisperModel: attempts[0].whisperModel,
+        audioBase64: params.audioBase64,
+        audioMimeType: params.audioMimeType,
+        timeoutMs: 4500,
+      });
+      if (!stt.text || stt.text.length < 2) {
+        return {
+          output: {
+            transcript: '',
+            reply: '',
+            emotionId: 'activelistening',
+            detectedLanguage: params.lockedLanguage || params.hintLanguage || 'en-US',
+          },
+          usedProvider: 'groq',
+          usedKey: 'key1',
+        };
+      }
+      groqPreText = stt.text;
+      groqPreLang = stt.detectedLanguage;
+    } catch {
+      groqWhisperFailed = true;
+    }
+  }
+
+  const effectiveAttempts = groqWhisperFailed
+    ? attempts.filter((a) => a.provider !== 'groq')
+    : attempts;
+  if (effectiveAttempts.length === 0) {
+    throw new Error('AI transcription failed.');
+  }
+
   let lastError: unknown;
 
-  for (let i = 0; i < attempts.length; i++) {
-    const attempt = attempts[i];
-    const hasNext = i < attempts.length - 1;
+  for (let i = 0; i < effectiveAttempts.length; i++) {
+    const attempt = effectiveAttempts[i];
+    const hasNext = i < effectiveAttempts.length - 1;
     try {
       if (attempt.provider === 'gemini') {
         const output = await callSingleGeminiChatEdge({
@@ -1383,9 +1439,10 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         model: attempt.model,
         whisperModel: attempt.whisperModel,
         timeoutMs: attempt.timeoutMs,
-        textInput: params.textInput,
-        audioBase64: params.audioBase64,
-        audioMimeType: params.audioMimeType,
+        textInput: groqPreText ?? params.textInput,
+        preDetectedLanguage: groqPreLang,
+        audioBase64: groqPreText ? undefined : params.audioBase64,
+        audioMimeType: groqPreText ? undefined : params.audioMimeType,
         lockedLanguage: params.lockedLanguage,
         hintLanguage: params.hintLanguage,
         nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
@@ -1662,6 +1719,71 @@ export async function handleEdgeApiRequest(
         }
       }
 
+      if (body.liveTurn && typeof body.liveTurn === 'object') {
+        const lt = body.liveTurn as Record<string, unknown>;
+        const rawUser = typeof lt.userText === 'string' ? lt.userText : '';
+        const userCheck = sanitizeUserMessage(rawUser);
+        const assistantText =
+          typeof lt.assistantText === 'string' ? lt.assistantText.trim().slice(0, 4000) : '';
+        const nowTurn = Date.now();
+        let activeLang = record.settings.lockedLanguage;
+
+        if (userCheck.valid) {
+          const heuristic = inferDominantLanguageWithConfidence(userCheck.cleanText);
+          const resolvedLang = resolveNextConversationLanguage({
+            currentLanguage: activeLang,
+            userText: userCheck.cleanText,
+            modelDetectedLanguage: heuristic.language,
+          });
+          if (resolvedLang.language && resolvedLang.didSwitch) {
+            activeLang = resolvedLang.language;
+            record.settings.lockedLanguage = activeLang;
+          }
+          const sentiment = analyzeTurnSentiment(userCheck.cleanText);
+          record.settings.personalityTraits = evolvePersonalityTraits(
+            record.settings.personalityTraits || DEFAULT_PERSONALITY_TRAITS,
+            sentiment,
+            userCheck.cleanText
+          );
+          if (record.settings.memoryEnabled) {
+            const lastAssistantMsg =
+              [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+            appendMemoryFactEdge(
+              record,
+              extractUserNameFact(userCheck.cleanText, lastAssistantMsg)
+            );
+            appendMemoryFactEdge(record, extractExplicitRememberFact(userCheck.cleanText));
+          }
+          record.history.push({
+            id: nowTurn,
+            role: 'user',
+            content: userCheck.cleanText,
+            language: activeLang,
+            emotion: inferEmotionFromText(userCheck.cleanText, 'user').id,
+            createdAt: nowTurn,
+          });
+        }
+
+        if (assistantText) {
+          const emotionId =
+            typeof lt.emotionId === 'string' && lt.emotionId.trim()
+              ? getEmotionSpec(lt.emotionId.trim()).id
+              : inferEmotionFromText(assistantText, 'assistant').id;
+          record.history.push({
+            id: nowTurn + 1,
+            role: 'assistant',
+            content: assistantText,
+            language: activeLang,
+            emotion: emotionId,
+            createdAt: nowTurn + 1,
+          });
+        }
+
+        if (record.history.length > MAX_HISTORY_ITEMS) {
+          record.history = record.history.slice(-MAX_HISTORY_ITEMS);
+        }
+      }
+
       record.updatedAt = Date.now();
       await kv.putJson(userKvKey(record.userId), record);
       return edgeJsonResponse(
@@ -1669,6 +1791,76 @@ export async function handleEdgeApiRequest(
           isNewUser,
           didDailyReset,
         })
+      );
+    }
+  }
+
+  if (pathname === '/api/live-token' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
+    if (!userId) {
+      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
+    }
+    const tz = Number(body.tzOffsetMinutes) || 0;
+    const { record } = await getOrCreateUserRecord(kv, userId, tz);
+    const balance = formatBalanceWithTotal(record.balance);
+    if (balance.totalSecondsRemaining <= 0) {
+      return edgeJsonResponse(
+        {
+          ok: false,
+          code: 'TIME_EXHAUSTED',
+          mode: 'TEXT_ONLY',
+          balance,
+        },
+        402
+      );
+    }
+
+    try {
+      const memories = record.settings.memoryEnabled ? record.memories : [];
+      const recentMessages = record.history.slice(-HISTORY_CONTEXT_LIMIT);
+      const hintLang = normalizeToBcp47(
+        typeof body.hintLanguage === 'string' ? body.hintLanguage : undefined
+      );
+      const moodProfile = analyzeConversationMoodProfile({
+        recentMessages,
+        memories,
+        archetypeId: record.settings.personalityArchetype,
+        traits: record.settings.personalityTraits,
+      });
+      const systemInstruction = buildNovaSystemInstruction({
+        memories,
+        recentMessages,
+        lockedLanguage: record.settings.lockedLanguage,
+        hintLanguage: record.settings.lockedLanguage ? hintLang : undefined,
+        moodProfile,
+        isLiveVoice: true,
+      });
+      const minted = await mintGeminiLiveEphemeralToken(env, 4500);
+      return edgeJsonResponse({
+        ok: true,
+        ...minted,
+        model: GEMINI_LIVE_MODEL,
+        voiceName: GEMINI_LIVE_VOICE_NAME,
+        thinkingLevel: 'MINIMAL',
+        systemInstruction,
+        lockedLanguage: record.settings.lockedLanguage,
+        emotion: getEmotionSpec(moodProfile.idleEmotion),
+        personalityArchetype: record.settings.personalityArchetype,
+        personalityTraits: record.settings.personalityTraits,
+        adaptedStyle: moodProfile.styleName,
+        mode: resolveNovaMode(balance),
+        balance,
+      });
+    } catch (err) {
+      return edgeJsonResponse(
+        {
+          ok: false,
+          fallbackRequired: true,
+          error: formatFriendlyAiError(err),
+          balance,
+        },
+        200
       );
     }
   }

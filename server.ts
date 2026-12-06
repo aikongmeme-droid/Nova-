@@ -5,13 +5,20 @@ import path from 'node:path';
 import express from 'express';
 import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
-import { NOVA_EMOTION_CATALOG } from './src/shared/emotions';
+import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
+import {
+  inferDominantLanguageWithConfidence,
+  resolveNextConversationLanguage,
+} from './src/shared/languageLock';
+import { extractExplicitRememberFact, extractUserNameFact } from './src/shared/memoryHelpers';
 import {
   extractNumericTelegramUserId,
   resolveTelegramBotToken,
 } from './src/shared/telegramStars';
 import {
+  addUserMemoryFact,
+  appendMessage,
   applyUsageTick,
   clearUserHistoryAndMemory,
   getAllPaymentOrdersForUser,
@@ -36,12 +43,15 @@ import {
 } from './server/auth';
 import {
   attachLiveWebSocketServer,
+  createLiveTokenForUser,
   formatFriendlyAiError,
   runNovaChatTurn,
   synthesizeMessageSpeech,
 } from './server/ai';
 import {
   DEFAULT_PERSONALITY_TRAITS,
+  analyzeTurnSentiment,
+  evolvePersonalityTraits,
   normalizePersonalityArchetype,
 } from './src/shared/personality';
 import {
@@ -380,6 +390,62 @@ async function startServer() {
         syncOfflineHistoryMessages(userId, incomingHistory);
       }
 
+      if (body.liveTurn && typeof body.liveTurn === 'object') {
+        const lt = body.liveTurn as Record<string, unknown>;
+        const rawUser = typeof lt.userText === 'string' ? lt.userText : '';
+        const userCheck = sanitizeUserMessage(rawUser);
+        const assistantText =
+          typeof lt.assistantText === 'string' ? lt.assistantText.trim().slice(0, 4000) : '';
+        const currentSettings = getUserSettings(userId);
+        let activeLang = currentSettings.lockedLanguage;
+
+        if (userCheck.valid) {
+          const heuristic = inferDominantLanguageWithConfidence(userCheck.cleanText);
+          const resolvedLang = resolveNextConversationLanguage({
+            currentLanguage: activeLang,
+            userText: userCheck.cleanText,
+            modelDetectedLanguage: heuristic.language,
+          });
+          if (resolvedLang.language && resolvedLang.didSwitch) {
+            activeLang = resolvedLang.language;
+          }
+          const signal = analyzeTurnSentiment(userCheck.cleanText);
+          const nextTraits = evolvePersonalityTraits(
+            currentSettings.personalityTraits,
+            signal,
+            userCheck.cleanText
+          );
+          updateUserSettings(userId, {
+            ...(activeLang !== currentSettings.lockedLanguage ? { lockedLanguage: activeLang } : {}),
+            personalityTraits: nextTraits,
+          });
+          if (currentSettings.memoryEnabled) {
+            const recentForName = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
+            const lastAssistantMsg =
+              [...recentForName].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+            const nameFact = extractUserNameFact(userCheck.cleanText, lastAssistantMsg);
+            if (nameFact) addUserMemoryFact(userId, nameFact);
+            const explicitRemember = extractExplicitRememberFact(userCheck.cleanText);
+            if (explicitRemember) addUserMemoryFact(userId, explicitRemember);
+          }
+          appendMessage(
+            userId,
+            'user',
+            userCheck.cleanText,
+            activeLang,
+            inferEmotionFromText(userCheck.cleanText, 'user').id
+          );
+        }
+
+        if (assistantText) {
+          const emotionSpec =
+            typeof lt.emotionId === 'string' && lt.emotionId.trim()
+              ? getEmotionSpec(lt.emotionId.trim())
+              : inferEmotionFromText(assistantText, 'assistant');
+          appendMessage(userId, 'assistant', assistantText, activeLang, emotionSpec.id);
+        }
+      }
+
       res.json(
         buildNodeUnifiedUserState(userId, tz, {
           balance: latestBalance,
@@ -390,6 +456,45 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to save user state',
+      });
+    }
+  });
+
+  app.post('/api/live-token', async (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ ok: false, error: 'Unauthorized session' });
+        return;
+      }
+      const tz = Number(req.body?.tzOffsetMinutes) || 0;
+      const balance = getOrRefreshUserBalance(userId, tz);
+      if (balance.totalSecondsRemaining <= 0) {
+        res.status(402).json({
+          ok: false,
+          code: 'TIME_EXHAUSTED',
+          mode: 'TEXT_ONLY',
+          balance,
+        });
+        return;
+      }
+      const liveSession = await createLiveTokenForUser({
+        userId,
+        hintLanguage:
+          typeof req.body?.hintLanguage === 'string' ? req.body.hintLanguage : undefined,
+      });
+      res.status(200).json({
+        ok: true,
+        ...liveSession,
+        mode: resolveNovaMode(balance),
+        balance,
+      });
+    } catch (err) {
+      console.warn('Live token fallback:', formatFriendlyAiError(err));
+      res.status(200).json({
+        ok: false,
+        fallbackRequired: true,
+        error: formatFriendlyAiError(err),
       });
     }
   });
@@ -535,7 +640,7 @@ async function startServer() {
         balanceHistory: minuteLedger,
       });
     } catch (err) {
-      console.error('Chat turn error:', err);
+      console.warn('Chat turn fallback:', formatFriendlyAiError(err));
       let currentBalance: ReturnType<typeof getOrRefreshUserBalance> | undefined;
       try {
         const currentUserId = authenticateExistingRequest(req);

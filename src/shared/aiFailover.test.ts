@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GROQ_CHAT_MODEL,
+  GEMINI_LIVE_MODEL,
+  GEMINI_LIVE_VOICE_NAME,
+  GROQ_CHAT_MODELS,
   GROQ_FAST_TIMEOUT_MS,
   HISTORY_CONTEXT_LIMIT,
   PRIMARY_GEMINI_TIMEOUT_MS,
   PRIMARY_TTS_TIMEOUT_MS,
   buildAiChatAttempts,
   buildAiTtsAttempts,
+  buildGeminiLiveWebSocketUrls,
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
@@ -17,34 +21,46 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly puts Key #1 GEMINI_API_KEY (usedKey: key1) first and Key #2 GROQ_API_KEY (usedKey: key2) second', () => {
+test('buildAiChatAttempts strictly runs 3 Groq models sequentially (3500ms) first and Gemini reserve second', () => {
   const attempts = buildAiChatAttempts({
-    GEMINI_API_KEY: 'primary-gemini-key',
-    GROQ_API_KEY: 'secondary-groq-key',
+    GROQ_API_KEY: 'primary-groq-key',
+    GEMINI_API_KEY: 'reserve-gemini-key',
   });
 
-  assert.equal(HISTORY_CONTEXT_LIMIT, 6);
-  assert.equal(attempts.length, 2);
+  assert.equal(HISTORY_CONTEXT_LIMIT, 5);
+  assert.deepEqual(GROQ_CHAT_MODELS, [
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
+    'qwen/qwen3.8-27b',
+  ]);
+  assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'openai/gpt-oss-120b');
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 3500);
+  assert.equal(attempts.length, 5);
 
-  // Key #1: GEMINI_API_KEY (8000ms timeout) runs exclusively first
-  assert.equal(attempts[0].provider, 'gemini');
+  // First 3 attempts: sequential Groq chain
+  assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
-  assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].apiKey, 'primary-gemini-key');
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
-  assert.equal(attempts[0].timeoutMs, 8000);
+  assert.equal(attempts[0].label, 'groq_primary');
+  assert.equal(attempts[0].model, 'openai/gpt-oss-120b');
+  assert.equal(attempts[0].timeoutMs, 3500);
 
-  // Key #2: GROQ_API_KEY (4000ms timeout) runs ONLY sequentially if Key #1 fails/missing
   assert.equal(attempts[1].provider, 'groq');
-  assert.equal(attempts[1].usedKey, 'key2');
-  assert.equal(attempts[1].label, 'groq_fallback');
-  assert.equal(attempts[1].apiKey, 'secondary-groq-key');
-  assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(attempts[1].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[1].timeoutMs, GROQ_FAST_TIMEOUT_MS);
-  assert.equal(attempts[1].timeoutMs, 4000);
+  assert.equal(attempts[1].label, 'groq_secondary');
+  assert.equal(attempts[1].model, 'openai/gpt-oss-20b');
+  assert.equal(attempts[1].timeoutMs, 3500);
+
+  assert.equal(attempts[2].provider, 'groq');
+  assert.equal(attempts[2].label, 'groq_tertiary');
+  assert.equal(attempts[2].model, 'qwen/qwen3.8-27b');
+  assert.equal(attempts[2].timeoutMs, 3500);
+
+  // Reserve attempts: Gemini Flash Lite -> Gemini Hydrogen strictly after Groq
+  assert.equal(attempts[3].provider, 'gemini');
+  assert.equal(attempts[3].usedKey, 'key2');
+  assert.equal(attempts[3].model, DEFAULT_GEMINI_CHAT_MODEL);
+  assert.equal(attempts[3].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.equal(attempts[4].provider, 'gemini');
+  assert.equal(attempts[4].model, 'gemini-4-hydrogen');
 });
 
 test('buildAiChatAttempts uses GEMINI_API_KEY -> GEMINI_FALLBACK_API_KEY cleanly when GROQ_API_KEY is absent', () => {
@@ -63,6 +79,32 @@ test('buildAiChatAttempts uses GEMINI_API_KEY -> GEMINI_FALLBACK_API_KEY cleanly
   assert.equal(attempts[1].apiKey, 'fallback-gemini-key');
 });
 
+test('buildAiChatAttempts adds secondary Gemini model retry when only primary GEMINI_API_KEY is configured', () => {
+  const attempts = buildAiChatAttempts({
+    GEMINI_API_KEY: 'only-primary-key',
+  });
+
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].label, 'primary');
+  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[1].label, 'primary_key_fallback_model');
+  assert.equal(attempts[1].apiKey, 'only-primary-key');
+  assert.equal(attempts[1].model, 'gemini-4-hydrogen');
+});
+
+test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {
+  assert.equal(GEMINI_LIVE_MODEL, 'models/gemini-4-live');
+  assert.equal(GEMINI_LIVE_VOICE_NAME, 'Aoede');
+  const urls = buildGeminiLiveWebSocketUrls('auth_tokens/abc+123');
+  assert.ok(
+    urls.wsUrl.startsWith(
+      'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token='
+    )
+  );
+  assert.ok(urls.wsUrl.includes('auth_tokens%2Fabc%2B123'));
+  assert.ok(urls.wsFallbackUrl.includes('.v1alpha.GenerativeService.BidiGenerateContentConstrained'));
+});
+
 test('buildAiTtsAttempts uses fast TTS timeout and prioritizes fallback key cleanly', () => {
   const attempts = buildAiTtsAttempts({
     GEMINI_API_KEY: 'pk',
@@ -75,7 +117,7 @@ test('buildAiTtsAttempts uses fast TTS timeout and prioritizes fallback key clea
   assert.ok(attempts.some((a) => a.apiKey === 'fk'));
 });
 
-test('buildNovaSystemInstruction enforces 1-2 short spoken sentences and slices recentMessages to 6', () => {
+test('buildNovaSystemInstruction enforces 1-2 short spoken sentences and slices recentMessages to 5', () => {
   const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${idx + 1}`,
@@ -94,8 +136,8 @@ test('buildNovaSystemInstruction enforces 1-2 short spoken sentences and slices 
   assert.ok(voicePrompt.includes('1 to 2 sentences'));
   assert.ok(voicePrompt.includes('1–2 lively spoken sentences'));
   assert.ok(!voicePrompt.includes('MSG_1\n'));
-  assert.ok(!voicePrompt.includes('MSG_4'));
-  assert.ok(voicePrompt.includes('MSG_5'));
+  assert.ok(!voicePrompt.includes('MSG_5\n'));
+  assert.ok(voicePrompt.includes('MSG_6'));
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(livePrompt.includes('1 to 2 sentences'));
   assert.ok(livePrompt.includes('1–2 short sentences'));
@@ -177,4 +219,3 @@ test('parseAiJsonTurnPayload handles fenced JSON, prose wrappers, userTranscript
   const empty = parseAiJsonTurnPayload('   ');
   assert.equal(empty.reply, '');
 });
-

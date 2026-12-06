@@ -71,7 +71,11 @@ export async function transcribeWithGroqWhisper(params: {
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    const err = new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
 
   const data = (await res.json()) as { text?: string; language?: string };
@@ -87,6 +91,7 @@ export async function callGroqChatFallback(params: {
   whisperModel: string;
   timeoutMs: number;
   textInput?: string;
+  preDetectedLanguage?: string | null;
   audioBase64?: string;
   audioMimeType?: string;
   lockedLanguage?: string | null;
@@ -102,7 +107,7 @@ export async function callGroqChatFallback(params: {
   const memoriesList = params.memories || [];
 
   let userText = (params.textInput || '').trim();
-  let whisperDetectedLanguage: string | null = null;
+  let whisperDetectedLanguage: string | null = params.preDetectedLanguage ?? null;
 
   if (!userText && params.audioBase64 && params.audioMimeType) {
     const stt = await transcribeWithGroqWhisper({
@@ -174,7 +179,11 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    const err = new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
 
   const data = (await res.json()) as {

@@ -1,0 +1,278 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  handleEdgeApiRequest,
+  type EdgeApiEnv,
+  type EdgeKvNamespace,
+} from './edgeApiHandler';
+
+function createMemoryKv(): EdgeKvNamespace {
+  const map = new Map<string, string>();
+  return {
+    async get(key: string) {
+      return map.get(key) ?? null;
+    },
+    async put(key: string, value: string) {
+      map.set(key, value);
+    },
+    async delete(key: string) {
+      map.delete(key);
+    },
+  };
+}
+
+async function createAuthedSession(env: EdgeApiEnv) {
+  const req = new Request('https://nova.example.com/api/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: 'web_test_user_1', tzOffsetMinutes: 0 }),
+  });
+  const res = await handleEdgeApiRequest(req, env);
+  assert.ok(res);
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as { userId: string; sessionToken: string };
+  assert.ok(data.sessionToken);
+  return data;
+}
+
+test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY and enforces 401/402', async () => {
+  const env: EdgeApiEnv = {
+    NOVA_KV: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-123',
+    GEMINI_API_KEY: 'secret-gemini-key-never-leak',
+  };
+
+  // Unauthenticated -> 401
+  const unauthRes = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/live-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'web_test_user_1' }),
+    }),
+    env
+  );
+  assert.ok(unauthRes);
+  assert.equal(unauthRes.status, 401);
+
+  const sess = await createAuthedSession(env);
+
+  const originalFetch = globalThis.fetch;
+  let requestedUrl = '';
+  let requestedHeaders: Record<string, string> = {};
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    requestedUrl = String(input);
+    requestedHeaders = (init?.headers as Record<string, string>) || {};
+    return new Response(JSON.stringify({ name: 'auth_tokens/ephemeral_xyz' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({ userId: sess.userId, tzOffsetMinutes: 0 }),
+      }),
+      env
+    );
+    assert.ok(res);
+    assert.equal(res.status, 200);
+    const bodyText = await res.text();
+    assert.ok(!bodyText.includes('secret-gemini-key-never-leak'));
+    const data = JSON.parse(bodyText) as Record<string, unknown>;
+    assert.equal(data.ok, true);
+    assert.equal(data.token, 'auth_tokens/ephemeral_xyz');
+    assert.equal(data.model, 'models/gemini-4-live');
+    assert.equal(data.voiceName, 'Aoede');
+    assert.equal(data.thinkingLevel, 'MINIMAL');
+    assert.ok(requestedUrl.includes('v1alpha/auth_tokens'));
+    assert.equal(requestedHeaders['User-Agent'], 'aistudio-build');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Graceful fallbackRequired when GEMINI_API_KEY is absent
+  const envNoGemini: EdgeApiEnv = {
+    NOVA_KV: env.NOVA_KV,
+    SESSION_SECRET: 'test-secret-123',
+    GROQ_API_KEY: 'groq-only-key',
+  };
+  const fallbackRes = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/live-token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': sess.sessionToken,
+      },
+      body: JSON.stringify({ userId: sess.userId }),
+    }),
+    envNoGemini
+  );
+  assert.ok(fallbackRes);
+  assert.equal(fallbackRes.status, 200);
+  const fallbackData = (await fallbackRes.json()) as { ok: boolean; fallbackRequired?: boolean };
+  assert.equal(fallbackData.ok, false);
+  assert.equal(fallbackData.fallbackRequired, true);
+});
+
+test('POST /api/chat runs 3 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
+  const env: EdgeApiEnv = {
+    NOVA_KV: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-123',
+    GROQ_API_KEY: 'groq-key-123',
+  };
+  const sess = await createAuthedSession(env);
+
+  const originalFetch = globalThis.fetch;
+  const calledModels: string[] = [];
+  let seenMessagesCount = 0;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body || '{}')) as {
+      model?: string;
+      messages?: Array<{ role: string; content: string }>;
+    };
+    calledModels.push(parsed.model || '');
+    if (calledModels.length === 1) {
+      return new Response('rate limit', { status: 429 });
+    }
+    if (calledModels.length === 2) {
+      return new Response('overloaded', { status: 503 });
+    }
+    seenMessagesCount = Array.isArray(parsed.messages) ? parsed.messages.length : 0;
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                reply: 'Привет! Я на связи.',
+                emotionId: 'friendlysmile',
+                detectedLanguage: 'ru-RU',
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          textInput: 'Привет NOVA',
+          elapsedSeconds: 5,
+        }),
+      }),
+      env
+    );
+    assert.ok(res);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      provider: string;
+      reply: string;
+      history: Array<{ role: string; content: string }>;
+    };
+    assert.equal(data.ok, true);
+    assert.equal(data.provider, 'groq');
+    assert.equal(data.reply, 'Привет! Я на связи.');
+    assert.deepEqual(calledModels, [
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'qwen/qwen3.8-27b',
+    ]);
+    assert.ok(seenMessagesCount <= 7);
+
+    calledModels.length = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body || '{}')) as { model?: string };
+      calledModels.push(parsed.model || '');
+      return new Response('busy', { status: 503 });
+    }) as typeof fetch;
+
+    const failRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          textInput: 'Проверка ошибки',
+          elapsedSeconds: 10,
+        }),
+      }),
+      env
+    );
+    assert.ok(failRes);
+    assert.equal(failRes.status, 200);
+    const failData = (await failRes.json()) as {
+      ok: boolean;
+      minutesDeducted?: boolean;
+      balance?: { totalSecondsRemaining: number };
+    };
+    assert.equal(failData.ok, false);
+    assert.equal(failData.minutesDeducted, false);
+    assert.equal(failData.balance?.totalSecondsRemaining, 1800);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('POST /api/user-state liveTurn persists full live transcript history and memories into KV', async () => {
+  const env: EdgeApiEnv = {
+    NOVA_KV: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-123',
+  };
+  const sess = await createAuthedSession(env);
+
+  const res = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/user-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': sess.sessionToken,
+      },
+      body: JSON.stringify({
+        userId: sess.userId,
+        remainingSeconds: 1795,
+        elapsedSeconds: 5,
+        liveTurn: {
+          userText: 'Меня зовут Амир, запомни что я люблю чай',
+          assistantText: 'Очень приятно, Амир! Запомнила, что ты любишь чай.',
+          emotionId: 'warmwelcome',
+        },
+      }),
+    }),
+    env
+  );
+  assert.ok(res);
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as {
+    history: Array<{ role: string; content: string }>;
+    memories: Array<{ fact: string }>;
+    balance: { totalSecondsRemaining: number };
+    settings: { lockedLanguage: string | null };
+  };
+  assert.equal(data.history.length, 2);
+  assert.equal(data.history[0].role, 'user');
+  assert.equal(data.history[1].role, 'assistant');
+  assert.equal(data.balance.totalSecondsRemaining, 1795);
+  assert.equal(data.settings.lockedLanguage, 'ru-RU');
+  assert.ok(data.memories.some((m) => m.fact.toLowerCase().includes('амир')));
+});

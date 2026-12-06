@@ -60,14 +60,17 @@ import {
   updateUserSettings,
 } from './db';
 import {
+  GEMINI_LIVE_MODEL,
+  GEMINI_LIVE_VOICE_NAME,
   HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   formatFriendlyAiError,
   isRetryableAiFailure,
+  mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
 } from '../src/shared/aiFailover';
-import { callGroqChatFallback } from '../src/shared/groqFallback';
+import { callGroqChatFallback, transcribeWithGroqWhisper } from '../src/shared/groqFallback';
 import { verifySessionToken } from './auth';
 import { verifyTelegramWebAppInitData } from './payments';
 
@@ -122,13 +125,21 @@ function getTtsAiClient(explicitKey?: string): GoogleGenAI {
   return client;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+async function withTimeout<T>(
+  promiseOrFactory: Promise<T> | ((signal: AbortSignal) => Promise<T>),
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const targetPromise =
+      typeof promiseOrFactory === 'function' ? promiseOrFactory(controller.signal) : promiseOrFactory;
     return await Promise.race([
-      promise,
+      targetPromise,
       new Promise<T>((_resolve, reject) => {
         timer = setTimeout(() => {
+          controller.abort();
           reject(new Error(`AI_TIMEOUT: ${label} exceeded ${timeoutMs}ms`));
         }, timeoutMs);
       }),
@@ -357,28 +368,75 @@ export async function runNovaChatTurn(params: {
   let usedChatProvider: 'gemini' | 'groq' = 'gemini';
   let usedChatKey: 'key1' | 'key2' = 'key1';
   const chatAttempts = buildAiChatAttempts(process.env);
+
+  let groqPreText: string | undefined = params.textInput?.trim() || undefined;
+  let groqPreLang: string | null = null;
+  let groqWhisperFailed = false;
+  if (
+    !groqPreText &&
+    params.audioBase64 &&
+    params.audioMimeType &&
+    chatAttempts[0]?.provider === 'groq'
+  ) {
+    try {
+      const stt = await transcribeWithGroqWhisper({
+        apiKey: chatAttempts[0].apiKey,
+        whisperModel: chatAttempts[0].whisperModel,
+        audioBase64: params.audioBase64,
+        audioMimeType: params.audioMimeType,
+        timeoutMs: 4500,
+      });
+      if (!stt.text || stt.text.length < 2) {
+        return {
+          ignored: true,
+          userTranscript: '',
+          reply: '',
+          emotionId: 'activelistening',
+          emotionFile: getEmotionSpec('activelistening').file,
+          detectedLanguage: settings.lockedLanguage || hintLang || 'en-US',
+          lockedLanguage: settings.lockedLanguage,
+          languageSwitched: false,
+        };
+      }
+      groqPreText = stt.text;
+      groqPreLang = stt.detectedLanguage;
+    } catch {
+      groqWhisperFailed = true;
+    }
+  }
+
+  const effectiveAttempts = groqWhisperFailed
+    ? chatAttempts.filter((a) => a.provider !== 'groq')
+    : chatAttempts;
+
   const parsed = await executeOrderedAttempts(
-    chatAttempts.map((attempt) => ({
+    effectiveAttempts.map((attempt) => ({
       label: attempt.label,
       run: async () => {
         if (attempt.provider === 'gemini') {
           const client = getAiClient(attempt.apiKey);
+          const isGemini31 = attempt.model.startsWith('gemini-3.1-');
           const needsThinking =
             attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.');
           const isGemini25 = attempt.model.startsWith('gemini-2.5-');
           const response = await withTimeout(
-            client.models.generateContent({
-              model: attempt.model,
-              contents: { parts },
-              config: {
-                ...chatConfig,
-                ...(needsThinking
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : isGemini25
-                    ? { thinkingConfig: { thinkingBudget: 0 } }
-                    : {}),
-              },
-            }),
+            (abortSignal) =>
+              client.models.generateContent({
+                model: attempt.model,
+                contents: { parts },
+                config: {
+                  ...chatConfig,
+                  abortSignal,
+                  maxOutputTokens: 420,
+                  ...(isGemini31
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                    : needsThinking
+                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                      : isGemini25
+                        ? { thinkingConfig: { thinkingBudget: 0 } }
+                        : {}),
+                },
+              }),
             attempt.timeoutMs,
             attempt.label
           );
@@ -407,9 +465,10 @@ export async function runNovaChatTurn(params: {
           model: attempt.model,
           whisperModel: attempt.whisperModel,
           timeoutMs: attempt.timeoutMs,
-          textInput: params.textInput,
-          audioBase64: params.audioBase64,
-          audioMimeType: params.audioMimeType,
+          textInput: groqPreText ?? params.textInput,
+          preDetectedLanguage: groqPreLang,
+          audioBase64: groqPreText ? undefined : params.audioBase64,
+          audioMimeType: groqPreText ? undefined : params.audioMimeType,
           lockedLanguage: preResolvedLang,
           hintLanguage: preResolvedLang ? hintLang : undefined,
           nativeCheckTargetLanguage,
@@ -889,6 +948,57 @@ async function extractMemoryInBackground(userId: string, userText: string, assis
   }
 }
 
+export async function createLiveTokenForUser(params: {
+  userId: string;
+  hintLanguage?: string;
+}): Promise<{
+  token: string;
+  wsUrl: string;
+  wsFallbackUrl: string;
+  model: string;
+  voiceName: string;
+  thinkingLevel: 'MINIMAL';
+  systemInstruction: string;
+  lockedLanguage: string | null;
+  emotion: ReturnType<typeof getEmotionSpec>;
+  personalityArchetype: PersonalityArchetypeId;
+  personalityTraits: PersonalityTraits;
+  adaptedStyle: string;
+}> {
+  const settings = getUserSettings(params.userId);
+  const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
+  const recentMessages = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
+  const hintLang = normalizeToBcp47(params.hintLanguage);
+  const moodProfile = analyzeConversationMoodProfile({
+    recentMessages,
+    memories,
+    archetypeId: settings.personalityArchetype,
+    traits: settings.personalityTraits,
+  });
+  const systemInstruction = buildNovaSystemInstruction({
+    memories,
+    recentMessages,
+    lockedLanguage: settings.lockedLanguage,
+    hintLanguage: settings.lockedLanguage ? hintLang : undefined,
+    moodProfile,
+    isLiveVoice: true,
+  });
+
+  const minted = await mintGeminiLiveEphemeralToken(process.env, 4500);
+  return {
+    ...minted,
+    model: GEMINI_LIVE_MODEL,
+    voiceName: GEMINI_LIVE_VOICE_NAME,
+    thinkingLevel: 'MINIMAL',
+    systemInstruction,
+    lockedLanguage: settings.lockedLanguage,
+    emotion: getEmotionSpec(moodProfile.idleEmotion),
+    personalityArchetype: settings.personalityArchetype,
+    personalityTraits: settings.personalityTraits,
+    adaptedStyle: moodProfile.styleName,
+  };
+}
+
 export function attachLiveWebSocketServer(httpServer: HttpServer): void {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -1064,7 +1174,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       const settings = getUserSettings(userId);
       activeLockedLanguage = settings.lockedLanguage;
       const memories = settings.memoryEnabled ? getUserMemories(userId, 30) : [];
-      const recentMessages = getRecentMessages(userId, 24);
+      const recentMessages = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
       const liveHistoryBuffer = recentMessages.map((m) => ({
         role: m.role,
         content: m.content,
@@ -1204,13 +1314,19 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       };
 
       liveSession = await ai.live.connect({
-        model: 'gemini-3.8-live',
+        model: 'gemini-4-live',
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: currentMoodProfile.preferredVoice },
+              prebuiltVoiceConfig: { voiceName: GEMINI_LIVE_VOICE_NAME },
             },
+          },
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.MINIMAL,
+          },
+          contextWindowCompression: {
+            slidingWindow: {},
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},

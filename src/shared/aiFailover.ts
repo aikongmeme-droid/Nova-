@@ -2,15 +2,22 @@ export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
-export const DEFAULT_GROQ_CHAT_MODEL = 'llama-3.1-8b-instant';
+export const GEMINI_LIVE_MODEL = 'models/gemini-4-live';
+export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
+export const GROQ_CHAT_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+] as const;
+export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 4000;
+export const GROQ_FAST_TIMEOUT_MS = 3500;
 export const PRIMARY_GEMINI_TIMEOUT_MS = 8000;
 export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
-export const HISTORY_CONTEXT_LIMIT = 6;
+export const HISTORY_CONTEXT_LIMIT = 5;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
@@ -41,7 +48,7 @@ export interface GeminiAttemptTarget {
 export interface GroqAttemptTarget {
   provider: 'groq';
   usedKey: 'key1' | 'key2';
-  label: 'groq_primary' | 'groq_fallback';
+  label: 'groq_primary' | 'groq_secondary' | 'groq_tertiary' | 'groq_fallback';
   apiKey: string;
   model: string;
   whisperModel: string;
@@ -131,10 +138,10 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
 }
 
 /**
- * Builds the strict sequential 2-key failover chain for `/api/chat` (never parallel):
- * 1. Key #1 (`key1`): GEMINI_API_KEY (gemini-2.5-flash, 8000ms timeout).
- * 2. Key #2 (`key2`): GROQ_API_KEY (llama-3.1-8b-instant, 4000ms timeout) ONLY if Key #1 is missing, errors (400/404/429/500/503/etc.), or times out.
- * 3. Reserve safety keys (GEMINI_FALLBACK_API_KEY / explicitly set GEMINI_FALLBACK_MODEL) strictly after Key #1 and Key #2.
+ * Builds the strict sequential failover chain for `/api/chat` (never parallel):
+ * 1. If `GROQ_API_KEY` is configured: tries `openai/gpt-oss-120b` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b`
+ *    strictly sequentially (3500ms timeout per model), switching immediately on 429/503/timeout/error.
+ * 2. Reserve Gemini fallback (`GEMINI_API_KEY` / `GEMINI_FALLBACK_API_KEY`) strictly after Groq (or as primary if Groq is absent).
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -144,7 +151,6 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
   const primaryModel = cleanEnvValue(env.GEMINI_MODEL) || DEFAULT_GEMINI_CHAT_MODEL;
   const explicitFallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL);
   const fallbackModel = explicitFallbackModel || DEFAULT_GEMINI_FALLBACK_MODEL;
-  const groqModel = cleanEnvValue(env.GROQ_MODEL) || DEFAULT_GROQ_CHAT_MODEL;
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
 
@@ -171,30 +177,48 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   };
 
-  // Step 1: Key #1 (Primary) — GEMINI_API_KEY ONLY
-  pushGemini('key1', 'primary', primaryKey, primaryModel, primaryTimeoutMs);
-
-  // Step 2: Key #2 (Secondary sequential fallback) — GROQ_API_KEY
+  // Step 1: 3-model sequential Groq failover chain (3500ms timeout each)
   if (groqKey) {
-    attempts.push({
-      provider: 'groq',
-      usedKey: 'key2',
-      label: 'groq_fallback',
-      apiKey: groqKey,
-      model: groqModel,
-      whisperModel: groqWhisperModel,
-      timeoutMs: GROQ_FAST_TIMEOUT_MS,
+    const groqLabels: Array<GroqAttemptTarget['label']> = [
+      'groq_primary',
+      'groq_secondary',
+      'groq_tertiary',
+    ];
+    GROQ_CHAT_MODELS.forEach((model, idx) => {
+      attempts.push({
+        provider: 'groq',
+        usedKey: 'key1',
+        label: groqLabels[idx] ?? 'groq_fallback',
+        apiKey: groqKey,
+        model,
+        whisperModel: groqWhisperModel,
+        timeoutMs: GROQ_FAST_TIMEOUT_MS,
+      });
     });
   }
 
-  // Step 3: Reserve Gemini fallback key / explicitly configured fallback model strictly after Key #1 & Key #2
-  if (fallbackKey && fallbackKey !== primaryKey) {
+  // Step 2: Gemini reserve (or primary when GROQ_API_KEY is not configured)
+  const geminiUsedKey: 'key1' | 'key2' = groqKey ? 'key2' : 'key1';
+  pushGemini(geminiUsedKey, 'primary', primaryKey, primaryModel, primaryTimeoutMs);
+
+  const hasSecondaryGeminiKey = Boolean(fallbackKey && fallbackKey !== primaryKey);
+  if (hasSecondaryGeminiKey) {
     pushGemini('key2', 'fallback_key_primary_model', fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
     pushGemini('key2', 'fallback_key_fallback_model', fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
 
-  if (primaryKey && explicitFallbackModel && explicitFallbackModel !== primaryModel) {
-    pushGemini('key1', 'primary_key_fallback_model', primaryKey, explicitFallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
+  if (
+    primaryKey &&
+    ((explicitFallbackModel && explicitFallbackModel !== primaryModel) ||
+      (!hasSecondaryGeminiKey && fallbackModel !== primaryModel))
+  ) {
+    pushGemini(
+      geminiUsedKey,
+      'primary_key_fallback_model',
+      primaryKey,
+      explicitFallbackModel || fallbackModel,
+      FALLBACK_GEMINI_TIMEOUT_MS
+    );
   }
 
   return attempts;
@@ -254,6 +278,80 @@ export function buildAiTtsAttempts(
   }
 
   return attempts;
+}
+
+export function buildGeminiLiveWebSocketUrls(token: string): {
+  wsUrl: string;
+  wsFallbackUrl: string;
+} {
+  const encoded = encodeURIComponent(token);
+  return {
+    wsUrl: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encoded}`,
+    wsFallbackUrl: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encoded}`,
+  };
+}
+
+export async function mintGeminiLiveEphemeralToken(
+  env: AiFailoverEnvConfig,
+  timeoutMs = 4500
+): Promise<{ token: string; wsUrl: string; wsFallbackUrl: string }> {
+  const keys = [cleanEnvValue(env.GEMINI_API_KEY), cleanEnvValue(env.GEMINI_FALLBACK_API_KEY)].filter(
+    (k, idx, arr) => Boolean(k) && arr.indexOf(k) === idx
+  );
+  if (keys.length === 0) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+
+  const now = Date.now();
+  const expireTime = new Date(now + 30 * 60 * 1000).toISOString();
+  const newSessionExpireTime = new Date(now + 2 * 60 * 1000).toISOString();
+  let lastErr: unknown;
+
+  for (const apiKey of keys) {
+    try {
+      const res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1alpha/auth_tokens?key=${encodeURIComponent(
+          apiKey
+        )}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            uses: 3,
+            expireTime,
+            newSessionExpireTime,
+          }),
+        },
+        timeoutMs
+      );
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const err = new Error(
+          `Gemini auth_tokens error ${res.status}: ${errText.slice(0, 180)}`
+        ) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+
+      const data = (await res.json()) as { name?: string };
+      const token = typeof data?.name === 'string' ? data.name.trim() : '';
+      if (!token) {
+        throw new Error('Gemini auth_tokens returned empty token');
+      }
+      return {
+        token,
+        ...buildGeminiLiveWebSocketUrls(token),
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to create Gemini Live token');
 }
 
 /**
