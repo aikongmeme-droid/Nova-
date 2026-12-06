@@ -210,6 +210,7 @@ interface EdgeUserRecord {
   freeSecondsLeft?: number;
   freeWindowStartTimestamp?: number;
   paidSecondsLeft?: number;
+  activeSessionStartTimestamp?: number | null;
   freeSeconds?: number;
   paidSeconds?: number;
   lastFreeResetAt?: number;
@@ -324,6 +325,9 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
   record.freeSecondsLeft = enriched.freeSecondsLeft;
   record.freeWindowStartTimestamp = enriched.freeWindowStartTimestamp;
   record.paidSecondsLeft = enriched.paidSecondsLeft;
+  if (record.activeSessionStartTimestamp === undefined) {
+    record.activeSessionStartTimestamp = null;
+  }
   record.freeSeconds = enriched.freeSeconds;
   record.paidSeconds = enriched.paidSeconds;
   record.lastFreeResetAt = enriched.lastFreeResetAt;
@@ -341,6 +345,56 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
     record.minuteLedger = [];
   }
   record.balanceHistory = record.minuteLedger;
+}
+
+/**
+ * Starts a voice session in NOVA_KV (1 KV write).
+ * If a prior session remained unclosed (e.g. abrupt browser reload/crash),
+ * settles elapsed seconds capped strictly at the user's available balance first.
+ */
+function startVoiceSessionEdge(
+  record: EdgeUserRecord,
+  nowMs = Date.now()
+): { started: boolean; exhausted: boolean; settledSeconds: number } {
+  let settledSeconds = 0;
+  if (
+    typeof record.activeSessionStartTimestamp === 'number' &&
+    Number.isFinite(record.activeSessionStartTimestamp) &&
+    record.activeSessionStartTimestamp > 0
+  ) {
+    const rawUnclosedSec = Math.max(
+      0,
+      Math.floor((nowMs - record.activeSessionStartTimestamp) / 1000)
+    );
+    if (rawUnclosedSec > 0) {
+      const deducted = deductUsageSeconds(record.balance, rawUnclosedSec);
+      record.balance = deducted.nextBalance;
+      settledSeconds = deducted.deductedSeconds;
+      if (deducted.deductedSeconds > 0) {
+        appendMinuteUsageToLedger(
+          record,
+          deducted.freeDeductedSeconds,
+          deducted.paidDeductedSeconds,
+          deducted.nextBalance
+        );
+      }
+    }
+  }
+
+  const remainingTotal =
+    Math.max(0, record.balance.freeSecondsRemaining) +
+    Math.max(0, record.balance.paidSecondsRemaining);
+  if (remainingTotal <= 0) {
+    record.activeSessionStartTimestamp = null;
+    record.updatedAt = nowMs;
+    syncRecordMirrorFields(record, nowMs);
+    return { started: false, exhausted: true, settledSeconds };
+  }
+
+  record.activeSessionStartTimestamp = nowMs;
+  record.updatedAt = nowMs;
+  syncRecordMirrorFields(record, nowMs);
+  return { started: true, exhausted: false, settledSeconds };
 }
 
 function appendSingleSourceUsageToLedger(
@@ -486,6 +540,7 @@ async function getOrCreateUserRecord(
       freeSecondsLeft: plan.dailyFreeSeconds,
       freeWindowStartTimestamp: now,
       paidSecondsLeft: 0,
+      activeSessionStartTimestamp: null,
       freeSeconds: plan.dailyFreeSeconds,
       paidSeconds: 0,
       lastFreeResetAt: now,
@@ -753,6 +808,7 @@ function buildUnifiedStateResponse(
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
     paidSecondsLeft: balance.paidSecondsLeft,
+    activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
     dayNumber: balance.dayNumber,
     dailyFreeMinutes: balance.dailyFreeMinutes,
     dailyFreeSeconds: balance.dailyFreeSeconds,
@@ -1774,12 +1830,73 @@ export async function handleEdgeApiRequest(
         auth.userId,
         tz
       );
+      const now = Date.now();
+      const sessionAction =
+        body.sessionAction === 'start' || body.sessionAction === 'stop'
+          ? body.sessionAction
+          : null;
+
+      if (sessionAction === 'start') {
+        const started = startVoiceSessionEdge(record, now);
+        await kv.putJson(userKvKey(record.userId), record);
+        if (started.exhausted) {
+          const exhaustedBal = formatBalanceWithTotal(record.balance, now);
+          return edgeJsonResponse(
+            {
+              ok: false,
+              code: 'TIME_EXHAUSTED',
+              mode: 'TEXT_ONLY',
+              balance: exhaustedBal,
+              activeSessionStartTimestamp: null,
+            },
+            402
+          );
+        }
+        return edgeJsonResponse(
+          buildUnifiedStateResponse(record, kv, botToken, botUsername, {
+            isNewUser,
+            didDailyReset,
+          })
+        );
+      }
 
       const currentTotal =
         Math.max(0, record.balance.freeSecondsRemaining) +
         Math.max(0, record.balance.paidSecondsRemaining);
       let secondsToDeduct = 0;
-      if (typeof body.remainingSeconds === 'number' && Number.isFinite(body.remainingSeconds)) {
+
+      if (sessionAction === 'stop') {
+        if (
+          typeof record.activeSessionStartTimestamp === 'number' &&
+          Number.isFinite(record.activeSessionStartTimestamp) &&
+          record.activeSessionStartTimestamp > 0
+        ) {
+          const maxServerElapsed = Math.max(
+            0,
+            Math.ceil((now - record.activeSessionStartTimestamp) / 1000) + 2
+          );
+          let requestedStopElapsed = 0;
+          if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+            requestedStopElapsed = Math.max(0, Math.floor(body.elapsedSeconds));
+          } else if (
+            typeof body.remainingSeconds === 'number' &&
+            Number.isFinite(body.remainingSeconds)
+          ) {
+            const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+            if (targetRemaining < currentTotal) {
+              requestedStopElapsed = currentTotal - targetRemaining;
+            }
+          }
+          secondsToDeduct = Math.min(requestedStopElapsed, maxServerElapsed, currentTotal);
+        } else {
+          // Session already stopped (idempotent guard against duplicate STOP / pagehide / visibilitychange)
+          secondsToDeduct = 0;
+        }
+        record.activeSessionStartTimestamp = null;
+      } else if (
+        typeof body.remainingSeconds === 'number' &&
+        Number.isFinite(body.remainingSeconds)
+      ) {
         const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
         // Never allow stale client state (e.g. 1800) to overwrite KV upward
         if (targetRemaining < currentTotal) {
@@ -1805,7 +1922,7 @@ export async function handleEdgeApiRequest(
           deducted.nextBalance
         );
       }
-      syncRecordMirrorFields(record);
+      syncRecordMirrorFields(record, now);
 
       if (body.settings && typeof body.settings === 'object') {
         const s = body.settings as Record<string, unknown>;
@@ -1860,6 +1977,21 @@ export async function handleEdgeApiRequest(
           const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1000)}`;
           if (existingKeys.has(dedupeKey)) continue;
           existingKeys.add(dedupeKey);
+          const itemLang = typeof item.language === 'string' ? item.language : null;
+          if (role === 'user' && record.settings.memoryEnabled) {
+            const lastAssistantMsg =
+              [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+            appendMemoryFactEdge(record, extractUserNameFact(content, lastAssistantMsg));
+            appendMemoryFactEdge(record, extractExplicitRememberFact(content));
+          }
+          if (role === 'user' && !record.settings.lockedLanguage) {
+            const heuristic = inferDominantLanguageWithConfidence(content);
+            if (heuristic.language) {
+              record.settings.lockedLanguage = heuristic.language;
+            } else if (itemLang) {
+              record.settings.lockedLanguage = itemLang;
+            }
+          }
           record.history.push({
             id:
               typeof item.id === 'number' && Number.isFinite(item.id)
@@ -1867,7 +1999,7 @@ export async function handleEdgeApiRequest(
                 : createdAt + Math.floor(Math.random() * 1000),
             role,
             content,
-            language: typeof item.language === 'string' ? item.language : null,
+            language: itemLang,
             emotion: typeof item.emotion === 'string' ? item.emotion : null,
             createdAt,
           });
@@ -1962,7 +2094,28 @@ export async function handleEdgeApiRequest(
     }
     const tz = Number(body.tzOffsetMinutes) || 0;
     const { record } = await getOrCreateUserRecord(kv, userId, tz);
-    const balance = formatBalanceWithTotal(record.balance);
+    const now = Date.now();
+    const shouldStartSession = body.startSession !== false;
+
+    if (shouldStartSession) {
+      const started = startVoiceSessionEdge(record, now);
+      await kv.putJson(userKvKey(record.userId), record);
+      if (started.exhausted) {
+        const exhaustedBal = formatBalanceWithTotal(record.balance, now);
+        return edgeJsonResponse(
+          {
+            ok: false,
+            code: 'TIME_EXHAUSTED',
+            mode: 'TEXT_ONLY',
+            balance: exhaustedBal,
+            activeSessionStartTimestamp: null,
+          },
+          402
+        );
+      }
+    }
+
+    const balance = formatBalanceWithTotal(record.balance, now);
     if (balance.totalSecondsRemaining <= 0) {
       return edgeJsonResponse(
         {
@@ -1970,6 +2123,7 @@ export async function handleEdgeApiRequest(
           code: 'TIME_EXHAUSTED',
           mode: 'TEXT_ONLY',
           balance,
+          activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
         },
         402
       );
@@ -2010,6 +2164,7 @@ export async function handleEdgeApiRequest(
         adaptedStyle: moodProfile.styleName,
         mode: resolveNovaMode(balance),
         balance,
+        activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
       });
     } catch (err) {
       return edgeJsonResponse(
@@ -2018,6 +2173,7 @@ export async function handleEdgeApiRequest(
           fallbackRequired: true,
           error: formatFriendlyAiError(err),
           balance,
+          activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
         },
         200
       );

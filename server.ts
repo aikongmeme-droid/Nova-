@@ -21,6 +21,7 @@ import {
   appendMessage,
   applyUsageTick,
   clearUserHistoryAndMemory,
+  getActiveSessionStartTimestamp,
   getAllPaymentOrdersForUser,
   getMinuteLedger,
   getOrRefreshUserBalance,
@@ -31,6 +32,8 @@ import {
   getRecentMessages,
   getUserMemories,
   getUserSettings,
+  startVoiceSessionDb,
+  stopVoiceSessionDb,
   syncOfflineHistoryMessages,
   updateUserSettings,
   userExistsInDb,
@@ -221,6 +224,7 @@ function buildNodeUnifiedUserState(
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
     paidSecondsLeft: balance.paidSecondsLeft,
+    activeSessionStartTimestamp: getActiveSessionStartTimestamp(userId),
     dayNumber: balance.dayNumber,
     dailyFreeMinutes: balance.dailyFreeMinutes,
     dailyFreeSeconds: balance.dailyFreeSeconds,
@@ -349,29 +353,71 @@ async function startServer() {
       const userId = auth.userId;
       const body = req.body ?? {};
       const tz = Number(body.tzOffsetMinutes) || 0;
-      const initialMeta = getOrRefreshUserBalanceWithMeta(userId, tz);
-      const currentTotal = initialMeta.balance.totalSecondsRemaining;
+      const sessionAction =
+        body.sessionAction === 'start' || body.sessionAction === 'stop'
+          ? body.sessionAction
+          : null;
 
-      let requestedDeduct = 0;
-      if (typeof body.remainingSeconds === 'number' && Number.isFinite(body.remainingSeconds)) {
-        const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
-        if (targetRemaining < currentTotal) {
-          const gap = currentTotal - targetRemaining;
-          if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
-            requestedDeduct = Math.min(gap, reqElapsed);
-          } else {
-            requestedDeduct = Math.min(120, gap);
-          }
+      if (sessionAction === 'start') {
+        const started = startVoiceSessionDb(userId, tz);
+        if (started.exhausted) {
+          res.status(402).json({
+            ok: false,
+            code: 'TIME_EXHAUSTED',
+            mode: 'TEXT_ONLY',
+            balance: started.balance,
+            activeSessionStartTimestamp: null,
+          });
+          return;
         }
-      } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-        requestedDeduct = Number(body.elapsedSeconds) || 0;
+        res.json(
+          buildNodeUnifiedUserState(userId, tz, {
+            balance: started.balance,
+          })
+        );
+        return;
       }
 
-      const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
+      const initialMeta = getOrRefreshUserBalanceWithMeta(userId, tz);
+      const currentTotal = initialMeta.balance.totalSecondsRemaining;
       let latestBalance = initialMeta.balance;
-      if (safeElapsed > 0) {
-        latestBalance = applyUsageTick(userId, safeElapsed, tz);
+
+      if (sessionAction === 'stop') {
+        let reqStopElapsed = 0;
+        if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+          reqStopElapsed = Math.max(0, Math.floor(body.elapsedSeconds));
+        } else if (
+          typeof body.remainingSeconds === 'number' &&
+          Number.isFinite(body.remainingSeconds)
+        ) {
+          const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+          if (targetRemaining < currentTotal) {
+            reqStopElapsed = currentTotal - targetRemaining;
+          }
+        }
+        const stopped = stopVoiceSessionDb(userId, reqStopElapsed, tz);
+        latestBalance = stopped.balance;
+      } else {
+        let requestedDeduct = 0;
+        if (typeof body.remainingSeconds === 'number' && Number.isFinite(body.remainingSeconds)) {
+          const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+          if (targetRemaining < currentTotal) {
+            const gap = currentTotal - targetRemaining;
+            if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+              const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
+              requestedDeduct = Math.min(gap, reqElapsed);
+            } else {
+              requestedDeduct = Math.min(120, gap);
+            }
+          }
+        } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+          requestedDeduct = Number(body.elapsedSeconds) || 0;
+        }
+
+        const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
+        if (safeElapsed > 0) {
+          latestBalance = applyUsageTick(userId, safeElapsed, tz);
+        }
       }
 
       if (body.settings && typeof body.settings === 'object') {
@@ -478,27 +524,60 @@ async function startServer() {
         return;
       }
       const tz = Number(req.body?.tzOffsetMinutes) || 0;
-      const balance = getOrRefreshUserBalance(userId, tz);
+      const shouldStartSession = req.body?.startSession !== false;
+      let balance = getOrRefreshUserBalance(userId, tz);
+      let activeSessionStartTimestamp = getActiveSessionStartTimestamp(userId);
+
+      if (shouldStartSession) {
+        const started = startVoiceSessionDb(userId, tz);
+        balance = started.balance;
+        activeSessionStartTimestamp = started.activeSessionStartTimestamp;
+        if (started.exhausted) {
+          res.status(402).json({
+            ok: false,
+            code: 'TIME_EXHAUSTED',
+            mode: 'TEXT_ONLY',
+            balance,
+            activeSessionStartTimestamp: null,
+          });
+          return;
+        }
+      }
+
       if (balance.totalSecondsRemaining <= 0) {
         res.status(402).json({
           ok: false,
           code: 'TIME_EXHAUSTED',
           mode: 'TEXT_ONLY',
           balance,
+          activeSessionStartTimestamp,
         });
         return;
       }
-      const liveSession = await createLiveTokenForUser({
-        userId,
-        hintLanguage:
-          typeof req.body?.hintLanguage === 'string' ? req.body.hintLanguage : undefined,
-      });
-      res.status(200).json({
-        ok: true,
-        ...liveSession,
-        mode: resolveNovaMode(balance),
-        balance,
-      });
+
+      try {
+        const liveSession = await createLiveTokenForUser({
+          userId,
+          hintLanguage:
+            typeof req.body?.hintLanguage === 'string' ? req.body.hintLanguage : undefined,
+        });
+        res.status(200).json({
+          ok: true,
+          ...liveSession,
+          mode: resolveNovaMode(balance),
+          balance,
+          activeSessionStartTimestamp,
+        });
+      } catch (err) {
+        console.warn('Live token fallback:', formatFriendlyAiError(err));
+        res.status(200).json({
+          ok: false,
+          fallbackRequired: true,
+          error: formatFriendlyAiError(err),
+          balance,
+          activeSessionStartTimestamp,
+        });
+      }
     } catch (err) {
       console.warn('Live token fallback:', formatFriendlyAiError(err));
       res.status(200).json({

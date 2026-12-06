@@ -6,6 +6,7 @@ export interface UnloadStatePayloadParams {
   tzOffsetMinutes: number;
   remainingSeconds: number;
   elapsedSeconds: number;
+  sessionAction?: 'start' | 'stop';
   history?: unknown[];
 }
 
@@ -25,6 +26,7 @@ export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): s
     tzOffsetMinutes: params.tzOffsetMinutes,
     remainingSeconds: Math.max(0, Math.floor(params.remainingSeconds)),
     elapsedSeconds: Math.max(0, Math.floor(params.elapsedSeconds)),
+    ...(params.sessionAction ? { sessionAction: params.sessionAction } : {}),
   };
 
   if (Array.isArray(params.history) && params.history.length > 0) {

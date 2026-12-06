@@ -3441,6 +3441,7 @@ db.exec(`
     first_seen_timestamp INTEGER,
     last_free_reset_at INTEGER,
     next_free_reset_at INTEGER,
+    active_session_start_timestamp INTEGER,
     updated_at INTEGER NOT NULL
   );
 
@@ -3527,6 +3528,9 @@ if (!balanceColumns.some((c) => c.name === "last_free_reset_at")) {
 }
 if (!balanceColumns.some((c) => c.name === "first_seen_timestamp")) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN first_seen_timestamp INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === "active_session_start_timestamp")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN active_session_start_timestamp INTEGER`);
 }
 var paymentColumns = db.prepare(`PRAGMA table_info(payment_orders)`).all();
 if (!paymentColumns.some((c) => c.name === "invoice_payload")) {
@@ -3770,6 +3774,60 @@ function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
   return {
     ...enrichBalanceState(nextBalance, now),
     exhausted
+  };
+}
+function getActiveSessionStartTimestamp(userId) {
+  const row = db.prepare(`SELECT active_session_start_timestamp FROM user_balances WHERE user_id = ?`).get(userId);
+  return typeof row?.active_session_start_timestamp === "number" && Number.isFinite(row.active_session_start_timestamp) && row.active_session_start_timestamp > 0 ? row.active_session_start_timestamp : null;
+}
+function startVoiceSessionDb(userId, tzOffsetMinutes = 0, nowMs = Date.now()) {
+  let balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const existingStart = getActiveSessionStartTimestamp(userId);
+  if (existingStart !== null) {
+    const rawUnclosedSec = Math.max(0, Math.floor((nowMs - existingStart) / 1e3));
+    if (rawUnclosedSec > 0) {
+      balance = applyUsageTick(userId, rawUnclosedSec, tzOffsetMinutes);
+    }
+  }
+  if (balance.totalSecondsRemaining <= 0) {
+    db.prepare(
+      `UPDATE user_balances SET active_session_start_timestamp = NULL, updated_at = ? WHERE user_id = ?`
+    ).run(nowMs, userId);
+    return {
+      balance,
+      activeSessionStartTimestamp: null,
+      exhausted: true
+    };
+  }
+  db.prepare(
+    `UPDATE user_balances SET active_session_start_timestamp = ?, updated_at = ? WHERE user_id = ?`
+  ).run(nowMs, nowMs, userId);
+  return {
+    balance,
+    activeSessionStartTimestamp: nowMs,
+    exhausted: false
+  };
+}
+function stopVoiceSessionDb(userId, requestedElapsedSeconds, tzOffsetMinutes = 0, nowMs = Date.now()) {
+  const balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const existingStart = getActiveSessionStartTimestamp(userId);
+  let nextBalance = balance;
+  if (existingStart !== null) {
+    const maxServerElapsed = Math.max(0, Math.ceil((nowMs - existingStart) / 1e3) + 2);
+    const safeElapsed = Math.max(
+      0,
+      Math.min(Math.floor(requestedElapsedSeconds), maxServerElapsed, balance.totalSecondsRemaining)
+    );
+    if (safeElapsed > 0) {
+      nextBalance = applyUsageTick(userId, safeElapsed, tzOffsetMinutes);
+    }
+  }
+  db.prepare(
+    `UPDATE user_balances SET active_session_start_timestamp = NULL, updated_at = ? WHERE user_id = ?`
+  ).run(nowMs, userId);
+  return {
+    balance: nextBalance,
+    activeSessionStartTimestamp: null
   };
 }
 function getUserSettings(userId) {
@@ -6616,6 +6674,7 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
     paidSecondsLeft: balance.paidSecondsLeft,
+    activeSessionStartTimestamp: getActiveSessionStartTimestamp(userId),
     dayNumber: balance.dayNumber,
     dailyFreeMinutes: balance.dailyFreeMinutes,
     dailyFreeSeconds: balance.dailyFreeSeconds,
@@ -6731,27 +6790,61 @@ async function startServer() {
       const userId = auth.userId;
       const body = req.body ?? {};
       const tz = Number(body.tzOffsetMinutes) || 0;
+      const sessionAction = body.sessionAction === "start" || body.sessionAction === "stop" ? body.sessionAction : null;
+      if (sessionAction === "start") {
+        const started = startVoiceSessionDb(userId, tz);
+        if (started.exhausted) {
+          res.status(402).json({
+            ok: false,
+            code: "TIME_EXHAUSTED",
+            mode: "TEXT_ONLY",
+            balance: started.balance,
+            activeSessionStartTimestamp: null
+          });
+          return;
+        }
+        res.json(
+          buildNodeUnifiedUserState(userId, tz, {
+            balance: started.balance
+          })
+        );
+        return;
+      }
       const initialMeta = getOrRefreshUserBalanceWithMeta(userId, tz);
       const currentTotal = initialMeta.balance.totalSecondsRemaining;
-      let requestedDeduct = 0;
-      if (typeof body.remainingSeconds === "number" && Number.isFinite(body.remainingSeconds)) {
-        const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
-        if (targetRemaining < currentTotal) {
-          const gap = currentTotal - targetRemaining;
-          if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
-            requestedDeduct = Math.min(gap, reqElapsed);
-          } else {
-            requestedDeduct = Math.min(120, gap);
+      let latestBalance = initialMeta.balance;
+      if (sessionAction === "stop") {
+        let reqStopElapsed = 0;
+        if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
+          reqStopElapsed = Math.max(0, Math.floor(body.elapsedSeconds));
+        } else if (typeof body.remainingSeconds === "number" && Number.isFinite(body.remainingSeconds)) {
+          const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+          if (targetRemaining < currentTotal) {
+            reqStopElapsed = currentTotal - targetRemaining;
           }
         }
-      } else if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
-        requestedDeduct = Number(body.elapsedSeconds) || 0;
-      }
-      const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
-      let latestBalance = initialMeta.balance;
-      if (safeElapsed > 0) {
-        latestBalance = applyUsageTick(userId, safeElapsed, tz);
+        const stopped = stopVoiceSessionDb(userId, reqStopElapsed, tz);
+        latestBalance = stopped.balance;
+      } else {
+        let requestedDeduct = 0;
+        if (typeof body.remainingSeconds === "number" && Number.isFinite(body.remainingSeconds)) {
+          const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+          if (targetRemaining < currentTotal) {
+            const gap = currentTotal - targetRemaining;
+            if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
+              const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
+              requestedDeduct = Math.min(gap, reqElapsed);
+            } else {
+              requestedDeduct = Math.min(120, gap);
+            }
+          }
+        } else if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
+          requestedDeduct = Number(body.elapsedSeconds) || 0;
+        }
+        const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
+        if (safeElapsed > 0) {
+          latestBalance = applyUsageTick(userId, safeElapsed, tz);
+        }
       }
       if (body.settings && typeof body.settings === "object") {
         const s = body.settings;
@@ -6835,26 +6928,56 @@ async function startServer() {
         return;
       }
       const tz = Number(req.body?.tzOffsetMinutes) || 0;
-      const balance = getOrRefreshUserBalance(userId, tz);
+      const shouldStartSession = req.body?.startSession !== false;
+      let balance = getOrRefreshUserBalance(userId, tz);
+      let activeSessionStartTimestamp = getActiveSessionStartTimestamp(userId);
+      if (shouldStartSession) {
+        const started = startVoiceSessionDb(userId, tz);
+        balance = started.balance;
+        activeSessionStartTimestamp = started.activeSessionStartTimestamp;
+        if (started.exhausted) {
+          res.status(402).json({
+            ok: false,
+            code: "TIME_EXHAUSTED",
+            mode: "TEXT_ONLY",
+            balance,
+            activeSessionStartTimestamp: null
+          });
+          return;
+        }
+      }
       if (balance.totalSecondsRemaining <= 0) {
         res.status(402).json({
           ok: false,
           code: "TIME_EXHAUSTED",
           mode: "TEXT_ONLY",
-          balance
+          balance,
+          activeSessionStartTimestamp
         });
         return;
       }
-      const liveSession = await createLiveTokenForUser({
-        userId,
-        hintLanguage: typeof req.body?.hintLanguage === "string" ? req.body.hintLanguage : void 0
-      });
-      res.status(200).json({
-        ok: true,
-        ...liveSession,
-        mode: resolveNovaMode(balance),
-        balance
-      });
+      try {
+        const liveSession = await createLiveTokenForUser({
+          userId,
+          hintLanguage: typeof req.body?.hintLanguage === "string" ? req.body.hintLanguage : void 0
+        });
+        res.status(200).json({
+          ok: true,
+          ...liveSession,
+          mode: resolveNovaMode(balance),
+          balance,
+          activeSessionStartTimestamp
+        });
+      } catch (err) {
+        console.warn("Live token fallback:", formatFriendlyAiError(err));
+        res.status(200).json({
+          ok: false,
+          fallbackRequired: true,
+          error: formatFriendlyAiError(err),
+          balance,
+          activeSessionStartTimestamp
+        });
+      }
     } catch (err) {
       console.warn("Live token fallback:", formatFriendlyAiError(err));
       res.status(200).json({

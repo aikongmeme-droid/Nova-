@@ -86,4 +86,19 @@ test('dispatchUserStateFlush uses sendBeacon on unload and falls back cleanly to
   });
   assert.equal(mode2, 'fetch');
   assert.equal(fetchCalled, 1);
+
+  const stopBody = buildKeepaliveUserStateBody({
+    userId: 'tg_999',
+    telegramUserId: '999',
+    sessionToken: 'tok_999',
+    tzOffsetMinutes: 0,
+    remainingSeconds: 1500,
+    elapsedSeconds: 300,
+    sessionAction: 'stop',
+    history: [{ role: 'user', content: 'Hello after 5 minutes' }],
+  });
+  const parsedStop = JSON.parse(stopBody) as Record<string, unknown>;
+  assert.equal(parsedStop.sessionAction, 'stop');
+  assert.equal(parsedStop.elapsedSeconds, 300);
+  assert.equal(parsedStop.remainingSeconds, 1500);
 });

@@ -1695,6 +1695,189 @@ test('tiered NOVA_KV billing (Days 1-3 30m -> Day 4+ 5m), pack_ payload, purchas
   }
 });
 
+test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 on start, Write #2 on 300s stop, idempotent duplicate stop, and crash auto-settle', async () => {
+  const baseKv = createMockKv();
+  let kvPutCount = 0;
+  const spiedKv: EdgeKvNamespace & { map: Map<string, string> } = {
+    map: baseKv.map,
+    get: (key: string) => baseKv.get(key),
+    delete: (key: string) => baseKv.delete(key),
+    async put(key: string, value: string) {
+      kvPutCount += 1;
+      return baseKv.put(key, value);
+    },
+  };
+
+  const botToken = '991122:MAX_2_WRITES_BOT';
+  const tgUserId = 66554433;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: spiedKv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'test-gemini-live-key',
+  };
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    return new Response(JSON.stringify({ name: 'authTokens/ephemeral_test_token' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    // Seed initial user record (creates user:<id>)
+    const seedRes = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const seedJson = (await seedRes!.json()) as {
+      sessionToken: string;
+      activeSessionStartTimestamp: number | null;
+    };
+    assert.equal(seedJson.activeSessionStartTimestamp, null);
+
+    // Reset write counter and simulate returning GET /api/user-state -> 0 KV writes
+    kvPutCount = 0;
+    const returningGet = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'GET',
+        headers: { 'x-nova-session': seedJson.sessionToken },
+      }),
+      env
+    );
+    assert.equal(returningGet!.status, 200);
+    assert.equal(kvPutCount, 0);
+
+    // Write #1: Start voice call via POST /api/live-token { startSession: true }
+    const startRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': seedJson.sessionToken,
+        },
+        body: JSON.stringify({ startSession: true }),
+      }),
+      env
+    );
+    assert.equal(startRes!.status, 200);
+    const startJson = (await startRes!.json()) as {
+      ok: boolean;
+      activeSessionStartTimestamp: number | null;
+    };
+    assert.equal(startJson.ok, true);
+    assert.ok((startJson.activeSessionStartTimestamp ?? 0) > 0);
+    assert.equal(kvPutCount, 1);
+
+    // Backdate activeSessionStartTimestamp by 310s so server-elapsed validation allows full 300s stop deduction (>120s)
+    const rawUser = JSON.parse(spiedKv.map.get(`user:${tgUserId}`)!) as Record<string, any>;
+    rawUser.activeSessionStartTimestamp = Date.now() - 310_000;
+    await baseKv.put(`user:${tgUserId}`, JSON.stringify(rawUser));
+
+    // Write #2: End 5-minute (300s) voice call with buffered transcripts via POST /api/user-state { sessionAction: 'stop' }
+    const stopRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': seedJson.sessionToken,
+        },
+        body: JSON.stringify({
+          sessionAction: 'stop',
+          elapsedSeconds: 300,
+          remainingSeconds: 1500,
+          history: [
+            {
+              id: 1,
+              role: 'user',
+              content: 'Меня зовут Тимур, привет NOVA!',
+              createdAt: Date.now() - 2000,
+            },
+            {
+              id: 2,
+              role: 'assistant',
+              content: 'Привет, Тимур! Рада тебя слышать.',
+              createdAt: Date.now() - 1000,
+            },
+          ],
+        }),
+      }),
+      env
+    );
+    assert.equal(stopRes!.status, 200);
+    const stopJson = (await stopRes!.json()) as {
+      freeSecondsLeft: number;
+      remainingSeconds: number;
+      activeSessionStartTimestamp: number | null;
+      history: Array<{ content: string }>;
+      memories: Array<{ fact: string }>;
+    };
+    assert.equal(kvPutCount, 2); // Strictly 2 KV writes for entire voice call (Start + Stop)
+    assert.equal(stopJson.freeSecondsLeft, 1500);
+    assert.equal(stopJson.remainingSeconds, 1500);
+    assert.equal(stopJson.activeSessionStartTimestamp, null);
+    assert.equal(stopJson.history.length, 2);
+    assert.ok(stopJson.memories.some((m) => m.fact.includes('Тимур')));
+
+    // Duplicate stop (e.g. STOP followed by pagehide) is strictly idempotent: deducts 0 additional seconds
+    const dupStopRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': seedJson.sessionToken,
+        },
+        body: JSON.stringify({
+          sessionAction: 'stop',
+          elapsedSeconds: 300,
+          remainingSeconds: 1500,
+        }),
+      }),
+      env
+    );
+    const dupStopJson = (await dupStopRes!.json()) as {
+      freeSecondsLeft: number;
+      activeSessionStartTimestamp: number | null;
+    };
+    assert.equal(dupStopJson.freeSecondsLeft, 1500);
+    assert.equal(dupStopJson.activeSessionStartTimestamp, null);
+
+    // Crash/reload protection: leave an unclosed session active for 90 seconds, then start next call
+    const crashRecord = JSON.parse(spiedKv.map.get(`user:${tgUserId}`)!) as Record<string, any>;
+    crashRecord.activeSessionStartTimestamp = Date.now() - 90_000;
+    await baseKv.put(`user:${tgUserId}`, JSON.stringify(crashRecord));
+
+    const nextCallRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': seedJson.sessionToken,
+        },
+        body: JSON.stringify({ startSession: true }),
+      }),
+      env
+    );
+    assert.equal(nextCallRes!.status, 200);
+    const nextCallJson = (await nextCallRes!.json()) as {
+      balance: { freeSecondsRemaining: number; totalSecondsRemaining: number };
+      activeSessionStartTimestamp: number | null;
+    };
+    // 1500 - 90 = 1410 automatically settled before starting new call
+    assert.equal(nextCallJson.balance.freeSecondsRemaining, 1410);
+    assert.equal(nextCallJson.balance.totalSecondsRemaining, 1410);
+    assert.ok((nextCallJson.activeSessionStartTimestamp ?? 0) > Date.now() - 5000);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 
 

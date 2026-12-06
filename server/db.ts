@@ -41,6 +41,7 @@ db.exec(`
     first_seen_timestamp INTEGER,
     last_free_reset_at INTEGER,
     next_free_reset_at INTEGER,
+    active_session_start_timestamp INTEGER,
     updated_at INTEGER NOT NULL
   );
 
@@ -130,6 +131,9 @@ if (!balanceColumns.some((c) => c.name === 'last_free_reset_at')) {
 }
 if (!balanceColumns.some((c) => c.name === 'first_seen_timestamp')) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN first_seen_timestamp INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === 'active_session_start_timestamp')) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN active_session_start_timestamp INTEGER`);
 }
 
 const paymentColumns = db
@@ -566,6 +570,85 @@ export function applyUsageTick(
   return {
     ...enrichBalanceState(nextBalance, now),
     exhausted,
+  };
+}
+
+export function getActiveSessionStartTimestamp(userId: string): number | null {
+  const row = db
+    .prepare(`SELECT active_session_start_timestamp FROM user_balances WHERE user_id = ?`)
+    .get(userId) as { active_session_start_timestamp: number | null } | undefined;
+  return typeof row?.active_session_start_timestamp === 'number' &&
+    Number.isFinite(row.active_session_start_timestamp) &&
+    row.active_session_start_timestamp > 0
+    ? row.active_session_start_timestamp
+    : null;
+}
+
+export function startVoiceSessionDb(
+  userId: string,
+  tzOffsetMinutes = 0,
+  nowMs = Date.now()
+): {
+  balance: ReturnType<typeof enrichBalanceState>;
+  activeSessionStartTimestamp: number | null;
+  exhausted: boolean;
+} {
+  let balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const existingStart = getActiveSessionStartTimestamp(userId);
+  if (existingStart !== null) {
+    const rawUnclosedSec = Math.max(0, Math.floor((nowMs - existingStart) / 1000));
+    if (rawUnclosedSec > 0) {
+      balance = applyUsageTick(userId, rawUnclosedSec, tzOffsetMinutes);
+    }
+  }
+  if (balance.totalSecondsRemaining <= 0) {
+    db.prepare(
+      `UPDATE user_balances SET active_session_start_timestamp = NULL, updated_at = ? WHERE user_id = ?`
+    ).run(nowMs, userId);
+    return {
+      balance,
+      activeSessionStartTimestamp: null,
+      exhausted: true,
+    };
+  }
+  db.prepare(
+    `UPDATE user_balances SET active_session_start_timestamp = ?, updated_at = ? WHERE user_id = ?`
+  ).run(nowMs, nowMs, userId);
+  return {
+    balance,
+    activeSessionStartTimestamp: nowMs,
+    exhausted: false,
+  };
+}
+
+export function stopVoiceSessionDb(
+  userId: string,
+  requestedElapsedSeconds: number,
+  tzOffsetMinutes = 0,
+  nowMs = Date.now()
+): {
+  balance: ReturnType<typeof enrichBalanceState>;
+  activeSessionStartTimestamp: null;
+} {
+  const balance = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const existingStart = getActiveSessionStartTimestamp(userId);
+  let nextBalance = balance;
+  if (existingStart !== null) {
+    const maxServerElapsed = Math.max(0, Math.ceil((nowMs - existingStart) / 1000) + 2);
+    const safeElapsed = Math.max(
+      0,
+      Math.min(Math.floor(requestedElapsedSeconds), maxServerElapsed, balance.totalSecondsRemaining)
+    );
+    if (safeElapsed > 0) {
+      nextBalance = applyUsageTick(userId, safeElapsed, tzOffsetMinutes);
+    }
+  }
+  db.prepare(
+    `UPDATE user_balances SET active_session_start_timestamp = NULL, updated_at = ? WHERE user_id = ?`
+  ).run(nowMs, userId);
+  return {
+    balance: nextBalance,
+    activeSessionStartTimestamp: null,
   };
 }
 

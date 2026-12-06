@@ -19,7 +19,11 @@ import {
 } from './shared/emotions';
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
-import { resolveMessagePlaybackLanguage } from './shared/languageLock';
+import {
+  inferDominantLanguageWithConfidence,
+  resolveMessagePlaybackLanguage,
+  resolveNextConversationLanguage,
+} from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type PersonalityArchetypeId,
@@ -143,7 +147,8 @@ export default function App() {
   const kvBoundRef = useRef<boolean>(false);
   const liveWsSupportedRef = useRef<boolean>(false);
   const stateHydratedRef = useRef<boolean>(false);
-  const pendingFallbackSecondsRef = useRef<number>(0);
+  const callElapsedSecondsRef = useRef<number>(0);
+  const activeServerSessionStartedRef = useRef<boolean>(false);
   const inFlightTurnCountRef = useRef<number>(0);
   const heldTurnSecondsRef = useRef<number>(0);
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
@@ -341,6 +346,7 @@ export default function App() {
     const isUnloading = Boolean(options?.isUnloading);
     const wasActiveSession =
       isActiveRef.current ||
+      activeServerSessionStartedRef.current ||
       usingFallbackRef.current ||
       isDirectLiveWsRef.current ||
       Boolean(wsRef.current) ||
@@ -482,78 +488,59 @@ export default function App() {
       wasActiveSession &&
       (id.sessionToken || id.tgInitData || id.telegramUserId)
     ) {
-      const pendingSec =
-        wasFallback || wasDirectLiveWs || !hadOpenLiveWs
-          ? Math.min(120, Math.max(0, pendingFallbackSecondsRef.current))
-          : 0;
-      pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
+      const pendingSec = Math.max(0, Math.floor(callElapsedSecondsRef.current));
+      const hadServerSession = activeServerSessionStartedRef.current;
+      callElapsedSecondsRef.current = 0;
+      activeServerSessionStartedRef.current = false;
 
-      const flushPayload = {
-        userId: id.userId,
-        telegramUserId: id.telegramUserId,
-        tgInitData: id.tgInitData,
-        sessionToken: id.sessionToken,
-        tzOffsetMinutes: id.tzOffsetMinutes,
-        remainingSeconds: balanceRef.current.totalSecondsRemaining,
-        elapsedSeconds: pendingSec,
-        history: historyRef.current,
-      };
+      if (hadServerSession || pendingSec > 0) {
+        const flushPayload = {
+          userId: id.userId,
+          telegramUserId: id.telegramUserId,
+          tgInitData: id.tgInitData,
+          sessionToken: id.sessionToken,
+          tzOffsetMinutes: id.tzOffsetMinutes,
+          remainingSeconds: balanceRef.current.totalSecondsRemaining,
+          elapsedSeconds: pendingSec,
+          ...(hadServerSession ? { sessionAction: 'stop' as const } : {}),
+          history: historyRef.current,
+        };
 
-      if (isUnloading) {
-        hasFlushedUnloadRef.current = true;
-        persistLocalSnapshot();
-        dispatchUserStateFlush({
-          payload: flushPayload,
-          preferBeacon: true,
-        });
-        return;
-      }
+        if (isUnloading) {
+          hasFlushedUnloadRef.current = true;
+          persistLocalSnapshot();
+          dispatchUserStateFlush({
+            payload: flushPayload,
+            preferBeacon: true,
+          });
+          return;
+        }
 
-      void fetch('/api/user-state', {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-        },
-        body: buildKeepaliveUserStateBody(flushPayload),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
-          if (Array.isArray(data?.payments)) setPayments(data.payments);
-          if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
-          if (Array.isArray(data?.history)) setHistory(data.history);
-          if (Array.isArray(data?.memories)) setMemories(data.memories);
+        void fetch('/api/user-state', {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+          },
+          body: buildKeepaliveUserStateBody(flushPayload),
         })
-        .catch(() => {
-          if (pendingSec > 0) {
-            pendingFallbackSecondsRef.current += pendingSec;
-          }
-        });
-
-      if (hadOpenLiveWs && !wasDirectLiveWs) {
-        window.setTimeout(() => {
-          void fetch(
-            `/api/user-state?telegram_user_id=${encodeURIComponent(
-              id.telegramUserId || ''
-            )}&userId=${encodeURIComponent(id.userId)}&tgInitData=${encodeURIComponent(
-              id.tgInitData
-            )}&tzOffsetMinutes=${id.tzOffsetMinutes}`,
-            {
-              headers: id.sessionToken ? { 'x-nova-session': id.sessionToken } : undefined,
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
+            if (Array.isArray(data?.payments)) setPayments(data.payments);
+            if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
+            if (Array.isArray(data?.history)) setHistory(data.history);
+            if (Array.isArray(data?.memories)) setMemories(data.memories);
+          })
+          .catch(() => {
+            if (pendingSec > 0) {
+              callElapsedSecondsRef.current += pendingSec;
             }
-          )
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data) => {
-              if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
-              if (Array.isArray(data?.history)) setHistory(data.history);
-              if (Array.isArray(data?.memories)) setMemories(data.memories);
-              if (Array.isArray(data?.payments)) setPayments(data.payments);
-              if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
-            })
-            .catch(() => {});
-        }, 320);
+            if (hadServerSession) {
+              activeServerSessionStartedRef.current = true;
+            }
+          });
       }
     }
   }, [applyEmotionState, persistLocalSnapshot, releaseAudioNodes]);
@@ -869,30 +856,12 @@ export default function App() {
       if (isUnloading && hasFlushedUnloadRef.current) {
         return;
       }
-      if (hasOpenMicHardware()) {
+      if (hasOpenMicHardware() || activeServerSessionStartedRef.current || callElapsedSecondsRef.current > 0) {
         stopAllAudioPipeline({ isUnloading });
         return;
       }
       if (!stateHydratedRef.current) return;
-      const id = identityRef.current;
-      if (!id.sessionToken && !id.tgInitData && !id.telegramUserId) return;
-      if (isUnloading) {
-        hasFlushedUnloadRef.current = true;
-      }
       persistLocalSnapshot();
-      dispatchUserStateFlush({
-        payload: {
-          userId: id.userId,
-          telegramUserId: id.telegramUserId,
-          tgInitData: id.tgInitData,
-          sessionToken: id.sessionToken,
-          tzOffsetMinutes: id.tzOffsetMinutes,
-          remainingSeconds: balanceRef.current.totalSecondsRemaining,
-          elapsedSeconds: 0,
-          history: historyRef.current,
-        },
-        preferBeacon: isUnloading,
-      });
     };
 
     const onVisibilityChange = () => {
@@ -943,13 +912,9 @@ export default function App() {
 
     const tick = window.setInterval(() => {
       if (inFlightTurnCountRef.current > 0) {
-        heldTurnSecondsRef.current = Math.min(45, heldTurnSecondsRef.current + 1);
-      } else if (
-        usingFallbackRef.current ||
-        isDirectLiveWsRef.current ||
-        wsRef.current?.readyState !== WebSocket.OPEN
-      ) {
-        pendingFallbackSecondsRef.current = Math.min(120, pendingFallbackSecondsRef.current + 1);
+        heldTurnSecondsRef.current += 1;
+      } else {
+        callElapsedSecondsRef.current += 1;
       }
       setBalance((prev) => {
         if (prev.totalSecondsRemaining <= 1) {
@@ -1010,62 +975,6 @@ export default function App() {
 
     return () => window.clearInterval(silenceCheckInterval);
   }, [isMicActive, stopAllAudioPipeline]);
-
-  // Server heartbeat saving remainingSeconds via POST /api/user-state every 30s (optimizes KV write quota; flushes immediately on Stop / pagehide / visibilitychange)
-  useEffect(() => {
-    if (!balanceLoaded || !isMicActive || (!usingFallbackRef.current && !isDirectLiveWsRef.current)) {
-      return;
-    }
-
-    const syncInterval = window.setInterval(() => {
-      if (!stateHydratedRef.current || inFlightTurnCountRef.current > 0) return;
-      const delta = Math.min(120, Math.max(0, pendingFallbackSecondsRef.current));
-      if (delta <= 0) return;
-      pendingFallbackSecondsRef.current -= delta;
-      const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
-        identityRef.current;
-      fetch('/api/user-state', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          remainingSeconds: balanceRef.current.totalSecondsRemaining,
-          elapsedSeconds: delta,
-          tzOffsetMinutes,
-        }),
-      })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Tick failed'))))
-        .then((data) => {
-          if (data.balance) {
-            const serverBal = data.balance as BalanceState;
-            setBalance((prev) => {
-              const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
-              balanceRef.current = next;
-              return next;
-            });
-            if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
-              setMinuteLedger(data.minuteLedger ?? data.balanceHistory);
-            }
-            if (serverBal.totalSecondsRemaining <= 0) {
-              stopAllAudioPipeline();
-            }
-          }
-        })
-        .catch(() => {
-          pendingFallbackSecondsRef.current = Math.min(
-            120,
-            pendingFallbackSecondsRef.current + delta
-          );
-        });
-    }, 30000);
-
-    return () => window.clearInterval(syncInterval);
-  }, [balanceLoaded, isMicActive, stopAllAudioPipeline]);
 
   const refreshHistoryFromServer = useCallback(async () => {
     if (!stateHydratedRef.current) return;
@@ -1192,7 +1101,7 @@ export default function App() {
               textInput: payload.textInput,
               audioBase64: payload.audioBase64,
               audioMimeType: payload.audioMimeType,
-              elapsedSeconds: payload.elapsedSeconds,
+              elapsedSeconds: payload.fromVoiceSession ? 0 : payload.elapsedSeconds,
             }),
           });
         } catch {
@@ -1247,10 +1156,7 @@ export default function App() {
         }
 
         if (trackVoiceBilling && heldTurnSecondsRef.current > 0) {
-          pendingFallbackSecondsRef.current = Math.min(
-            120,
-            pendingFallbackSecondsRef.current + heldTurnSecondsRef.current
-          );
+          callElapsedSecondsRef.current += heldTurnSecondsRef.current;
           heldTurnSecondsRef.current = 0;
         }
       } finally {
@@ -1549,64 +1455,60 @@ export default function App() {
 
   const persistDirectLiveTurn = useCallback(
     async (userText: string, assistantText: string, emotionOverride?: string) => {
-      const cleanUser = userText.trim();
-      const cleanAssistant = assistantText.trim();
-      if (!cleanUser && !cleanAssistant) return;
+      const cleanUser = sanitizeUserMessage(userText);
+      const cleanAssistant = assistantText.trim().slice(0, 4000);
+      if (!cleanUser.valid && !cleanAssistant) return;
 
-      const id = identityRef.current;
-      if (!id.sessionToken && !id.tgInitData && !id.telegramUserId) return;
+      const nowTurn = Date.now();
+      let activeLang = lockedLanguageRef.current;
 
-      const resolvedEmotion = emotionOverride
-        ? getEmotionSpec(emotionOverride).id
-        : inferEmotionFromText(cleanAssistant || cleanUser, 'assistant').id;
-
-      try {
-        const res = await fetch('/api/user-state', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-          },
-          body: JSON.stringify({
-            userId: id.userId,
-            telegram_user_id: id.telegramUserId,
-            tgInitData: id.tgInitData,
-            tzOffsetMinutes: id.tzOffsetMinutes,
-            remainingSeconds: balanceRef.current.totalSecondsRemaining,
-            elapsedSeconds: 0,
-            liveTurn: {
-              userText: cleanUser,
-              assistantText: cleanAssistant,
-              emotionId: resolvedEmotion,
-            },
-          }),
+      if (cleanUser.valid) {
+        const heuristic = inferDominantLanguageWithConfidence(cleanUser.cleanText);
+        const resolvedLang = resolveNextConversationLanguage({
+          currentLanguage: activeLang,
+          userText: cleanUser.cleanText,
+          modelDetectedLanguage: heuristic.language,
         });
-        if (!res.ok) return;
-        const data = (await res.json()) as Record<string, unknown>;
-        if (Array.isArray(data.history)) {
-          historyRef.current = data.history as HistoryMessage[];
-          setHistory(data.history as HistoryMessage[]);
+        if (resolvedLang.language && resolvedLang.didSwitch) {
+          activeLang = resolvedLang.language;
+          lockedLanguageRef.current = activeLang;
+          setLockedLanguage(activeLang);
+          speechSyncRef.current.setLanguage(activeLang);
+          hasGreetedRef.current = true;
         }
-        if (Array.isArray(data.memories)) {
-          memoriesRef.current = data.memories as MemoryFact[];
-          setMemories(data.memories as MemoryFact[]);
-        }
-        if (data.settings && typeof data.settings === 'object') {
-          const s = data.settings as Record<string, unknown>;
-          if (typeof s.lockedLanguage === 'string' && s.lockedLanguage) {
-            lockedLanguageRef.current = s.lockedLanguage;
-            setLockedLanguage(s.lockedLanguage);
-            speechSyncRef.current.setLanguage(s.lockedLanguage);
-            hasGreetedRef.current = true;
-          }
-          if (s.personalityTraits && typeof s.personalityTraits === 'object') {
-            const pt = s.personalityTraits as PersonalityTraits;
-            personalityTraitsRef.current = pt;
-            setPersonalityTraits(pt);
-          }
-        }
-      } catch {
-        // ignore transient persistence error
+      }
+
+      const appended: HistoryMessage[] = [];
+      if (cleanUser.valid) {
+        appended.push({
+          id: nowTurn,
+          role: 'user',
+          content: cleanUser.cleanText,
+          language: activeLang,
+          emotion: inferEmotionFromText(cleanUser.cleanText, 'user').id,
+          createdAt: nowTurn,
+        });
+      }
+      if (cleanAssistant) {
+        const resolvedEmotion = emotionOverride
+          ? getEmotionSpec(emotionOverride).id
+          : inferEmotionFromText(cleanAssistant, 'assistant').id;
+        appended.push({
+          id: nowTurn + 1,
+          role: 'assistant',
+          content: cleanAssistant,
+          language: activeLang,
+          emotion: resolvedEmotion,
+          createdAt: nowTurn + 1,
+        });
+      }
+
+      if (appended.length > 0) {
+        setHistory((prev) => {
+          const next = [...prev, ...appended].slice(-500);
+          historyRef.current = next;
+          return next;
+        });
       }
     },
     []
@@ -1989,6 +1891,8 @@ export default function App() {
 
     const mySeq = ++voiceSessionSeqRef.current;
     hasFlushedUnloadRef.current = false;
+    callElapsedSecondsRef.current = 0;
+    activeServerSessionStartedRef.current = false;
     isActiveRef.current = true;
     usingFallbackRef.current = false;
     isDirectLiveWsRef.current = false;
@@ -2065,9 +1969,11 @@ export default function App() {
       personalityTraits?: PersonalityTraits;
       adaptedStyle?: string;
       balance?: BalanceState;
+      activeSessionStartTimestamp?: number | null;
     };
 
     let tokenData: LiveTokenPayload | null = null;
+    let liveTokenHttpOk = false;
 
     try {
       const tokenRes = await fetch('/api/live-token', {
@@ -2082,6 +1988,7 @@ export default function App() {
           telegram_user_id: telegramUserId,
           tgInitData,
           tzOffsetMinutes,
+          startSession: true,
           hintLanguage: lockedLanguageRef.current || undefined,
         }),
       });
@@ -2094,13 +2001,78 @@ export default function App() {
         return;
       }
       if (tokenRes.ok) {
+        liveTokenHttpOk = true;
         tokenData = (await tokenRes.json().catch(() => null)) as LiveTokenPayload | null;
+        if (tokenData) {
+          activeServerSessionStartedRef.current = true;
+        }
       }
     } catch {
       tokenData = null;
     }
 
+    // If /api/live-token failed at network/HTTP level before Write #1 ran, record Write #1 via /api/user-state { sessionAction: 'start' }
+    if (!liveTokenHttpOk && isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
+      try {
+        const startRes = await fetch('/api/user-state', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          signal: AbortSignal.timeout(4000),
+          body: JSON.stringify({
+            userId,
+            telegram_user_id: telegramUserId,
+            tgInitData,
+            tzOffsetMinutes,
+            sessionAction: 'start',
+          }),
+        });
+        if (startRes.status === 402) {
+          const errBody = (await startRes.json().catch(() => ({}))) as { balance?: BalanceState };
+          if (errBody?.balance) setBalance(errBody.balance);
+          stopAllAudioPipeline();
+          setAutoCheckoutPackageId(null);
+          setStarsModalOpen(true);
+          return;
+        }
+        if (startRes.ok) {
+          const startJson = (await startRes.json().catch(() => null)) as {
+            balance?: BalanceState;
+          } | null;
+          activeServerSessionStartedRef.current = true;
+          if (startJson?.balance) {
+            setBalance((prev) => {
+              const next = mergeMonotonicOrCreditedBalance(prev, startJson.balance!);
+              balanceRef.current = next;
+              return next;
+            });
+          }
+        }
+      } catch {
+        // Proceed cleanly even offline; local timer still runs
+      }
+    }
+
     if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
+      if (activeServerSessionStartedRef.current) {
+        activeServerSessionStartedRef.current = false;
+        dispatchUserStateFlush({
+          payload: {
+            userId,
+            telegramUserId,
+            tgInitData,
+            sessionToken,
+            tzOffsetMinutes,
+            remainingSeconds: balanceRef.current.totalSecondsRemaining,
+            elapsedSeconds: 0,
+            sessionAction: 'stop',
+            history: historyRef.current,
+          },
+          preferBeacon: false,
+        });
+      }
       return;
     }
 
@@ -2111,6 +2083,14 @@ export default function App() {
       !tokenData.wsUrl ||
       tokenData.fallbackRequired
     ) {
+      if (tokenData?.balance) {
+        const serverBal = tokenData.balance;
+        setBalance((prev) => {
+          const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+          balanceRef.current = next;
+          return next;
+        });
+      }
       void startFallbackVoiceLoop(stream, mySeq);
       return;
     }
