@@ -49,6 +49,7 @@ interface HistoryDrawerProps {
     paidSecondsRemaining: number;
     totalSecondsRemaining: number;
     nextFreeResetAt?: number;
+    dailyFreeMinutes?: number;
   };
   payments?: PaymentHistoryItem[];
   minuteLedger?: MinuteLedgerItem[];
@@ -426,7 +427,7 @@ export function HistoryDrawer({
                     </span>
                     {balance && (
                       <div className="text-[10px] text-white/55 tabular-nums mt-0.5">
-                        Сброс 30 мин через{' '}
+                        Сброс {balance.dailyFreeMinutes ?? 30} мин через{' '}
                         {format24hCountdown(
                           getSecondsUntilDailyReset(
                             { nextFreeResetAt: balance.nextFreeResetAt },
@@ -594,7 +595,7 @@ export function HistoryDrawer({
             <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10">
               <div className="px-4 py-2.5 rounded-2xl bg-[#182533]/90 border border-white/[0.07] text-xs sm:text-sm text-[#98b4cc] max-w-xs leading-relaxed">
                 {micLocked
-                  ? 'Daily 30m voice ended — buy Stars or wait for your 24h reset, or keep chatting in text anytime.'
+                  ? `Daily ${balance?.dailyFreeMinutes ?? 30}m voice ended — buy Stars or wait for your 24h reset, or keep chatting in text anytime.`
                   : 'Tap Mic and speak in any language in the world, or type a message below to start chatting.'}
               </div>
             </div>
@@ -698,7 +699,7 @@ export function HistoryDrawer({
         <div className="px-3.5 py-3 bg-[#17212b] border-t border-white/[0.08] space-y-2 shrink-0">
           {micLocked && (
             <p className="text-[11px] text-[#8ab4d8] text-center">
-              Daily 30m voice ended — buy +50m / +100m Stars or wait for your 24h reset. Text chat stays open anytime.
+              Daily {balance?.dailyFreeMinutes ?? 30}m voice ended — buy +50m / +100m Stars or wait for your 24h reset. Text chat stays open anytime.
             </p>
           )}
           <form onSubmit={(e) => void handleSubmit(e)} className="flex items-center gap-2">

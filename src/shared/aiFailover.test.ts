@@ -21,7 +21,7 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 3 Groq models sequentially (3500ms) first and Gemini reserve second', () => {
+test('buildAiChatAttempts strictly runs 4 Groq models sequentially (3500ms) first and Gemini reserve second', () => {
   const attempts = buildAiChatAttempts({
     GROQ_API_KEY: 'primary-groq-key',
     GEMINI_API_KEY: 'reserve-gemini-key',
@@ -32,12 +32,13 @@ test('buildAiChatAttempts strictly runs 3 Groq models sequentially (3500ms) firs
     'openai/gpt-oss-120b',
     'openai/gpt-oss-20b',
     'qwen/qwen3.8-27b',
+    'llama-3.1-8b-instant',
   ]);
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'openai/gpt-oss-120b');
   assert.equal(GROQ_FAST_TIMEOUT_MS, 3500);
-  assert.equal(attempts.length, 5);
+  assert.equal(attempts.length, 6);
 
-  // First 3 attempts: sequential Groq chain
+  // First 4 attempts: sequential Groq chain
   assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].label, 'groq_primary');
@@ -54,13 +55,18 @@ test('buildAiChatAttempts strictly runs 3 Groq models sequentially (3500ms) firs
   assert.equal(attempts[2].model, 'qwen/qwen3.8-27b');
   assert.equal(attempts[2].timeoutMs, 3500);
 
+  assert.equal(attempts[3].provider, 'groq');
+  assert.equal(attempts[3].label, 'groq_fallback');
+  assert.equal(attempts[3].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[3].timeoutMs, 3500);
+
   // Reserve attempts: Gemini Flash Lite -> Gemini Hydrogen strictly after Groq
-  assert.equal(attempts[3].provider, 'gemini');
-  assert.equal(attempts[3].usedKey, 'key2');
-  assert.equal(attempts[3].model, DEFAULT_GEMINI_CHAT_MODEL);
-  assert.equal(attempts[3].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
   assert.equal(attempts[4].provider, 'gemini');
-  assert.equal(attempts[4].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[4].usedKey, 'key2');
+  assert.equal(attempts[4].model, DEFAULT_GEMINI_CHAT_MODEL);
+  assert.equal(attempts[4].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.equal(attempts[5].provider, 'gemini');
+  assert.equal(attempts[5].model, 'gemini-4-hydrogen');
 });
 
 test('buildAiChatAttempts uses GEMINI_API_KEY -> GEMINI_FALLBACK_API_KEY cleanly when GROQ_API_KEY is absent', () => {

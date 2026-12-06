@@ -27,6 +27,7 @@ import {
   getOrRefreshUserBalanceWithMeta,
   getPaidOrdersForUser,
   getPaymentOrder,
+  getPurchasesForUser,
   getRecentMessages,
   getUserMemories,
   getUserSettings,
@@ -201,6 +202,7 @@ function buildNodeUnifiedUserState(
   const memories = getUserMemories(userId, 100);
   const payments = getAllPaymentOrdersForUser(userId, 300);
   const operations = getPaidOrdersForUser(userId, 300);
+  const purchases = getPurchasesForUser(userId, 300);
   const minuteLedger = getMinuteLedger(userId, 500);
   const { configured: telegramBotConfigured, botUsername: telegramBotUsername } =
     getTelegramBotConfig();
@@ -215,6 +217,13 @@ function buildNodeUnifiedUserState(
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    firstSeenTimestamp: balance.firstSeenTimestamp,
+    freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
+    freeSecondsLeft: balance.freeSecondsLeft,
+    paidSecondsLeft: balance.paidSecondsLeft,
+    dayNumber: balance.dayNumber,
+    dailyFreeMinutes: balance.dailyFreeMinutes,
+    dailyFreeSeconds: balance.dailyFreeSeconds,
     freeSeconds: balance.freeSeconds,
     paidSeconds: balance.paidSeconds,
     lastFreeResetAt: balance.lastFreeResetAt,
@@ -226,6 +235,7 @@ function buildNodeUnifiedUserState(
     settings,
     history,
     memories,
+    purchases,
     operations,
     payments,
     minuteLedger,
@@ -348,10 +358,10 @@ async function startServer() {
         if (targetRemaining < currentTotal) {
           const gap = currentTotal - targetRemaining;
           if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(30, Math.floor(body.elapsedSeconds)));
+            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
             requestedDeduct = Math.min(gap, reqElapsed);
           } else {
-            requestedDeduct = Math.min(30, gap);
+            requestedDeduct = Math.min(120, gap);
           }
         }
       } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {

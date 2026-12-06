@@ -96,13 +96,13 @@ export function clampElapsedTickSeconds(
   requestedSeconds: number,
   nowMs = Date.now()
 ): number {
-  const safeReq = Math.max(0, Math.min(30, Math.floor(Number(requestedSeconds) || 0)));
+  const safeReq = Math.max(0, Math.min(120, Math.floor(Number(requestedSeconds) || 0)));
   if (safeReq === 0) return 0;
 
   const prevMs = lastTickTimestampByUser.get(userId);
   if (prevMs === undefined) {
     lastTickTimestampByUser.set(userId, nowMs);
-    return Math.min(safeReq, 10);
+    return Math.min(safeReq, 40);
   }
 
   const diffMs = Math.max(0, nowMs - prevMs);

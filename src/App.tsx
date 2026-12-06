@@ -87,6 +87,8 @@ interface BalanceState {
   totalSecondsRemaining: number;
   nextFreeResetAt?: number;
   secondsUntilDailyReset?: number;
+  dailyFreeMinutes?: number;
+  dayNumber?: number;
 }
 
 function mergeMonotonicOrCreditedBalance(
@@ -482,7 +484,7 @@ export default function App() {
     ) {
       const pendingSec =
         wasFallback || wasDirectLiveWs || !hadOpenLiveWs
-          ? Math.min(30, Math.max(0, pendingFallbackSecondsRef.current))
+          ? Math.min(120, Math.max(0, pendingFallbackSecondsRef.current))
           : 0;
       pendingFallbackSecondsRef.current = Math.max(0, pendingFallbackSecondsRef.current - pendingSec);
 
@@ -947,7 +949,7 @@ export default function App() {
         isDirectLiveWsRef.current ||
         wsRef.current?.readyState !== WebSocket.OPEN
       ) {
-        pendingFallbackSecondsRef.current = Math.min(30, pendingFallbackSecondsRef.current + 1);
+        pendingFallbackSecondsRef.current = Math.min(120, pendingFallbackSecondsRef.current + 1);
       }
       setBalance((prev) => {
         if (prev.totalSecondsRemaining <= 1) {
@@ -1009,7 +1011,7 @@ export default function App() {
     return () => window.clearInterval(silenceCheckInterval);
   }, [isMicActive, stopAllAudioPipeline]);
 
-  // Server heartbeat saving remainingSeconds via POST /api/user-state every 5s in fallback & direct Live mode
+  // Server heartbeat saving remainingSeconds via POST /api/user-state every 30s (optimizes KV write quota; flushes immediately on Stop / pagehide / visibilitychange)
   useEffect(() => {
     if (!balanceLoaded || !isMicActive || (!usingFallbackRef.current && !isDirectLiveWsRef.current)) {
       return;
@@ -1017,7 +1019,7 @@ export default function App() {
 
     const syncInterval = window.setInterval(() => {
       if (!stateHydratedRef.current || inFlightTurnCountRef.current > 0) return;
-      const delta = Math.min(30, Math.max(0, pendingFallbackSecondsRef.current));
+      const delta = Math.min(120, Math.max(0, pendingFallbackSecondsRef.current));
       if (delta <= 0) return;
       pendingFallbackSecondsRef.current -= delta;
       const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
@@ -1056,11 +1058,11 @@ export default function App() {
         })
         .catch(() => {
           pendingFallbackSecondsRef.current = Math.min(
-            30,
+            120,
             pendingFallbackSecondsRef.current + delta
           );
         });
-    }, 5000);
+    }, 30000);
 
     return () => window.clearInterval(syncInterval);
   }, [balanceLoaded, isMicActive, stopAllAudioPipeline]);
@@ -1246,7 +1248,7 @@ export default function App() {
 
         if (trackVoiceBilling && heldTurnSecondsRef.current > 0) {
           pendingFallbackSecondsRef.current = Math.min(
-            30,
+            120,
             pendingFallbackSecondsRef.current + heldTurnSecondsRef.current
           );
           heldTurnSecondsRef.current = 0;
@@ -2959,6 +2961,9 @@ export default function App() {
       {/* Top-left large bright green timer + top-right Buy Minutes button */}
       <TopTimerBar
         totalSecondsRemaining={balance.totalSecondsRemaining}
+        freeSecondsRemaining={balance.freeSecondsRemaining}
+        paidSecondsRemaining={balance.paidSecondsRemaining}
+        dailyFreeMinutes={balance.dailyFreeMinutes}
         nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
@@ -3018,6 +3023,7 @@ export default function App() {
       <TextFallbackDock
         visible={timeExhausted && !starsModalOpen && !historyDrawerOpen}
         nextFreeResetAt={balance.nextFreeResetAt}
+        dailyFreeMinutes={balance.dailyFreeMinutes}
         packages={starPackages}
         onSelectPackage={(pkgId) => {
           setAutoCheckoutPackageId(pkgId);

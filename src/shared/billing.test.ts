@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AFTER_3_DAYS_FREE_SECONDS,
   DAILY_FREE_RESET_INTERVAL_MS,
   DAILY_FREE_SECONDS,
+  FIRST_3_DAYS_FREE_SECONDS,
   STAR_PACKAGES,
   canActivateMicrophone,
   deductUsageSeconds,
@@ -13,6 +15,7 @@ import {
   getSecondsUntilDailyReset,
   getStarPackage,
   refreshDailyAllowance,
+  resolveDailyFreePlan,
   resolveNovaMode,
 } from './billing';
 
@@ -160,3 +163,44 @@ test('getLocalDateKey clamps invalid timezone offsets safely', () => {
   assert.equal(getLocalDateKey(0, date), '2026-11-16');
   assert.equal(getLocalDateKey(-99999, date), '2026-11-17');
 });
+
+test('resolveDailyFreePlan & refreshDailyAllowance grant 30m Days 1-3 and switch to 5m on Day 4+ without touching paid minutes', () => {
+  const firstSeen = 1_760_000_000_000;
+  assert.equal(FIRST_3_DAYS_FREE_SECONDS, 1800);
+  assert.equal(AFTER_3_DAYS_FREE_SECONDS, 300);
+
+  // Day 1, Day 2, Day 3 -> 30 minutes (1800s)
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen).dayNumber, 1);
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen).dailyFreeSeconds, 1800);
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen + 2 * DAILY_FREE_RESET_INTERVAL_MS).dayNumber, 3);
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen + 2 * DAILY_FREE_RESET_INTERVAL_MS).dailyFreeSeconds, 1800);
+
+  // Day 4+ -> 5 minutes (300s)
+  const day4Now = firstSeen + 3 * DAILY_FREE_RESET_INTERVAL_MS + 10_000;
+  const day4Plan = resolveDailyFreePlan(firstSeen, day4Now);
+  assert.equal(day4Plan.dayNumber, 4);
+  assert.equal(day4Plan.dailyFreeMinutes, 5);
+  assert.equal(day4Plan.dailyFreeSeconds, 300);
+
+  // When 24h window expires on Day 4, leftover free seconds reset to 300s and paidSecondsRemaining (6000s) stays untouched
+  const day4State = refreshDailyAllowance(
+    {
+      userId: 'u_day4',
+      lastResetDate: '2026-11-16',
+      firstSeenTimestamp: firstSeen,
+      freeWindowStartTimestamp: day4Now - DAILY_FREE_RESET_INTERVAL_MS - 5000,
+      freeSecondsRemaining: 900,
+      paidSecondsRemaining: 6000,
+      nextFreeResetAt: day4Now - 5000,
+    },
+    '2026-11-19',
+    day4Now
+  );
+  assert.equal(day4State.freeSecondsRemaining, 300);
+  assert.equal(day4State.freeSecondsLeft, 300);
+  assert.equal(day4State.paidSecondsRemaining, 6000);
+  assert.equal(day4State.paidSecondsLeft, 6000);
+  assert.equal(day4State.dailyFreeMinutes, 5);
+  assert.equal(day4State.dayNumber, 4);
+});
+

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { getStarPackage, STAR_PACKAGES, type StarPackage } from '../src/shared/billing';
 import {
-  buildSignedInvoicePayload,
+  buildPackInvoicePayload,
   parseInvoicePayload,
   resolveTelegramBotToken,
   toCanonicalUserId,
@@ -14,6 +14,8 @@ import {
   getMinuteLedger,
   getOrRefreshUserBalance,
   getPaymentOrder,
+  getPaymentOrderByPayload,
+  getPurchasesForUser,
   updatePaymentOrderInvoiceUrl,
 } from './db';
 
@@ -104,6 +106,7 @@ export async function createTelegramStarsInvoice(params: {
   invalidPackage?: boolean;
   selectedPackage?: StarPackage;
   order?: ReturnType<typeof createPaymentOrder>;
+  invoiceLink?: string;
   invoiceUrl?: string;
   invoice_link?: string;
   botUsername: string | null;
@@ -139,20 +142,15 @@ export async function createTelegramStarsInvoice(params: {
 
   const canonicalUserId = toCanonicalUserId(params.userId) || params.userId;
   const orderId = `n_${crypto.randomBytes(6).toString('hex')}`;
+  const payload = buildPackInvoicePayload(pkg.minutes, canonicalUserId, Date.now());
   const order = createPaymentOrder({
     orderId,
     userId: canonicalUserId,
     minutes: pkg.minutes,
     seconds: pkg.seconds,
     starsAmount: pkg.stars,
+    invoicePayload: payload,
     invoiceUrl: null,
-  });
-
-  const payload = await buildSignedInvoicePayload({
-    orderId,
-    userId: canonicalUserId,
-    minutes: pkg.minutes,
-    secret: botToken,
   });
 
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
@@ -198,6 +196,7 @@ export async function createTelegramStarsInvoice(params: {
     configured: true,
     selectedPackage: pkg,
     order: updatedOrder,
+    invoiceLink: tgData.result,
     invoiceUrl: tgData.result,
     invoice_link: tgData.result,
     botUsername,
@@ -250,7 +249,11 @@ export async function verifyOrderViaTelegramApi(
 
     if (data.ok && data.result?.transactions) {
       const match = data.result.transactions.find((tx) => {
-        const parsed = parseInvoicePayload(tx.source?.invoice_payload);
+        const rawPl = tx.source?.invoice_payload;
+        if (order.invoicePayload && rawPl === order.invoicePayload) {
+          return tx.amount >= order.starsAmount;
+        }
+        const parsed = parseInvoicePayload(rawPl);
         return parsed.orderId === orderId && tx.amount >= order.starsAmount;
       });
       if (match) {
@@ -309,8 +312,11 @@ export async function processTelegramWebhookUpdate(
   if (update.pre_checkout_query) {
     const q = update.pre_checkout_query;
     const parsed = parseInvoicePayload(q.invoice_payload);
-    const order = parsed.orderId ? getPaymentOrder(parsed.orderId) : null;
+    const order =
+      getPaymentOrderByPayload(q.invoice_payload) ||
+      (parsed.orderId ? getPaymentOrder(parsed.orderId) : null);
     const pkgFromPayload = resolvePackageFromInput({ minutes: parsed.minutes });
+    const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
     const sigValid = botToken
       ? await verifyInvoicePayloadSignature(parsed, botToken)
       : false;
@@ -320,7 +326,7 @@ export async function processTelegramWebhookUpdate(
       ((Boolean(order) &&
         order!.status === 'pending' &&
         q.total_amount >= order!.starsAmount) ||
-        (sigValid &&
+        ((sigValid || isPackFormat) &&
           Boolean(pkgFromPayload) &&
           q.total_amount >= pkgFromPayload!.stars));
 
@@ -347,9 +353,12 @@ export async function processTelegramWebhookUpdate(
     }
 
     const parsed = parseInvoicePayload(payment.invoice_payload);
+    const orderByPayload = getPaymentOrderByPayload(payment.invoice_payload);
     const resolvedOrderId =
-      parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
-    const existingOrder = getPaymentOrder(resolvedOrderId);
+      orderByPayload?.orderId ||
+      parsed.orderId ||
+      `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+    const existingOrder = orderByPayload || getPaymentOrder(resolvedOrderId);
 
     let fallbackOrder:
       | { userId: string; minutes: number; seconds: number; starsAmount: number }
@@ -357,6 +366,7 @@ export async function processTelegramWebhookUpdate(
 
     if (!existingOrder) {
       const pkg = resolvePackageFromInput({ minutes: parsed.minutes });
+      const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(payment.invoice_payload.trim());
       const sigOk = botToken
         ? await verifyInvoicePayloadSignature(parsed, botToken)
         : false;
@@ -366,8 +376,8 @@ export async function processTelegramWebhookUpdate(
       const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
       const targetUserId = payloadUserId || fromUserId;
 
-      const hasValidSignature = botToken ? sigOk : false;
-      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidSignature) {
+      const hasValidPayload = botToken ? sigOk || isPackFormat : isPackFormat;
+      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidPayload) {
         fallbackOrder = {
           userId: targetUserId,
           minutes: pkg.minutes,
@@ -390,6 +400,9 @@ export async function processTelegramWebhookUpdate(
     const payments = creditedOrder
       ? getAllPaymentOrdersForUser(creditedOrder.userId, 300)
       : undefined;
+    const purchases = creditedOrder
+      ? getPurchasesForUser(creditedOrder.userId, 300)
+      : undefined;
     const minuteLedger = creditedOrder
       ? getMinuteLedger(creditedOrder.userId, 500)
       : undefined;
@@ -407,9 +420,12 @@ export async function processTelegramWebhookUpdate(
             balance,
             freeSeconds: balance.freeSeconds,
             paidSeconds: balance.paidSeconds,
+            freeSecondsLeft: balance.freeSecondsLeft,
+            paidSecondsLeft: balance.paidSecondsLeft,
             lastFreeResetAt: balance.lastFreeResetAt,
           }
         : {}),
+      ...(purchases ? { purchases } : {}),
       ...(payments ? { payments } : {}),
       ...(minuteLedger ? { minuteLedger, balanceHistory: minuteLedger } : {}),
     };

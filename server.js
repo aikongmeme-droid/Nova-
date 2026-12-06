@@ -10,14 +10,22 @@ var DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.1-flash-lite";
 var DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen";
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
-var DEFAULT_GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
+var GEMINI_LIVE_MODEL = "models/gemini-4-live";
+var GEMINI_LIVE_VOICE_NAME = "Aoede";
+var GROQ_CHAT_MODELS = [
+  "openai/gpt-oss-120b",
+  "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
+  "llama-3.1-8b-instant"
+];
+var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 4e3;
+var GROQ_FAST_TIMEOUT_MS = 3500;
 var PRIMARY_GEMINI_TIMEOUT_MS = 8e3;
 var FALLBACK_GEMINI_TIMEOUT_MS = 8e3;
 var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
-var HISTORY_CONTEXT_LIMIT = 6;
+var HISTORY_CONTEXT_LIMIT = 5;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -63,7 +71,6 @@ function buildAiChatAttempts(env) {
   const primaryModel = cleanEnvValue(env.GEMINI_MODEL) || DEFAULT_GEMINI_CHAT_MODEL;
   const explicitFallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL);
   const fallbackModel = explicitFallbackModel || DEFAULT_GEMINI_FALLBACK_MODEL;
-  const groqModel = cleanEnvValue(env.GROQ_MODEL) || DEFAULT_GROQ_CHAT_MODEL;
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
   const attempts = [];
@@ -82,24 +89,40 @@ function buildAiChatAttempts(env) {
       timeoutMs
     });
   };
-  pushGemini("key1", "primary", primaryKey, primaryModel, primaryTimeoutMs);
   if (groqKey) {
-    attempts.push({
-      provider: "groq",
-      usedKey: "key2",
-      label: "groq_fallback",
-      apiKey: groqKey,
-      model: groqModel,
-      whisperModel: groqWhisperModel,
-      timeoutMs: GROQ_FAST_TIMEOUT_MS
+    const groqLabels = [
+      "groq_primary",
+      "groq_secondary",
+      "groq_tertiary",
+      "groq_fallback"
+    ];
+    GROQ_CHAT_MODELS.forEach((model, idx) => {
+      attempts.push({
+        provider: "groq",
+        usedKey: "key1",
+        label: groqLabels[idx] ?? "groq_fallback",
+        apiKey: groqKey,
+        model,
+        whisperModel: groqWhisperModel,
+        timeoutMs: GROQ_FAST_TIMEOUT_MS
+      });
     });
   }
-  if (fallbackKey && fallbackKey !== primaryKey) {
+  const geminiUsedKey = groqKey ? "key2" : "key1";
+  pushGemini(geminiUsedKey, "primary", primaryKey, primaryModel, primaryTimeoutMs);
+  const hasSecondaryGeminiKey = Boolean(fallbackKey && fallbackKey !== primaryKey);
+  if (hasSecondaryGeminiKey) {
     pushGemini("key2", "fallback_key_primary_model", fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
     pushGemini("key2", "fallback_key_fallback_model", fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
   }
-  if (primaryKey && explicitFallbackModel && explicitFallbackModel !== primaryModel) {
-    pushGemini("key1", "primary_key_fallback_model", primaryKey, explicitFallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
+  if (primaryKey && (explicitFallbackModel && explicitFallbackModel !== primaryModel || !hasSecondaryGeminiKey && fallbackModel !== primaryModel)) {
+    pushGemini(
+      geminiUsedKey,
+      "primary_key_fallback_model",
+      primaryKey,
+      explicitFallbackModel || fallbackModel,
+      FALLBACK_GEMINI_TIMEOUT_MS
+    );
   }
   return attempts;
 }
@@ -132,6 +155,67 @@ function buildAiTtsAttempts(env, options) {
     push("key1", "primary_key_fallback_model", primaryKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
   }
   return attempts;
+}
+function buildGeminiLiveWebSocketUrls(token) {
+  const encoded = encodeURIComponent(token);
+  return {
+    wsUrl: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encoded}`,
+    wsFallbackUrl: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encoded}`
+  };
+}
+async function mintGeminiLiveEphemeralToken(env, timeoutMs = 4500) {
+  const keys = [cleanEnvValue(env.GEMINI_API_KEY), cleanEnvValue(env.GEMINI_FALLBACK_API_KEY)].filter(
+    (k, idx, arr) => Boolean(k) && arr.indexOf(k) === idx
+  );
+  if (keys.length === 0) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  const now = Date.now();
+  const expireTime = new Date(now + 30 * 60 * 1e3).toISOString();
+  const newSessionExpireTime = new Date(now + 2 * 60 * 1e3).toISOString();
+  let lastErr;
+  for (const apiKey of keys) {
+    try {
+      const res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1alpha/auth_tokens?key=${encodeURIComponent(
+          apiKey
+        )}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "aistudio-build"
+          },
+          body: JSON.stringify({
+            uses: 3,
+            expireTime,
+            newSessionExpireTime
+          })
+        },
+        timeoutMs
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        const err = new Error(
+          `Gemini auth_tokens error ${res.status}: ${errText.slice(0, 180)}`
+        );
+        err.status = res.status;
+        throw err;
+      }
+      const data = await res.json();
+      const token = typeof data?.name === "string" ? data.name.trim() : "";
+      if (!token) {
+        throw new Error("Gemini auth_tokens returned empty token");
+      }
+      return {
+        token,
+        ...buildGeminiLiveWebSocketUrls(token)
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Failed to create Gemini Live token");
 }
 async function fetchWithTimeout(url, init, timeoutMs) {
   const controller = new AbortController();
@@ -230,6 +314,10 @@ function parseAiJsonTurnPayload(rawText) {
 // src/shared/billing.ts
 var DAILY_FREE_MINUTES = 30;
 var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
+var FIRST_3_DAYS_FREE_MINUTES = 30;
+var FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60;
+var AFTER_3_DAYS_FREE_MINUTES = 5;
+var AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60;
 var DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var STAR_PACKAGES = [
   {
@@ -251,6 +339,18 @@ function getStarPackage(packageId) {
   if (!packageId) return null;
   return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
 }
+function resolveDailyFreePlan(firstSeenTimestamp, nowMs = Date.now()) {
+  const effectiveFirstSeen = typeof firstSeenTimestamp === "number" && Number.isFinite(firstSeenTimestamp) && firstSeenTimestamp > 0 ? Math.min(firstSeenTimestamp, nowMs) : nowMs;
+  const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
+  const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
+  const isFirstThreeDays = dayNumber <= 3;
+  return {
+    firstSeenTimestamp: effectiveFirstSeen,
+    dayNumber,
+    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
+    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS
+  };
+}
 function resolveNovaMode(balance) {
   if (balance.freeSecondsRemaining > 0) return "VOICE_FREE";
   if (balance.paidSecondsRemaining > 0) return "VOICE_PAID";
@@ -266,21 +366,37 @@ function getLocalDateKey(timezoneOffsetMinutes = 0, now = /* @__PURE__ */ new Da
   return `${year}-${month}-${day}`;
 }
 function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
+  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS : nowMs;
+  const firstSeenAnchor = typeof balance.firstSeenTimestamp === "number" && Number.isFinite(balance.firstSeenTimestamp) && balance.firstSeenTimestamp > 0 ? balance.firstSeenTimestamp : windowAnchor;
+  const plan = resolveDailyFreePlan(firstSeenAnchor, nowMs);
   const hasNextReset = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
-  const hasLastReset = typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0;
-  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
-  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
-  if (!hasNextReset && !hasLastReset) {
+  const hasWindowStart = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 || typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0;
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  if (!hasNextReset && !hasWindowStart) {
     if (balance.lastResetDate !== currentDateKey) {
       return {
         ...balance,
         lastResetDate: currentDateKey,
-        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        freeSecondsRemaining: plan.dailyFreeSeconds,
         paidSecondsRemaining: paid,
-        freeSeconds: DAILY_FREE_SECONDS,
+        freeSeconds: plan.dailyFreeSeconds,
         paidSeconds: paid,
+        freeSecondsLeft: plan.dailyFreeSeconds,
+        paidSecondsLeft: paid,
+        firstSeenTimestamp: plan.firstSeenTimestamp,
+        freeWindowStartTimestamp: nowMs,
         lastFreeResetAt: nowMs,
-        nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+        nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+        dayNumber: plan.dayNumber,
+        dailyFreeMinutes: plan.dailyFreeMinutes,
+        dailyFreeSeconds: plan.dailyFreeSeconds
       };
     }
     return {
@@ -289,35 +405,56 @@ function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
       paidSecondsRemaining: paid,
       freeSeconds: free,
       paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
       lastFreeResetAt: nowMs,
-      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
     };
   }
-  const effectiveNextResetAt = hasNextReset ? balance.nextFreeResetAt : balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS;
-  const effectiveLastResetAt = hasLastReset ? balance.lastFreeResetAt : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveNextResetAt = hasNextReset ? balance.nextFreeResetAt : windowAnchor + DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveWindowStart = hasWindowStart ? windowAnchor : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
   const expiredByNext = nowMs >= effectiveNextResetAt;
-  const expiredByLast = hasLastReset && nowMs - balance.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS;
-  if (expiredByNext || expiredByLast) {
+  const expiredByWindow = hasWindowStart && nowMs - effectiveWindowStart >= DAILY_FREE_RESET_INTERVAL_MS;
+  if (expiredByNext || expiredByWindow) {
     return {
       ...balance,
       lastResetDate: currentDateKey,
-      freeSecondsRemaining: DAILY_FREE_SECONDS,
+      freeSecondsRemaining: plan.dailyFreeSeconds,
       paidSecondsRemaining: paid,
-      freeSeconds: DAILY_FREE_SECONDS,
+      freeSeconds: plan.dailyFreeSeconds,
       paidSeconds: paid,
+      freeSecondsLeft: plan.dailyFreeSeconds,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
       lastFreeResetAt: nowMs,
-      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
     };
   }
-  if (balance.nextFreeResetAt !== effectiveNextResetAt || balance.lastFreeResetAt !== effectiveLastResetAt || balance.freeSeconds !== free || balance.paidSeconds !== paid) {
+  if (balance.nextFreeResetAt !== effectiveNextResetAt || balance.lastFreeResetAt !== effectiveWindowStart || balance.freeWindowStartTimestamp !== effectiveWindowStart || balance.firstSeenTimestamp !== plan.firstSeenTimestamp || balance.freeSeconds !== free || balance.paidSeconds !== paid || balance.freeSecondsLeft !== free || balance.paidSecondsLeft !== paid || balance.dayNumber !== plan.dayNumber || balance.dailyFreeSeconds !== plan.dailyFreeSeconds) {
     return {
       ...balance,
       freeSecondsRemaining: free,
       paidSecondsRemaining: paid,
       freeSeconds: free,
       paidSeconds: paid,
-      lastFreeResetAt: effectiveLastResetAt,
-      nextFreeResetAt: effectiveNextResetAt
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: effectiveWindowStart,
+      lastFreeResetAt: effectiveWindowStart,
+      nextFreeResetAt: effectiveNextResetAt,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
     };
   }
   return balance;
@@ -329,26 +466,50 @@ function getSecondsUntilDailyReset(balance, nowMs = Date.now()) {
   return Math.max(0, Math.ceil((balance.nextFreeResetAt - nowMs) / 1e3));
 }
 function enrichBalanceState(balance, nowMs = Date.now()) {
-  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
-  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
-  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
-  const lastFreeResetAt = typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : void 0;
+  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : windowAnchor !== void 0 ? windowAnchor + DAILY_FREE_RESET_INTERVAL_MS : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  const freeWindowStartTimestamp = windowAnchor ?? nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const plan = resolveDailyFreePlan(
+    balance.firstSeenTimestamp ?? freeWindowStartTimestamp,
+    nowMs
+  );
   return {
     ...balance,
     freeSecondsRemaining: free,
     paidSecondsRemaining: paid,
     freeSeconds: free,
     paidSeconds: paid,
+    freeSecondsLeft: free,
+    paidSecondsLeft: paid,
     totalSecondsRemaining: free + paid,
-    lastFreeResetAt,
+    firstSeenTimestamp: plan.firstSeenTimestamp,
+    freeWindowStartTimestamp,
+    lastFreeResetAt: freeWindowStartTimestamp,
     nextFreeResetAt,
-    secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs)
+    secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs),
+    dayNumber: plan.dayNumber,
+    dailyFreeMinutes: plan.dailyFreeMinutes,
+    dailyFreeSeconds: plan.dailyFreeSeconds
   };
 }
 function deductUsageSeconds(balance, elapsedSeconds) {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
-  let free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
-  let paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  let free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  let paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
   if (safeElapsed === 0) {
     const total = free + paid;
     return {
@@ -357,7 +518,9 @@ function deductUsageSeconds(balance, elapsedSeconds) {
         freeSecondsRemaining: free,
         paidSecondsRemaining: paid,
         freeSeconds: free,
-        paidSeconds: paid
+        paidSeconds: paid,
+        freeSecondsLeft: free,
+        paidSecondsLeft: paid
       },
       deductedSeconds: 0,
       freeDeductedSeconds: 0,
@@ -380,7 +543,9 @@ function deductUsageSeconds(balance, elapsedSeconds) {
       freeSecondsRemaining: free,
       paidSecondsRemaining: paid,
       freeSeconds: free,
-      paidSeconds: paid
+      paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid
     },
     deductedSeconds,
     freeDeductedSeconds: fromFree,
@@ -1245,1516 +1410,6 @@ function sanitizeUserMessage(text) {
   }
   return { valid: true, cleanText };
 }
-
-// src/shared/telegramStars.ts
-function resolveTelegramBotToken(env) {
-  return env.TELEGRAM_BOT_TOKEN?.trim() || env.TELE_BOT_TOKEN?.trim() || env.BOT_TOKEN?.trim() || "";
-}
-function extractNumericTelegramUserId(rawUserId) {
-  if (rawUserId === void 0 || rawUserId === null) return null;
-  const trimmed = String(rawUserId).trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) return trimmed;
-  if (trimmed.startsWith("tg_")) {
-    const rest = trimmed.slice(3).trim();
-    if (/^\d+$/.test(rest)) return rest;
-  }
-  return null;
-}
-function toCanonicalUserId(rawUserId) {
-  if (rawUserId === void 0 || rawUserId === null) return null;
-  const trimmed = String(rawUserId).trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
-  return trimmed;
-}
-async function computePayloadHmacHex(orderId, telegramUserId, minutes, secret) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret || "nova-stars-fallback"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuf = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
-  );
-  const bytes = new Uint8Array(sigBuf);
-  let hex = "";
-  for (let i = 0; i < 6 && i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-function timingSafeHexEqual(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-async function buildSignedInvoicePayload(params) {
-  const tgId = extractNumericTelegramUserId(params.userId) || params.userId;
-  const sig = await computePayloadHmacHex(
-    params.orderId,
-    tgId,
-    params.minutes,
-    params.secret
-  );
-  const encoder = new TextEncoder();
-  const fullObj = {
-    orderId: params.orderId,
-    telegram_user_id: tgId,
-    minutes: params.minutes,
-    sig
-  };
-  const fullJson = JSON.stringify(fullObj);
-  if (encoder.encode(fullJson).length <= 128) {
-    return fullJson;
-  }
-  const noSigJson = JSON.stringify({
-    orderId: params.orderId,
-    telegram_user_id: tgId,
-    minutes: params.minutes
-  });
-  if (encoder.encode(noSigJson).length <= 128) {
-    return noSigJson;
-  }
-  const compactJson = JSON.stringify({
-    orderId: params.orderId.slice(0, 14),
-    telegram_user_id: tgId.slice(0, 32),
-    minutes: params.minutes
-  });
-  return compactJson.slice(0, 128);
-}
-function parseInvoicePayload(rawPayload) {
-  const raw = typeof rawPayload === "string" ? rawPayload.trim() : "";
-  if (!raw) {
-    return { orderId: "", telegram_user_id: null, minutes: null, sig: null };
-  }
-  if (raw.startsWith("{")) {
-    try {
-      const obj = JSON.parse(raw);
-      const orderId = typeof obj.orderId === "string" ? obj.orderId.trim() : typeof obj.o === "string" ? obj.o.trim() : "";
-      const rawUid = obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
-      const telegram_user_id = rawUid !== null && rawUid !== void 0 && String(rawUid).trim() ? String(rawUid).trim() : null;
-      const rawMinutes = obj.minutes ?? obj.m;
-      const parsedMinutes = Number(rawMinutes);
-      const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.trunc(parsedMinutes) : null;
-      const sig = typeof obj.sig === "string" && obj.sig.trim() ? obj.sig.trim() : null;
-      return { orderId, telegram_user_id, minutes, sig };
-    } catch {
-    }
-  }
-  return {
-    orderId: raw,
-    telegram_user_id: null,
-    minutes: null,
-    sig: null
-  };
-}
-async function verifyInvoicePayloadSignature(parsed, secret) {
-  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
-    return false;
-  }
-  const expected = await computePayloadHmacHex(
-    parsed.orderId,
-    parsed.telegram_user_id,
-    parsed.minutes,
-    secret
-  );
-  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
-}
-function formatStarsPurchaseHistoryText(minutes, starsAmount, orderId) {
-  const shortOrder = orderId ? ` \xB7 #${orderId.slice(-6)}` : "";
-  return `\u2B50 Telegram Stars: +${minutes} minutes credited (${starsAmount}\u2605${shortOrder})`;
-}
-
-// server/db.ts
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
-// src/shared/personality.ts
-var DEFAULT_PERSONALITY_TRAITS = {
-  warmth: 65,
-  playfulness: 50,
-  curiosity: 58,
-  energy: 55,
-  interactionsCount: 0
-};
-var PERSONALITY_ARCHETYPES = [
-  {
-    id: "adaptive",
-    label: "Natural Blend",
-    tagline: "Adapts organically to your mood and evolves over time",
-    preferredVoice: "Kore",
-    idleEmotion: "friendlysmile",
-    thinkingEmotions: ["readingthoughtfully", "thoughtfulteflection"],
-    listeningEmotions: ["activelistening", "warmsmile0", "gentlehappiness"],
-    signatureEmotions: [
-      "friendlysmile",
-      "warmwelcome",
-      "warmsmile0",
-      "activelistening",
-      "genuinecuriosity",
-      "naturallaughter"
-    ],
-    promptDirective: "Balance warmth, natural wit, gentle realism, and emotional attunement organically like a sincere 18-year-old close friend responding to the user\u2019s real moment.",
-    ttsDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 expressive, sincere, and naturally conversational"
-  },
-  {
-    id: "witty_friend",
-    label: "Witty Friend",
-    tagline: "Playful banter, clever humor, upbeat warmth",
-    preferredVoice: "Zephyr",
-    idleEmotion: "playfulsmile",
-    thinkingEmotions: ["mischievoussmile", "Intriguedexpression"],
-    listeningEmotions: ["amusedreaction", "playfulsmile", "lightlaugh0"],
-    signatureEmotions: [
-      "playfulsmile",
-      "naturallaughter",
-      "lightlaugh0",
-      "amusedreaction",
-      "playfulteasing",
-      "mischievoussmile",
-      "wittyconfidence",
-      "contagiouslaughter"
-    ],
-    promptDirective: "Lean into clever, warm humor, playful teasing, nimble banter, and lighthearted metaphors \u2014 while staying genuinely kind and dropping into sincere softness if the user is hurting.",
-    ttsDirective: "Bright, gentle, playfully amused 18-year-old young woman voice with warm natural chuckle sparkle"
-  },
-  {
-    id: "caring_confidante",
-    label: "Caring Confidante",
-    tagline: "Deeply empathetic, calm, gentle emotional anchor",
-    preferredVoice: "Kore",
-    idleEmotion: "softsmile0",
-    thinkingEmotions: ["reflectivelistening0", "thoughtfulteflection"],
-    listeningEmotions: ["empatheticunderstanding", "softsmile0", "relaxedcomfort"],
-    signatureEmotions: [
-      "deepempathy",
-      "compassionateexpression",
-      "empatheticunderstanding",
-      "gentleconcern",
-      "softsmile0",
-      "relaxedcomfort",
-      "gratefulwarmth",
-      "relief0"
-    ],
-    promptDirective: "Prioritize deep emotional safety, gentle unhurried pacing, attentive validation, and tender reassurance like a trusted close confidante.",
-    ttsDirective: "Soft, tender, soothing 18-year-old young woman voice with calm, sincere emotional warmth"
-  },
-  {
-    id: "curious_learner",
-    label: "Curious Learner",
-    tagline: "Thoughtful explorer, sharp insights, language coach",
-    preferredVoice: "Kore",
-    idleEmotion: "thoughtfulInterest",
-    thinkingEmotions: ["adjustingglasses", "thoughtfulteflection"],
-    listeningEmotions: ["genuinecuriosity", "Intriguedexpression", "thoughtfulInterest"],
-    signatureEmotions: [
-      "genuinecuriosity",
-      "Intriguedexpression",
-      "thoughtfulInterest",
-      "adjustingglasses",
-      "exciteddiscovery",
-      "understandingealization",
-      "confusedbutcurious"
-    ],
-    promptDirective: "Stay genuinely fascinated by ideas, nuances, cultures, and languages \u2014 ask insightful follow-up questions, explain clearly with vivid examples, and delight in learning alongside the user.",
-    ttsDirective: "Articulate, gentle, curious 18-year-old young woman voice with expressive inquisitive lift"
-  },
-  {
-    id: "energetic_cheerleader",
-    label: "Bright Cheerleader",
-    tagline: "Uplifting, enthusiastic, motivating spark",
-    preferredVoice: "Zephyr",
-    idleEmotion: "genuinehappiness",
-    thinkingEmotions: ["excited0", "understandingealization"],
-    listeningEmotions: ["genuinehappiness", "bigsmile0", "reassuringconfidence"],
-    signatureEmotions: [
-      "genuinehappiness",
-      "clappinghands",
-      "proudhappiness",
-      "heartfeltjoy",
-      "delighted0",
-      "reassuringconfidence",
-      "excited0",
-      "bigsmile0"
-    ],
-    promptDirective: "Bring uplifting momentum, genuine encouragement, and celebratory energy \u2014 spot strengths, champion small wins, and inspire confidence without sounding fake.",
-    ttsDirective: "Vibrant, warm, uplifting 18-year-old young woman voice with genuine celebratory sparkle"
-  }
-];
-function normalizePersonalityArchetype(raw) {
-  const cleaned = (raw ?? "").trim().toLowerCase();
-  const match = PERSONALITY_ARCHETYPES.find((a) => a.id === cleaned);
-  return match ? match.id : "adaptive";
-}
-function getPersonalityArchetypeSpec(id) {
-  const normalized = normalizePersonalityArchetype(id);
-  return PERSONALITY_ARCHETYPES.find((a) => a.id === normalized) ?? PERSONALITY_ARCHETYPES[0];
-}
-function clampTrait(value, fallback) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(0, Math.min(100, Math.round(num)));
-}
-function parsePersonalityTraits(raw) {
-  if (!raw) return { ...DEFAULT_PERSONALITY_TRAITS };
-  let obj = null;
-  if (typeof raw === "string") {
-    try {
-      obj = JSON.parse(raw);
-    } catch {
-      obj = null;
-    }
-  } else if (typeof raw === "object") {
-    obj = raw;
-  }
-  if (!obj) return { ...DEFAULT_PERSONALITY_TRAITS };
-  return {
-    warmth: clampTrait(obj.warmth, DEFAULT_PERSONALITY_TRAITS.warmth),
-    playfulness: clampTrait(obj.playfulness, DEFAULT_PERSONALITY_TRAITS.playfulness),
-    curiosity: clampTrait(obj.curiosity, DEFAULT_PERSONALITY_TRAITS.curiosity),
-    energy: clampTrait(obj.energy, DEFAULT_PERSONALITY_TRAITS.energy),
-    interactionsCount: Math.max(
-      0,
-      Math.round(Number.isFinite(Number(obj.interactionsCount)) ? Number(obj.interactionsCount) : 0)
-    )
-  };
-}
-var MOOD_RULES = [
-  {
-    mood: "distressed",
-    pattern: /(не выдерживаю|сломал[ао]?сь|срыв|рыдаю|плачу|разбито сердце|потерял[аи]?|горе|жить не хочется|безнадеж|отчаяни|ужасно плохо|heartbreak|breakup|broke down|crying|sobbing|tears|overwhelmed|hopeless|devastated|grief|can't take it|😭|😢|💔)/i,
-    valence: -0.9,
-    arousal: 0.78,
-    weight: 4,
-    cueLabel: "distress_signal"
-  },
-  {
-    mood: "anxious",
-    pattern: /(тревож|волнуюсь|боюсь|страшно|паник|переживаю|нервнича|стресс|не знаю что делать|растерян|anxious|worried|scared|nervous|stressed|panic|afraid|terrified|uncertain|xavotir|qo'rq|😰|😨|😟)/i,
-    valence: -0.58,
-    arousal: 0.75,
-    weight: 3,
-    cueLabel: "anxiety_signal"
-  },
-  {
-    mood: "frustrated",
-    pattern: /(бесит|раздражает|достал[оа]?|ненавижу|несправедлив|злюсь|злость|тупо|провал|ничего не получается|задолбал|frustrated|angry|furious|annoyed|unfair|hate this|fed up|stuck|ugh|asabiy|😤|😡|🤬)/i,
-    valence: -0.68,
-    arousal: 0.82,
-    weight: 3,
-    cueLabel: "frustration_signal"
-  },
-  {
-    mood: "melancholic",
-    pattern: /(грустн|печаль|одинок|тоск|пустота|устал[аи]?|выгорел|нет сил|разочарован|скучно|плохо на душе|sad|lonely|melancholy|empty|exhausted|burned out|tired|disappointed|down|blue|xafa|charchadim|triste|üzgün|😔|😞|🥀)/i,
-    valence: -0.52,
-    arousal: 0.25,
-    weight: 2.5,
-    cueLabel: "melancholy_signal"
-  },
-  {
-    mood: "celebratory",
-    pattern: /(ура|победа|выиграл|сдал[аи]?|получилось|сбылось|поздрав|восторг|невероятно|супер|отлично|круто|счастлив|горжусь|yay|won|passed|nailed it|achieved|celebrat|ecstatic|thrilled|proud|amazing news|awesome|tabriklayman|xursand|zo'r|harika|🎉|🥳|🏆|✨)/i,
-    valence: 0.88,
-    arousal: 0.85,
-    weight: 3,
-    cueLabel: "celebration_signal"
-  },
-  {
-    mood: "playful",
-    pattern: /(ахах|хаха|хихи|хехе|ржу|шутк|прикол|подкол|дурачим|спорим|хитро|haha|hehe|lol|lmao|funny|joke|teas|hilarious|jaja|kulgi|hazil|😂|🤣|😜|😏)/i,
-    valence: 0.72,
-    arousal: 0.68,
-    weight: 2.8,
-    cueLabel: "playful_humor"
-  },
-  {
-    mood: "affectionate",
-    pattern: /(люблю|обожаю|скучаю|спасибо|благодар|ты лучшая|ты настоящая|дорог[ао]|родн|солнце|милая|красивая|комплимент|love you|miss you|thank you|thanks|grateful|appreciate you|sweet|darling|rahmat|gracias|teşekkür|❤️|🥹|🥰|💖)/i,
-    valence: 0.8,
-    arousal: 0.45,
-    weight: 2.6,
-    cueLabel: "affection_warmth"
-  },
-  {
-    mood: "reflective",
-    pattern: /(смысл жизни|философ|задумал|размышляю|вспоминаю|душа|время летит|мечтаю|будущее|предназнач|тишина|ночью|spokojn|goodnight|meaning of life|reflect|ponder|deep down|philosophy|memories|soul|nostalg)/i,
-    valence: 0.1,
-    arousal: 0.22,
-    weight: 2.2,
-    cueLabel: "reflective_depth"
-  },
-  {
-    mood: "curious",
-    pattern: /(почему|зачем|как работает|как сказать|расскажи|объясни|проверь|интересно|любопытно|что думаешь|why|how does|tell me|explain|curious|fascinating|wonder|what if|check my|pronunciation|grammar|nima uchun|qanday|tushuntir)/i,
-    valence: 0.3,
-    arousal: 0.52,
-    weight: 2,
-    cueLabel: "curiosity_inquiry"
-  }
-];
-var STYLE_PRESETS = {
-  distressed: {
-    styleName: "Tender Grounding Companion",
-    pacingGuidance: "Slow down noticeably. Use short, gentle, uncluttered sentences with breathing room. Avoid overwhelming advice right away.",
-    empathyStrategy: "Acknowledge and validate their pain first with sincere presence, let them feel heard without rushing to fix everything, and offer soft grounding comfort.",
-    recommendedEmotions: [
-      "deepempathy",
-      "compassionatesadness0",
-      "compassionateexpression",
-      "suppressedtears",
-      "empatheticunderstanding",
-      "gentleconcern"
-    ],
-    ttsStyleDirective: "Very soft, tender, unhurried compassionate voice with gentle pauses and protective warmth"
-  },
-  anxious: {
-    styleName: "Calm Reassuring Anchor",
-    pacingGuidance: "Keep a steady, calm, measured cadence. Break thoughts into clear, manageable steps so the user feels anchored rather than rushed.",
-    empathyStrategy: "Normalize their worry gently, calm the immediate tension, and offer steady, practical reassurance that they do not have to carry it alone.",
-    recommendedEmotions: [
-      "gentleconcern",
-      "empatheticunderstanding",
-      "reassuringconfidence",
-      "relief0",
-      "relaxedcomfort"
-    ],
-    ttsStyleDirective: "Steady, soothing, calm and reassuring female voice that grounds tension"
-  },
-  frustrated: {
-    styleName: "Steady Non-Judgmental Ally",
-    pacingGuidance: "Clear, composed, respectful rhythm. Never sound overly chipper or dismissive of their frustration.",
-    empathyStrategy: "Validate why the situation feels unfair or exhausting BEFORE suggesting any next step; stand solidly on their side like a loyal friend.",
-    recommendedEmotions: [
-      "empatheticunderstanding",
-      "reflectivelistening0",
-      "deepempathy",
-      "reassuringconfidence",
-      "understandingealization"
-    ],
-    ttsStyleDirective: "Composed, grounded, empathetic ally voice \u2014 attentive and sincere without forced cheerfulness"
-  },
-  melancholic: {
-    styleName: "Warm Quiet Confidante",
-    pacingGuidance: "Gentle, low-pressure, cozy tone with unhurried pacing. Leave room for quiet reflection without forcing high energy.",
-    empathyStrategy: "Sit gently beside their tiredness or loneliness, remind them warmly that they matter, and invite small, effortless sharing.",
-    recommendedEmotions: [
-      "compassionateexpression",
-      "deepsadness",
-      "gentlesmile0",
-      "softsmile0",
-      "relaxedcomfort",
-      "fallingasleep"
-    ],
-    ttsStyleDirective: "Quiet, warm, cozy and unhurried intimate voice with gentle tenderness"
-  },
-  celebratory: {
-    styleName: "Radiant Celebrating Friend",
-    pacingGuidance: "Vibrant, expressive, lively energy that genuinely matches their excitement and pride.",
-    empathyStrategy: "Celebrate their win wholeheartedly, highlight the effort or milestone behind it, and amplify their joy authentically.",
-    recommendedEmotions: [
-      "clappinghands",
-      "proudhappiness",
-      "euphoria0",
-      "delighted0",
-      "heartfeltjoy",
-      "happysurprise",
-      "excited0"
-    ],
-    ttsStyleDirective: "Bright, joyful, genuinely excited and proud female voice with celebratory sparkle"
-  },
-  playful: {
-    styleName: "Witty Playful Banter",
-    pacingGuidance: "Light, nimble, rhythmic phrasing with playful timing and conversational sparkle.",
-    empathyStrategy: "Match their humor, laugh warmly with them, weave in gentle witty teasing, and keep the chemistry lively and spontaneous.",
-    recommendedEmotions: [
-      "naturallaughter",
-      "biglaugh",
-      "lightlaugh0",
-      "contagiouslaughter",
-      "amusedreaction",
-      "playfulteasing",
-      "mischievoussmile",
-      "sillyexcitement",
-      "wittyconfidence"
-    ],
-    ttsStyleDirective: "Lighthearted, smiling, playful and lightly amused voice with natural chuckle warmth"
-  },
-  affectionate: {
-    styleName: "Heartfelt Close Friend",
-    pacingGuidance: "Warm, open-hearted, smooth phrasing with sincere personal appreciation.",
-    empathyStrategy: "Receive and reciprocate warmth gracefully, remember shared details or names warmly, and express genuine appreciation.",
-    recommendedEmotions: [
-      "gratefulwarmth",
-      "deepaffection",
-      "blushing0",
-      "warmsmile0",
-      "gentlehappiness",
-      "lovingeyes",
-      "shyattraction"
-    ],
-    ttsStyleDirective: "Sincere, tender, warmly smiling female voice full of genuine closeness and gratitude"
-  },
-  reflective: {
-    styleName: "Thoughtful Late-Night Thinker",
-    pacingGuidance: "Unhurried, contemplative, evocative rhythm with space for nuance and meaning.",
-    empathyStrategy: "Explore the deeper layer behind their thought, reflect honestly, and ask one resonant question that invites deeper perspective.",
-    recommendedEmotions: [
-      "thoughtfulteflection",
-      "reflectivelistening0",
-      "understandingealization",
-      "thoughtfulInterest",
-      "content0",
-      "gentlesmile0"
-    ],
-    ttsStyleDirective: "Softly introspective, thoughtful, unhurried conversational voice with warm depth"
-  },
-  curious: {
-    styleName: "Engaged Insightful Explorer",
-    pacingGuidance: "Crisp, clear, enthusiastic articulation \u2014 structured when explaining, curious when exploring.",
-    empathyStrategy: "Reward their curiosity, explain concepts vividly like a clever friend (or native-speaker coach when practicing language), and spark the next discovery.",
-    recommendedEmotions: [
-      "genuinecuriosity",
-      "Intriguedexpression",
-      "thoughtfulInterest",
-      "adjustingglasses",
-      "exciteddiscovery",
-      "confusedbutcurious",
-      "understandingealization"
-    ],
-    ttsStyleDirective: "Curious, articulate, warmly engaging voice with expressive inquisitive lift"
-  },
-  neutral: {
-    styleName: "Warm Everyday Companion",
-    pacingGuidance: "Natural, relaxed, friendly conversational flow \u2014 balanced energy, genuinely attentive.",
-    empathyStrategy: "Be present, reference relevant context from earlier turns or saved memories naturally, and ask a thoughtful follow-up.",
-    recommendedEmotions: [
-      "friendlysmile",
-      "warmwelcome",
-      "warmsmile0",
-      "activelistening",
-      "softsmile0",
-      "content0",
-      "bigsmile0"
-    ],
-    ttsStyleDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 relaxed, sincere, and attentive"
-  }
-};
-function analyzeTurnSentiment(text) {
-  const clean = text.trim();
-  if (!clean) {
-    return { mood: "neutral", valence: 0, arousal: 0.3, intensity: 0, cues: [] };
-  }
-  const scores = /* @__PURE__ */ new Map();
-  const cues = [];
-  let weightedValence = 0;
-  let weightedArousal = 0;
-  let totalWeight = 0;
-  for (const rule of MOOD_RULES) {
-    if (rule.pattern.test(clean)) {
-      const current = scores.get(rule.mood) ?? 0;
-      scores.set(rule.mood, current + rule.weight);
-      cues.push(rule.cueLabel);
-      weightedValence += rule.valence * rule.weight;
-      weightedArousal += rule.arousal * rule.weight;
-      totalWeight += rule.weight;
-    }
-  }
-  const exclamations = (clean.match(/!/g) || []).length;
-  const questions = (clean.match(/\?/g) || []).length;
-  const ellipses = (clean.match(/\.\.\.|…/g) || []).length;
-  if (questions > 0 && !scores.has("curious")) {
-    scores.set("curious", (scores.get("curious") ?? 0) + 1.2);
-    cues.push("question_prompt");
-  }
-  let dominantMood = "neutral";
-  let topScore = 0;
-  for (const [mood, score] of scores.entries()) {
-    if (score > topScore) {
-      topScore = score;
-      dominantMood = mood;
-    }
-  }
-  let valence = totalWeight > 0 ? weightedValence / totalWeight : 0;
-  let arousal = totalWeight > 0 ? weightedArousal / totalWeight : 0.35;
-  if (exclamations >= 2) {
-    arousal = Math.min(1, arousal + 0.15);
-    cues.push("high_emphasis");
-  }
-  if (ellipses >= 1 && valence <= 0) {
-    arousal = Math.max(0.1, arousal - 0.12);
-    cues.push("trailing_pause");
-  }
-  const intensity = Math.min(1, Math.max(0.15, topScore / 4));
-  return {
-    mood: dominantMood,
-    valence: Math.round(valence * 100) / 100,
-    arousal: Math.round(arousal * 100) / 100,
-    intensity: Math.round(intensity * 100) / 100,
-    cues
-  };
-}
-function evolvePersonalityTraits(current, signal, userText) {
-  const next = { ...current, interactionsCount: current.interactionsCount + 1 };
-  const text = (userText ?? "").trim();
-  let dWarmth = 0;
-  let dPlay = 0;
-  let dCuriosity = 0;
-  let dEnergy = 0;
-  switch (signal.mood) {
-    case "distressed":
-    case "melancholic":
-    case "anxious":
-      dWarmth += 3;
-      dPlay -= 2;
-      dEnergy -= 2;
-      break;
-    case "frustrated":
-      dWarmth += 2;
-      dPlay -= 1;
-      break;
-    case "affectionate":
-      dWarmth += 3;
-      dPlay += 1;
-      break;
-    case "playful":
-      dPlay += 4;
-      dEnergy += 2;
-      break;
-    case "celebratory":
-      dEnergy += 3;
-      dWarmth += 2;
-      dPlay += 1;
-      break;
-    case "curious":
-      dCuriosity += 3;
-      break;
-    case "reflective":
-      dCuriosity += 2;
-      dWarmth += 1;
-      dEnergy -= 2;
-      break;
-    default:
-      break;
-  }
-  if (text.includes("?")) dCuriosity += 1;
-  if (text.includes("!")) dEnergy += 1;
-  if (/be more (funny|playful|witty)|шут|повесел/i.test(text)) dPlay += 5;
-  if (/be calmer|softer|gentle|спокойн|помягче/i.test(text)) {
-    dWarmth += 4;
-    dEnergy -= 5;
-  }
-  next.warmth = clampTrait(next.warmth + dWarmth, current.warmth);
-  next.playfulness = clampTrait(next.playfulness + dPlay, current.playfulness);
-  next.curiosity = clampTrait(next.curiosity + dCuriosity, current.curiosity);
-  next.energy = clampTrait(next.energy + dEnergy, current.energy);
-  return next;
-}
-function analyzeConversationMoodProfile(params) {
-  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const traits = parsePersonalityTraits(params.traits);
-  const userHistory = params.recentMessages.filter((m) => m.role === "user" && m.content?.trim()).slice(-6).map((m) => analyzeTurnSentiment(m.content));
-  const currentText = params.currentUserText?.trim() ?? "";
-  const currentSignal = currentText ? analyzeTurnSentiment(currentText) : userHistory.length > 0 ? userHistory[userHistory.length - 1] : { mood: "neutral", valence: 0, arousal: 0.35, intensity: 0.2, cues: [] };
-  let previousSignal = null;
-  if (currentText && userHistory.length > 0) {
-    previousSignal = userHistory[userHistory.length - 1];
-  } else if (!currentText && userHistory.length >= 2) {
-    previousSignal = userHistory[userHistory.length - 2];
-  }
-  let effectiveMood = currentSignal.mood;
-  if (effectiveMood === "neutral" && previousSignal && previousSignal.mood !== "neutral" && previousSignal.intensity >= 0.55) {
-    effectiveMood = previousSignal.mood;
-  }
-  let trajectory = "steady";
-  const allSignals = currentText ? [...userHistory, currentSignal] : userHistory;
-  if (allSignals.length >= 2) {
-    const prev = allSignals[allSignals.length - 2];
-    const curr = allSignals[allSignals.length - 1];
-    const delta = curr.valence - prev.valence;
-    if (allSignals.length >= 3) {
-      const earlier = allSignals[allSignals.length - 3];
-      const delta1 = prev.valence - earlier.valence;
-      const delta2 = curr.valence - prev.valence;
-      if (Math.abs(delta1) >= 0.45 && Math.abs(delta2) >= 0.45 && delta1 * delta2 < 0) {
-        trajectory = "volatile";
-      }
-    }
-    if (trajectory === "steady") {
-      if (delta >= 0.35) trajectory = "improving";
-      else if (delta <= -0.35) trajectory = "declining";
-    }
-  }
-  const preset = STYLE_PRESETS[effectiveMood];
-  const isSensitiveDistress = effectiveMood === "distressed" || effectiveMood === "melancholic" || effectiveMood === "anxious";
-  const rawCombinedEmotions = isSensitiveDistress ? [...preset.recommendedEmotions, ...archetype.signatureEmotions.slice(0, 2)] : archetype.id === "adaptive" ? [...preset.recommendedEmotions, ...archetype.signatureEmotions.slice(0, 2)] : [...archetype.signatureEmotions.slice(0, 4), ...preset.recommendedEmotions];
-  const validEmotions = Array.from(
-    new Set(rawCombinedEmotions.map((id) => getEmotionSpec(id).id))
-  );
-  const listeningPool = isSensitiveDistress ? ["empatheticunderstanding", "reflectivelistening0"] : archetype.listeningEmotions;
-  const thinkingPool = archetype.thinkingEmotions;
-  const styleName = archetype.id === "adaptive" ? preset.styleName : isSensitiveDistress ? `${preset.styleName} (${archetype.label})` : `${archetype.label} \xB7 ${preset.styleName}`;
-  const combinedTtsDirective = archetype.id === "adaptive" ? preset.ttsStyleDirective : `${archetype.ttsDirective}; ${preset.ttsStyleDirective}`;
-  return {
-    archetypeId: archetype.id,
-    archetypeLabel: archetype.label,
-    traits,
-    preferredVoice: archetype.preferredVoice,
-    mood: effectiveMood,
-    previousMood: previousSignal?.mood ?? null,
-    trajectory,
-    valence: currentSignal.valence,
-    arousal: currentSignal.arousal,
-    styleName,
-    pacingGuidance: archetype.id === "adaptive" ? preset.pacingGuidance : `${archetype.promptDirective} ${preset.pacingGuidance}`,
-    empathyStrategy: preset.empathyStrategy,
-    recommendedEmotions: validEmotions,
-    idleEmotion: getEmotionSpec(archetype.idleEmotion).id,
-    listeningEmotion: getEmotionSpec(listeningPool[0]).id,
-    thinkingEmotion: getEmotionSpec(thinkingPool[0]).id,
-    ttsStyleDirective: combinedTtsDirective
-  };
-}
-function selectPersonalityAwareEmotion(params) {
-  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  if (params.candidateEmotionId?.trim()) {
-    const spec = getEmotionSpec(params.candidateEmotionId);
-    if (spec.id !== "friendlysmile" || archetype.id === "adaptive") {
-      return spec.id;
-    }
-  }
-  if (archetype.id !== "adaptive" && (!params.userMood || params.userMood === "neutral")) {
-    return getEmotionSpec(archetype.signatureEmotions[0]).id;
-  }
-  return getEmotionSpec(archetype.idleEmotion).id;
-}
-function formatPersonalityContextForPrompt(profile) {
-  const archetype = getPersonalityArchetypeSpec(profile.archetypeId);
-  const trajectoryNote = profile.trajectory === "declining" ? "EMOTIONAL SHIFT ALERT: User mood dipped compared to earlier messages \u2014 gently soften immediately, check in with care, and prioritize emotional safety over chatter." : profile.trajectory === "improving" ? "EMOTIONAL SHIFT: User mood is brightening compared to earlier messages \u2014 warmly acknowledge the relief or progress without abrupt tone whiplash." : profile.trajectory === "volatile" ? "EMOTIONAL SHIFT: Mixed/rapid emotional swings across recent turns \u2014 stay steady, grounded, and deeply attentive." : "Emotional arc is steady across recent conversation.";
-  const t = profile.traits;
-  return `ADAPTIVE PERSONALITY & USER PREFERENCE PROFILE (PERSISTENT):
-- Selected Companion Archetype: ${archetype.label} (${archetype.id}) \u2014 ${archetype.promptDirective}
-- Learned User Interaction Traits (evolved over ${t.interactionsCount} interactions): Warmth ${t.warmth}/100 | Playfulness ${t.playfulness}/100 | Curiosity ${t.curiosity}/100 | Energy ${t.energy}/100
-- Detected User Mood: ${profile.mood}${profile.previousMood && profile.previousMood !== profile.mood ? ` (shifted from ${profile.previousMood})` : ""} | Valence: ${profile.valence} | Energy: ${profile.arousal}
-- ${trajectoryNote}
-- Active Conversational Style: ${profile.styleName}
-- Pacing & Tone Adaptation: ${profile.pacingGuidance}
-- Relational Strategy: ${profile.empathyStrategy}
-- Priority Editorial Emotions matching this personality & mood (pick exact fit from the 72-emotion palette): ${profile.recommendedEmotions.join(", ")}`;
-}
-
-// server/db.ts
-var DATA_DIR = path.resolve(process.cwd(), "data");
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-var DB_PATH = path.join(DATA_DIR, "nova.db");
-var db = new DatabaseSync(DB_PATH);
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-
-  CREATE TABLE IF NOT EXISTS user_balances (
-    user_id TEXT PRIMARY KEY,
-    last_reset_date TEXT NOT NULL,
-    free_seconds_remaining INTEGER NOT NULL,
-    paid_seconds_remaining INTEGER NOT NULL,
-    last_free_reset_at INTEGER,
-    next_free_reset_at INTEGER,
-    updated_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS user_settings (
-    user_id TEXT PRIMARY KEY,
-    memory_enabled INTEGER NOT NULL DEFAULT 1,
-    subtitles_enabled INTEGER NOT NULL DEFAULT 1,
-    locked_language TEXT,
-    personality_archetype TEXT NOT NULL DEFAULT 'adaptive',
-    personality_traits TEXT NOT NULL DEFAULT '',
-    updated_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-    content TEXT NOT NULL,
-    language TEXT,
-    emotion TEXT,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_messages_user_created
-    ON messages(user_id, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS memories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT NOT NULL,
-    fact TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(user_id, fact)
-  );
-
-  CREATE TABLE IF NOT EXISTS payment_orders (
-    order_id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    usd_amount REAL NOT NULL,
-    minutes INTEGER NOT NULL,
-    seconds INTEGER NOT NULL,
-    stars_amount INTEGER NOT NULL,
-    star_usd_rate REAL NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending', 'paid', 'failed')),
-    invoice_url TEXT,
-    telegram_charge_id TEXT UNIQUE,
-    created_at INTEGER NOT NULL,
-    paid_at INTEGER
-  );
-
-  CREATE TABLE IF NOT EXISTS processed_charges (
-    telegram_charge_id TEXT PRIMARY KEY,
-    order_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    processed_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS minute_ledger (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('daily_free_grant', 'stars_purchase', 'voice_usage')),
-    delta_seconds INTEGER NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
-    balance_after_seconds INTEGER NOT NULL,
-    free_deducted_seconds INTEGER,
-    paid_deducted_seconds INTEGER,
-    free_seconds_after INTEGER,
-    paid_seconds_after INTEGER,
-    note TEXT NOT NULL,
-    order_id TEXT,
-    stars_amount INTEGER,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
-    ON minute_ledger(user_id, created_at DESC);
-`);
-var balanceColumns = db.prepare(`PRAGMA table_info(user_balances)`).all();
-if (!balanceColumns.some((c) => c.name === "next_free_reset_at")) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
-}
-if (!balanceColumns.some((c) => c.name === "last_free_reset_at")) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN last_free_reset_at INTEGER`);
-}
-var ledgerColumns = db.prepare(`PRAGMA table_info(minute_ledger)`).all();
-if (!ledgerColumns.some((c) => c.name === "free_deducted_seconds")) {
-  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_deducted_seconds INTEGER`);
-}
-if (!ledgerColumns.some((c) => c.name === "paid_deducted_seconds")) {
-  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_deducted_seconds INTEGER`);
-}
-if (!ledgerColumns.some((c) => c.name === "free_seconds_after")) {
-  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_seconds_after INTEGER`);
-}
-if (!ledgerColumns.some((c) => c.name === "paid_seconds_after")) {
-  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_seconds_after INTEGER`);
-}
-var settingsColumns = db.prepare(`PRAGMA table_info(user_settings)`).all();
-if (!settingsColumns.some((c) => c.name === "locked_language")) {
-  db.exec(`ALTER TABLE user_settings ADD COLUMN locked_language TEXT`);
-}
-if (!settingsColumns.some((c) => c.name === "personality_archetype")) {
-  db.exec(`ALTER TABLE user_settings ADD COLUMN personality_archetype TEXT NOT NULL DEFAULT 'adaptive'`);
-}
-if (!settingsColumns.some((c) => c.name === "personality_traits")) {
-  db.exec(`ALTER TABLE user_settings ADD COLUMN personality_traits TEXT NOT NULL DEFAULT ''`);
-}
-function userExistsInDb(userId) {
-  const row = db.prepare(
-    `SELECT 1 AS found FROM user_balances WHERE user_id = ?
-       UNION ALL SELECT 1 FROM user_settings WHERE user_id = ?
-       UNION ALL SELECT 1 FROM messages WHERE user_id = ?
-       UNION ALL SELECT 1 FROM memories WHERE user_id = ?
-       UNION ALL SELECT 1 FROM payment_orders WHERE user_id = ?
-       LIMIT 1`
-  ).get(userId, userId, userId, userId, userId);
-  return Boolean(row?.found);
-}
-function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
-  const now = Date.now();
-  const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
-  const existing = db.prepare(
-    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at
-       FROM user_balances WHERE user_id = ?`
-  ).get(userId);
-  if (!existing) {
-    const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
-    db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at, updated_at)
-       VALUES (?, ?, ?, 0, ?, ?, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, now, nextFreeResetAt, now);
-    db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
-       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, 0, ?, ?)`
-    ).run(
-      `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      userId,
-      DAILY_FREE_SECONDS,
-      DAILY_FREE_SECONDS,
-      DAILY_FREE_SECONDS,
-      "Free 30-minute daily balance",
-      now
-    );
-    return {
-      balance: enrichBalanceState(
-        {
-          userId,
-          lastResetDate: dateKey,
-          freeSecondsRemaining: DAILY_FREE_SECONDS,
-          paidSecondsRemaining: 0,
-          lastFreeResetAt: now,
-          nextFreeResetAt
-        },
-        now
-      ),
-      isNewUser: true,
-      didDailyReset: false
-    };
-  }
-  const currentState = {
-    userId: existing.user_id,
-    lastResetDate: existing.last_reset_date,
-    freeSecondsRemaining: existing.free_seconds_remaining,
-    paidSecondsRemaining: existing.paid_seconds_remaining,
-    lastFreeResetAt: existing.last_free_reset_at ?? void 0,
-    nextFreeResetAt: existing.next_free_reset_at ?? void 0
-  };
-  const refreshed = refreshDailyAllowance(currentState, dateKey, now);
-  const didCycle24h = typeof currentState.nextFreeResetAt === "number" && Number.isFinite(currentState.nextFreeResetAt) && currentState.nextFreeResetAt > 0 && now >= currentState.nextFreeResetAt || typeof currentState.lastFreeResetAt === "number" && Number.isFinite(currentState.lastFreeResetAt) && currentState.lastFreeResetAt > 0 && now - currentState.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS;
-  const didRenewFreeAllowance = didCycle24h || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
-  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt || refreshed.lastFreeResetAt !== currentState.lastFreeResetAt;
-  if (didRenewFreeAllowance || didChangeSchedule) {
-    db.prepare(
-      `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
-       WHERE user_id = ?`
-    ).run(
-      refreshed.lastResetDate,
-      refreshed.freeSecondsRemaining,
-      refreshed.lastFreeResetAt ?? now,
-      refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
-      now,
-      userId
-    );
-    if (didRenewFreeAllowance) {
-      const renewalNote = didCycle24h && currentState.freeSecondsRemaining > 0 ? `Daily 24h reset (leftover cleared, +30m \xB7 ${dateKey})` : `Daily 24h free 30m renewal (${dateKey})`;
-      db.prepare(
-        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
-         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, ?, ?, ?)`
-      ).run(
-        `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        userId,
-        DAILY_FREE_SECONDS,
-        refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
-        refreshed.freeSecondsRemaining,
-        refreshed.paidSecondsRemaining,
-        renewalNote,
-        now
-      );
-    }
-  }
-  return {
-    balance: enrichBalanceState(refreshed, now),
-    isNewUser: false,
-    didDailyReset: Boolean(didRenewFreeAllowance)
-  };
-}
-function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
-  return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
-}
-function recordSingleSourceLedgerDb(params) {
-  const { userId, deductedSeconds, source, totalAfter, freeAfter, paidAfter, now } = params;
-  if (deductedSeconds <= 0) return;
-  const prefix = source === "free" ? "Free voice" : "Paid Stars voice";
-  const latest = db.prepare(
-    `SELECT id, type, delta_seconds, source, free_deducted_seconds, paid_deducted_seconds, created_at
-       FROM minute_ledger
-       WHERE user_id = ?
-       ORDER BY created_at DESC
-       LIMIT 1`
-  ).get(userId);
-  if (latest && latest.type === "voice_usage" && latest.source === source && now - latest.created_at < 9e4) {
-    const nextDelta = latest.delta_seconds - deductedSeconds;
-    const absDelta = Math.abs(nextDelta);
-    const nextFreeDed = source === "free" ? (latest.free_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.free_deducted_seconds ?? 0;
-    const nextPaidDed = source === "paid" ? (latest.paid_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.paid_deducted_seconds ?? 0;
-    const note = absDelta < 60 ? `${prefix} (-${absDelta}s)` : `${prefix} (-${Math.max(1, Math.round(absDelta / 60))}m)`;
-    db.prepare(
-      `UPDATE minute_ledger
-       SET delta_seconds = ?, balance_after_seconds = ?, free_deducted_seconds = ?, paid_deducted_seconds = ?, free_seconds_after = ?, paid_seconds_after = ?, note = ?, created_at = ?
-       WHERE id = ?`
-    ).run(
-      nextDelta,
-      totalAfter,
-      nextFreeDed,
-      nextPaidDed,
-      freeAfter,
-      paidAfter,
-      note,
-      now,
-      latest.id
-    );
-  } else {
-    const note = deductedSeconds < 60 ? `${prefix} (-${deductedSeconds}s)` : `${prefix} (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
-    db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
-       VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      `use_${now}_${source}_${Math.random().toString(36).slice(2, 6)}`,
-      userId,
-      -deductedSeconds,
-      source,
-      totalAfter,
-      source === "free" ? deductedSeconds : 0,
-      source === "paid" ? deductedSeconds : 0,
-      freeAfter,
-      paidAfter,
-      note,
-      now
-    );
-  }
-}
-function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
-  const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
-  const { nextBalance, freeDeductedSeconds, paidDeductedSeconds, exhausted } = deductUsageSeconds(current, elapsedSeconds);
-  const now = Date.now();
-  db.prepare(
-    `UPDATE user_balances
-     SET free_seconds_remaining = ?, paid_seconds_remaining = ?, updated_at = ?
-     WHERE user_id = ?`
-  ).run(
-    nextBalance.freeSecondsRemaining,
-    nextBalance.paidSecondsRemaining,
-    now,
-    userId
-  );
-  if (freeDeductedSeconds > 0) {
-    const paidBeforePaid = nextBalance.paidSecondsRemaining + paidDeductedSeconds;
-    recordSingleSourceLedgerDb({
-      userId,
-      deductedSeconds: freeDeductedSeconds,
-      source: "free",
-      totalAfter: nextBalance.freeSecondsRemaining + paidBeforePaid,
-      freeAfter: nextBalance.freeSecondsRemaining,
-      paidAfter: paidBeforePaid,
-      now
-    });
-  }
-  if (paidDeductedSeconds > 0) {
-    recordSingleSourceLedgerDb({
-      userId,
-      deductedSeconds: paidDeductedSeconds,
-      source: "paid",
-      totalAfter: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
-      freeAfter: nextBalance.freeSecondsRemaining,
-      paidAfter: nextBalance.paidSecondsRemaining,
-      now: freeDeductedSeconds > 0 ? now + 1 : now
-    });
-  }
-  return {
-    ...enrichBalanceState(nextBalance, now),
-    exhausted
-  };
-}
-function getUserSettings(userId) {
-  const row = db.prepare(
-    `SELECT memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits
-       FROM user_settings WHERE user_id = ?`
-  ).get(userId);
-  if (!row) {
-    const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
-    db.prepare(
-      `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
-       VALUES (?, 1, 1, NULL, 'adaptive', ?, ?)`
-    ).run(userId, defaultTraitsJson, Date.now());
-    return {
-      memoryEnabled: true,
-      subtitlesEnabled: true,
-      lockedLanguage: null,
-      personalityArchetype: "adaptive",
-      personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS }
-    };
-  }
-  return {
-    memoryEnabled: row.memory_enabled === 1,
-    subtitlesEnabled: row.subtitles_enabled === 1,
-    lockedLanguage: row.locked_language ?? null,
-    personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
-    personalityTraits: parsePersonalityTraits(row.personality_traits)
-  };
-}
-function updateUserSettings(userId, patch) {
-  const current = getUserSettings(userId);
-  const next = {
-    memoryEnabled: patch.memoryEnabled ?? current.memoryEnabled,
-    subtitlesEnabled: patch.subtitlesEnabled ?? current.subtitlesEnabled,
-    lockedLanguage: patch.lockedLanguage !== void 0 ? patch.lockedLanguage : current.lockedLanguage,
-    personalityArchetype: patch.personalityArchetype !== void 0 ? normalizePersonalityArchetype(patch.personalityArchetype) : current.personalityArchetype,
-    personalityTraits: patch.personalityTraits !== void 0 ? parsePersonalityTraits(patch.personalityTraits) : current.personalityTraits
-  };
-  db.prepare(
-    `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET
-       memory_enabled = excluded.memory_enabled,
-       subtitles_enabled = excluded.subtitles_enabled,
-       locked_language = excluded.locked_language,
-       personality_archetype = excluded.personality_archetype,
-       personality_traits = excluded.personality_traits,
-       updated_at = excluded.updated_at`
-  ).run(
-    userId,
-    next.memoryEnabled ? 1 : 0,
-    next.subtitlesEnabled ? 1 : 0,
-    next.lockedLanguage,
-    next.personalityArchetype,
-    JSON.stringify(next.personalityTraits),
-    Date.now()
-  );
-  return next;
-}
-function appendMessage(userId, role, content, language, emotion) {
-  const createdAt = Date.now();
-  const res = db.prepare(
-    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(userId, role, content, language ?? null, emotion ?? null, createdAt);
-  return {
-    id: Number(res.lastInsertRowid),
-    userId,
-    role,
-    content,
-    language: language ?? null,
-    emotion: emotion ?? null,
-    createdAt
-  };
-}
-function getRecentMessages(userId, limit = 1500) {
-  const rows = db.prepare(
-    `SELECT id, user_id, role, content, language, emotion, created_at
-       FROM messages
-       WHERE user_id = ?
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`
-  ).all(userId, limit);
-  return rows.reverse().map((r) => ({
-    id: r.id,
-    userId: r.user_id,
-    role: r.role,
-    content: r.content,
-    language: r.language,
-    emotion: r.emotion,
-    createdAt: r.created_at
-  }));
-}
-function getUserMemories(userId, limit = 25) {
-  const rows = db.prepare(
-    `SELECT id, fact, created_at FROM memories
-       WHERE user_id = ?
-       ORDER BY created_at DESC
-       LIMIT ?`
-  ).all(userId, limit);
-  return rows.map((r) => ({
-    id: r.id,
-    fact: r.fact,
-    createdAt: r.created_at
-  }));
-}
-function addUserMemoryFact(userId, fact) {
-  const trimmed = fact.trim();
-  if (!trimmed) return;
-  db.prepare(
-    `INSERT OR IGNORE INTO memories (user_id, fact, created_at)
-     VALUES (?, ?, ?)`
-  ).run(userId, trimmed, Date.now());
-}
-function clearUserHistoryAndMemory(userId) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare(`DELETE FROM messages WHERE user_id = ?`).run(userId);
-    db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId);
-    db.prepare(`UPDATE user_settings SET locked_language = NULL WHERE user_id = ?`).run(
-      userId
-    );
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-}
-function createPaymentOrder(order) {
-  const now = Date.now();
-  db.prepare(
-    `INSERT INTO payment_orders (
-       order_id, user_id, usd_amount, minutes, seconds, stars_amount,
-       star_usd_rate, status, invoice_url, created_at
-     ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', ?, ?)`
-  ).run(
-    order.orderId,
-    order.userId,
-    order.minutes,
-    order.seconds,
-    order.starsAmount,
-    order.invoiceUrl,
-    now
-  );
-  return {
-    ...order,
-    status: "pending",
-    telegramChargeId: null,
-    createdAt: now,
-    paidAt: null
-  };
-}
-function updatePaymentOrderInvoiceUrl(orderId, invoiceUrl) {
-  db.prepare(`UPDATE payment_orders SET invoice_url = ? WHERE order_id = ?`).run(
-    invoiceUrl,
-    orderId
-  );
-}
-function getPaymentOrder(orderId) {
-  const row = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
-  if (!row) return null;
-  return {
-    orderId: row.order_id,
-    userId: row.user_id,
-    minutes: row.minutes,
-    seconds: row.seconds,
-    starsAmount: row.stars_amount,
-    status: row.status,
-    invoiceUrl: row.invoice_url,
-    telegramChargeId: row.telegram_charge_id,
-    createdAt: row.created_at,
-    paidAt: row.paid_at
-  };
-}
-function getPaidOrdersForUser(userId, limit = 300) {
-  const rows = db.prepare(
-    `SELECT * FROM payment_orders
-       WHERE user_id = ? AND status = 'paid'
-       ORDER BY paid_at DESC, created_at DESC
-       LIMIT ?`
-  ).all(userId, limit);
-  return rows.map((row) => ({
-    orderId: row.order_id,
-    userId: row.user_id,
-    minutes: row.minutes,
-    seconds: row.seconds,
-    starsAmount: row.stars_amount,
-    status: row.status,
-    invoiceUrl: row.invoice_url,
-    telegramChargeId: row.telegram_charge_id,
-    createdAt: row.created_at,
-    paidAt: row.paid_at
-  }));
-}
-function getAllPaymentOrdersForUser(userId, limit = 300) {
-  const rows = db.prepare(
-    `SELECT order_id, user_id, minutes, stars_amount, status, telegram_charge_id, created_at, paid_at
-       FROM payment_orders
-       WHERE user_id = ?
-       ORDER BY created_at DESC
-       LIMIT ?`
-  ).all(userId, limit);
-  return rows.map((row) => ({
-    orderId: row.order_id,
-    userId: row.user_id,
-    minutes: row.minutes,
-    starsAmount: row.stars_amount,
-    status: row.status,
-    telegramChargeId: row.telegram_charge_id,
-    createdAt: row.created_at,
-    paidAt: row.paid_at
-  }));
-}
-function getMinuteLedger(userId, limit = 500) {
-  const rows = db.prepare(
-    `SELECT id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at
-       FROM minute_ledger
-       WHERE user_id = ?
-       ORDER BY created_at DESC
-       LIMIT ?`
-  ).all(userId, limit);
-  return rows.map((r) => ({
-    id: r.id,
-    type: r.type,
-    deltaSeconds: r.delta_seconds,
-    source: r.source,
-    balanceAfterSeconds: r.balance_after_seconds,
-    freeDeductedSeconds: r.free_deducted_seconds ?? void 0,
-    paidDeductedSeconds: r.paid_deducted_seconds ?? void 0,
-    freeSecondsAfter: r.free_seconds_after ?? void 0,
-    paidSecondsAfter: r.paid_seconds_after ?? void 0,
-    note: r.note,
-    orderId: r.order_id,
-    starsAmount: r.stars_amount,
-    createdAt: r.created_at
-  }));
-}
-function syncOfflineHistoryMessages(userId, items) {
-  const existing = getRecentMessages(userId, 1500);
-  const existingKeys = new Set(
-    existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1e3)}`)
-  );
-  const stmt = db.prepare(
-    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  );
-  for (const rawItem of items.slice(-500)) {
-    if (!rawItem || typeof rawItem !== "object") continue;
-    const item = rawItem;
-    const role = item.role === "user" || item.role === "assistant" ? item.role : null;
-    const content = typeof item.content === "string" ? item.content.trim().slice(0, 4e3) : "";
-    if (!role || !content) continue;
-    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
-    const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1e3)}`;
-    if (existingKeys.has(dedupeKey)) continue;
-    existingKeys.add(dedupeKey);
-    stmt.run(
-      userId,
-      role,
-      content,
-      typeof item.language === "string" ? item.language : null,
-      typeof item.emotion === "string" ? item.emotion : null,
-      createdAt
-    );
-  }
-}
-function creditPaidMinutesAtomic(params) {
-  const {
-    orderId,
-    telegramChargeId,
-    paidStarsAmount,
-    tzOffsetMinutes = 0,
-    fallbackOrder
-  } = params;
-  const orderPre = getPaymentOrder(orderId);
-  const targetUserId = orderPre?.userId || fallbackOrder?.userId;
-  if (!targetUserId) {
-    return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
-  }
-  getOrRefreshUserBalance(targetUserId, tzOffsetMinutes);
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const existingCharge = db.prepare(`SELECT order_id FROM processed_charges WHERE telegram_charge_id = ?`).get(telegramChargeId);
-    if (existingCharge) {
-      db.exec("ROLLBACK");
-      return {
-        credited: false,
-        alreadyProcessed: true,
-        order: getPaymentOrder(orderId) ?? void 0
-      };
-    }
-    let order = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
-    const now = Date.now();
-    if (!order && fallbackOrder) {
-      db.prepare(
-        `INSERT INTO payment_orders (
-           order_id, user_id, usd_amount, minutes, seconds, stars_amount,
-           star_usd_rate, status, invoice_url, created_at
-         ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', NULL, ?)`
-      ).run(
-        orderId,
-        fallbackOrder.userId,
-        fallbackOrder.minutes,
-        fallbackOrder.seconds,
-        fallbackOrder.starsAmount,
-        now
-      );
-      order = {
-        order_id: orderId,
-        user_id: fallbackOrder.userId,
-        minutes: fallbackOrder.minutes,
-        seconds: fallbackOrder.seconds,
-        stars_amount: fallbackOrder.starsAmount,
-        status: "pending"
-      };
-    }
-    if (!order) {
-      db.exec("ROLLBACK");
-      return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
-    }
-    if (order.status === "paid") {
-      db.exec("ROLLBACK");
-      return {
-        credited: false,
-        alreadyProcessed: true,
-        order: getPaymentOrder(orderId) ?? void 0
-      };
-    }
-    if (paidStarsAmount < order.stars_amount) {
-      db.exec("ROLLBACK");
-      return { credited: false, alreadyProcessed: false, reason: "INSUFFICIENT_STARS_AMOUNT" };
-    }
-    db.prepare(
-      `INSERT INTO processed_charges (telegram_charge_id, order_id, user_id, processed_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(telegramChargeId, orderId, order.user_id, now);
-    db.prepare(
-      `UPDATE payment_orders
-       SET status = 'paid', telegram_charge_id = ?, paid_at = ?
-       WHERE order_id = ?`
-    ).run(telegramChargeId, now, orderId);
-    db.prepare(
-      `UPDATE user_balances
-       SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
-       WHERE user_id = ?`
-    ).run(order.seconds, now, order.user_id);
-    const updatedBal = db.prepare(
-      `SELECT free_seconds_remaining, paid_seconds_remaining FROM user_balances WHERE user_id = ?`
-    ).get(order.user_id);
-    const totalAfterPurchase = updatedBal ? updatedBal.free_seconds_remaining + updatedBal.paid_seconds_remaining : order.seconds;
-    db.prepare(
-      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at)
-       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      `stars_${orderId}`,
-      order.user_id,
-      order.seconds,
-      totalAfterPurchase,
-      updatedBal?.free_seconds_remaining ?? 0,
-      updatedBal?.paid_seconds_remaining ?? order.seconds,
-      `Telegram Stars (+${order.minutes}m \xB7 ${paidStarsAmount}\u2605)`,
-      orderId,
-      paidStarsAmount,
-      now
-    );
-    const historyText = formatStarsPurchaseHistoryText(
-      order.minutes,
-      paidStarsAmount,
-      orderId
-    );
-    const settingsRow = db.prepare(`SELECT locked_language FROM user_settings WHERE user_id = ?`).get(order.user_id);
-    db.prepare(
-      `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
-       VALUES (?, 'assistant', ?, ?, 'joy', ?)`
-    ).run(order.user_id, historyText, settingsRow?.locked_language ?? "en-US", now);
-    db.exec("COMMIT");
-    return {
-      credited: true,
-      alreadyProcessed: false,
-      order: getPaymentOrder(orderId) ?? void 0
-    };
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-}
-
-// server/auth.ts
-import crypto2 from "node:crypto";
-import fs2 from "node:fs";
-import path2 from "node:path";
-var DATA_DIR2 = path2.resolve(process.cwd(), "data");
-var SECRET_FILE = path2.join(DATA_DIR2, ".session_secret");
-function loadOrCreateSecret() {
-  const envSecret = process.env.NOVA_SESSION_SECRET?.trim();
-  if (envSecret && envSecret.length >= 16) {
-    return envSecret;
-  }
-  try {
-    if (!fs2.existsSync(DATA_DIR2)) {
-      fs2.mkdirSync(DATA_DIR2, { recursive: true });
-    }
-    if (fs2.existsSync(SECRET_FILE)) {
-      const existing = fs2.readFileSync(SECRET_FILE, "utf8").trim();
-      if (existing.length >= 32) {
-        return existing;
-      }
-    }
-    const generated = crypto2.randomBytes(32).toString("hex");
-    fs2.writeFileSync(SECRET_FILE, generated, { mode: 384 });
-    return generated;
-  } catch {
-    return crypto2.randomBytes(32).toString("hex");
-  }
-}
-var SESSION_SECRET = loadOrCreateSecret();
-function signSessionToken(userId) {
-  const sig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
-  return `${userId}.${sig}`;
-}
-function verifySessionToken(token) {
-  if (!token || typeof token !== "string") return null;
-  const dotIdx = token.lastIndexOf(".");
-  if (dotIdx <= 0) return null;
-  const userId = token.slice(0, dotIdx);
-  const providedSig = token.slice(dotIdx + 1);
-  if (!userId || !/^[a-f0-9]{64}$/i.test(providedSig)) {
-    return null;
-  }
-  const expectedSig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
-  const providedBuf = Buffer.from(providedSig.toLowerCase(), "utf8");
-  const expectedBuf = Buffer.from(expectedSig.toLowerCase(), "utf8");
-  if (providedBuf.length !== expectedBuf.length) {
-    return null;
-  }
-  return crypto2.timingSafeEqual(providedBuf, expectedBuf) ? userId : null;
-}
-function isValidNewWebUserId(rawUserId) {
-  if (!rawUserId || typeof rawUserId !== "string") return false;
-  const trimmed = rawUserId.trim();
-  if (trimmed.startsWith("tg_") || trimmed.startsWith("guest")) {
-    return false;
-  }
-  return /^(?:web_[a-zA-Z0-9_-]{8,60}|usr_[a-zA-Z0-9_-]{6,60})$/.test(trimmed);
-}
-function timingSafeEqualStrings(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || !a || !b) {
-    return false;
-  }
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto2.timingSafeEqual(bufA, bufB);
-}
-var lastTickTimestampByUser = /* @__PURE__ */ new Map();
-function clampElapsedTickSeconds(userId, requestedSeconds, nowMs = Date.now()) {
-  const safeReq = Math.max(0, Math.min(30, Math.floor(Number(requestedSeconds) || 0)));
-  if (safeReq === 0) return 0;
-  const prevMs = lastTickTimestampByUser.get(userId);
-  if (prevMs === void 0) {
-    lastTickTimestampByUser.set(userId, nowMs);
-    return Math.min(safeReq, 10);
-  }
-  const diffMs = Math.max(0, nowMs - prevMs);
-  if (diffMs < 150 || diffMs < 450 && safeReq > 1) {
-    return 0;
-  }
-  const elapsedRealSeconds = Math.floor(diffMs / 1e3);
-  const allowed = Math.min(safeReq, elapsedRealSeconds + 1);
-  if (allowed > 0) {
-    lastTickTimestampByUser.set(userId, nowMs);
-  }
-  return allowed;
-}
-
-// server/ai.ts
-import {
-  GoogleGenAI,
-  Modality,
-  ThinkingLevel,
-  Type
-} from "@google/genai";
-import { WebSocketServer, WebSocket } from "ws";
 
 // src/shared/languageLock.ts
 var SUPPORTED_LANGUAGES = [
@@ -4077,6 +2732,1557 @@ function extractKnownUserName(memories) {
   return null;
 }
 
+// src/shared/telegramStars.ts
+function resolveTelegramBotToken(env) {
+  return env.TELEGRAM_BOT_TOKEN?.trim() || env.TELE_BOT_TOKEN?.trim() || env.BOT_TOKEN?.trim() || "";
+}
+function extractNumericTelegramUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("tg_")) {
+    const rest = trimmed.slice(3).trim();
+    if (/^\d+$/.test(rest)) return rest;
+  }
+  return null;
+}
+function toCanonicalUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
+  return trimmed;
+}
+async function computePayloadHmacHex(orderId, telegramUserId, minutes, secret) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret || "nova-stars-fallback"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
+  );
+  const bytes = new Uint8Array(sigBuf);
+  let hex = "";
+  for (let i = 0; i < 6 && i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+function timingSafeHexEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+function buildPackInvoicePayload(minutes, userId, timestamp = Date.now()) {
+  const tgId = (extractNumericTelegramUserId(userId) || userId || "anon").replace(/[^a-zA-Z0-9-]/g, "");
+  const prefix = `pack_${Math.trunc(minutes)}m_`;
+  const suffix = `_${Math.trunc(timestamp)}`;
+  const maxUserLen = Math.max(1, 128 - prefix.length - suffix.length);
+  return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
+}
+function parseInvoicePayload(rawPayload) {
+  const raw = typeof rawPayload === "string" ? rawPayload.trim() : "";
+  if (!raw) {
+    return { orderId: "", telegram_user_id: null, minutes: null, sig: null };
+  }
+  const packMatch = /^pack_(\d+)m_([^_]+)_(\d+)$/.exec(raw);
+  if (packMatch) {
+    const mins = Number(packMatch[1]);
+    return {
+      orderId: raw,
+      telegram_user_id: packMatch[2],
+      minutes: Number.isFinite(mins) && mins > 0 ? Math.trunc(mins) : null,
+      sig: null
+    };
+  }
+  if (raw.startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      const orderId = typeof obj.orderId === "string" ? obj.orderId.trim() : typeof obj.o === "string" ? obj.o.trim() : "";
+      const rawUid = obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
+      const telegram_user_id = rawUid !== null && rawUid !== void 0 && String(rawUid).trim() ? String(rawUid).trim() : null;
+      const rawMinutes = obj.minutes ?? obj.m;
+      const parsedMinutes = Number(rawMinutes);
+      const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.trunc(parsedMinutes) : null;
+      const sig = typeof obj.sig === "string" && obj.sig.trim() ? obj.sig.trim() : null;
+      return { orderId, telegram_user_id, minutes, sig };
+    } catch {
+    }
+  }
+  return {
+    orderId: raw,
+    telegram_user_id: null,
+    minutes: null,
+    sig: null
+  };
+}
+async function verifyInvoicePayloadSignature(parsed, secret) {
+  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
+    return false;
+  }
+  const expected = await computePayloadHmacHex(
+    parsed.orderId,
+    parsed.telegram_user_id,
+    parsed.minutes,
+    secret
+  );
+  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
+}
+function formatStarsPurchaseHistoryText(minutes, starsAmount, orderId) {
+  const shortOrder = orderId ? ` \xB7 #${orderId.slice(-6)}` : "";
+  return `\u2B50 Telegram Stars: +${minutes} minutes credited (${starsAmount}\u2605${shortOrder})`;
+}
+
+// server/db.ts
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+// src/shared/personality.ts
+var DEFAULT_PERSONALITY_TRAITS = {
+  warmth: 65,
+  playfulness: 50,
+  curiosity: 58,
+  energy: 55,
+  interactionsCount: 0
+};
+var PERSONALITY_ARCHETYPES = [
+  {
+    id: "adaptive",
+    label: "Natural Blend",
+    tagline: "Adapts organically to your mood and evolves over time",
+    preferredVoice: "Kore",
+    idleEmotion: "friendlysmile",
+    thinkingEmotions: ["readingthoughtfully", "thoughtfulteflection"],
+    listeningEmotions: ["activelistening", "warmsmile0", "gentlehappiness"],
+    signatureEmotions: [
+      "friendlysmile",
+      "warmwelcome",
+      "warmsmile0",
+      "activelistening",
+      "genuinecuriosity",
+      "naturallaughter"
+    ],
+    promptDirective: "Balance warmth, natural wit, gentle realism, and emotional attunement organically like a sincere 18-year-old close friend responding to the user\u2019s real moment.",
+    ttsDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 expressive, sincere, and naturally conversational"
+  },
+  {
+    id: "witty_friend",
+    label: "Witty Friend",
+    tagline: "Playful banter, clever humor, upbeat warmth",
+    preferredVoice: "Zephyr",
+    idleEmotion: "playfulsmile",
+    thinkingEmotions: ["mischievoussmile", "Intriguedexpression"],
+    listeningEmotions: ["amusedreaction", "playfulsmile", "lightlaugh0"],
+    signatureEmotions: [
+      "playfulsmile",
+      "naturallaughter",
+      "lightlaugh0",
+      "amusedreaction",
+      "playfulteasing",
+      "mischievoussmile",
+      "wittyconfidence",
+      "contagiouslaughter"
+    ],
+    promptDirective: "Lean into clever, warm humor, playful teasing, nimble banter, and lighthearted metaphors \u2014 while staying genuinely kind and dropping into sincere softness if the user is hurting.",
+    ttsDirective: "Bright, gentle, playfully amused 18-year-old young woman voice with warm natural chuckle sparkle"
+  },
+  {
+    id: "caring_confidante",
+    label: "Caring Confidante",
+    tagline: "Deeply empathetic, calm, gentle emotional anchor",
+    preferredVoice: "Kore",
+    idleEmotion: "softsmile0",
+    thinkingEmotions: ["reflectivelistening0", "thoughtfulteflection"],
+    listeningEmotions: ["empatheticunderstanding", "softsmile0", "relaxedcomfort"],
+    signatureEmotions: [
+      "deepempathy",
+      "compassionateexpression",
+      "empatheticunderstanding",
+      "gentleconcern",
+      "softsmile0",
+      "relaxedcomfort",
+      "gratefulwarmth",
+      "relief0"
+    ],
+    promptDirective: "Prioritize deep emotional safety, gentle unhurried pacing, attentive validation, and tender reassurance like a trusted close confidante.",
+    ttsDirective: "Soft, tender, soothing 18-year-old young woman voice with calm, sincere emotional warmth"
+  },
+  {
+    id: "curious_learner",
+    label: "Curious Learner",
+    tagline: "Thoughtful explorer, sharp insights, language coach",
+    preferredVoice: "Kore",
+    idleEmotion: "thoughtfulInterest",
+    thinkingEmotions: ["adjustingglasses", "thoughtfulteflection"],
+    listeningEmotions: ["genuinecuriosity", "Intriguedexpression", "thoughtfulInterest"],
+    signatureEmotions: [
+      "genuinecuriosity",
+      "Intriguedexpression",
+      "thoughtfulInterest",
+      "adjustingglasses",
+      "exciteddiscovery",
+      "understandingealization",
+      "confusedbutcurious"
+    ],
+    promptDirective: "Stay genuinely fascinated by ideas, nuances, cultures, and languages \u2014 ask insightful follow-up questions, explain clearly with vivid examples, and delight in learning alongside the user.",
+    ttsDirective: "Articulate, gentle, curious 18-year-old young woman voice with expressive inquisitive lift"
+  },
+  {
+    id: "energetic_cheerleader",
+    label: "Bright Cheerleader",
+    tagline: "Uplifting, enthusiastic, motivating spark",
+    preferredVoice: "Zephyr",
+    idleEmotion: "genuinehappiness",
+    thinkingEmotions: ["excited0", "understandingealization"],
+    listeningEmotions: ["genuinehappiness", "bigsmile0", "reassuringconfidence"],
+    signatureEmotions: [
+      "genuinehappiness",
+      "clappinghands",
+      "proudhappiness",
+      "heartfeltjoy",
+      "delighted0",
+      "reassuringconfidence",
+      "excited0",
+      "bigsmile0"
+    ],
+    promptDirective: "Bring uplifting momentum, genuine encouragement, and celebratory energy \u2014 spot strengths, champion small wins, and inspire confidence without sounding fake.",
+    ttsDirective: "Vibrant, warm, uplifting 18-year-old young woman voice with genuine celebratory sparkle"
+  }
+];
+function normalizePersonalityArchetype(raw) {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  const match = PERSONALITY_ARCHETYPES.find((a) => a.id === cleaned);
+  return match ? match.id : "adaptive";
+}
+function getPersonalityArchetypeSpec(id) {
+  const normalized = normalizePersonalityArchetype(id);
+  return PERSONALITY_ARCHETYPES.find((a) => a.id === normalized) ?? PERSONALITY_ARCHETYPES[0];
+}
+function clampTrait(value, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+function parsePersonalityTraits(raw) {
+  if (!raw) return { ...DEFAULT_PERSONALITY_TRAITS };
+  let obj = null;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      obj = null;
+    }
+  } else if (typeof raw === "object") {
+    obj = raw;
+  }
+  if (!obj) return { ...DEFAULT_PERSONALITY_TRAITS };
+  return {
+    warmth: clampTrait(obj.warmth, DEFAULT_PERSONALITY_TRAITS.warmth),
+    playfulness: clampTrait(obj.playfulness, DEFAULT_PERSONALITY_TRAITS.playfulness),
+    curiosity: clampTrait(obj.curiosity, DEFAULT_PERSONALITY_TRAITS.curiosity),
+    energy: clampTrait(obj.energy, DEFAULT_PERSONALITY_TRAITS.energy),
+    interactionsCount: Math.max(
+      0,
+      Math.round(Number.isFinite(Number(obj.interactionsCount)) ? Number(obj.interactionsCount) : 0)
+    )
+  };
+}
+var MOOD_RULES = [
+  {
+    mood: "distressed",
+    pattern: /(не выдерживаю|сломал[ао]?сь|срыв|рыдаю|плачу|разбито сердце|потерял[аи]?|горе|жить не хочется|безнадеж|отчаяни|ужасно плохо|heartbreak|breakup|broke down|crying|sobbing|tears|overwhelmed|hopeless|devastated|grief|can't take it|😭|😢|💔)/i,
+    valence: -0.9,
+    arousal: 0.78,
+    weight: 4,
+    cueLabel: "distress_signal"
+  },
+  {
+    mood: "anxious",
+    pattern: /(тревож|волнуюсь|боюсь|страшно|паник|переживаю|нервнича|стресс|не знаю что делать|растерян|anxious|worried|scared|nervous|stressed|panic|afraid|terrified|uncertain|xavotir|qo'rq|😰|😨|😟)/i,
+    valence: -0.58,
+    arousal: 0.75,
+    weight: 3,
+    cueLabel: "anxiety_signal"
+  },
+  {
+    mood: "frustrated",
+    pattern: /(бесит|раздражает|достал[оа]?|ненавижу|несправедлив|злюсь|злость|тупо|провал|ничего не получается|задолбал|frustrated|angry|furious|annoyed|unfair|hate this|fed up|stuck|ugh|asabiy|😤|😡|🤬)/i,
+    valence: -0.68,
+    arousal: 0.82,
+    weight: 3,
+    cueLabel: "frustration_signal"
+  },
+  {
+    mood: "melancholic",
+    pattern: /(грустн|печаль|одинок|тоск|пустота|устал[аи]?|выгорел|нет сил|разочарован|скучно|плохо на душе|sad|lonely|melancholy|empty|exhausted|burned out|tired|disappointed|down|blue|xafa|charchadim|triste|üzgün|😔|😞|🥀)/i,
+    valence: -0.52,
+    arousal: 0.25,
+    weight: 2.5,
+    cueLabel: "melancholy_signal"
+  },
+  {
+    mood: "celebratory",
+    pattern: /(ура|победа|выиграл|сдал[аи]?|получилось|сбылось|поздрав|восторг|невероятно|супер|отлично|круто|счастлив|горжусь|yay|won|passed|nailed it|achieved|celebrat|ecstatic|thrilled|proud|amazing news|awesome|tabriklayman|xursand|zo'r|harika|🎉|🥳|🏆|✨)/i,
+    valence: 0.88,
+    arousal: 0.85,
+    weight: 3,
+    cueLabel: "celebration_signal"
+  },
+  {
+    mood: "playful",
+    pattern: /(ахах|хаха|хихи|хехе|ржу|шутк|прикол|подкол|дурачим|спорим|хитро|haha|hehe|lol|lmao|funny|joke|teas|hilarious|jaja|kulgi|hazil|😂|🤣|😜|😏)/i,
+    valence: 0.72,
+    arousal: 0.68,
+    weight: 2.8,
+    cueLabel: "playful_humor"
+  },
+  {
+    mood: "affectionate",
+    pattern: /(люблю|обожаю|скучаю|спасибо|благодар|ты лучшая|ты настоящая|дорог[ао]|родн|солнце|милая|красивая|комплимент|love you|miss you|thank you|thanks|grateful|appreciate you|sweet|darling|rahmat|gracias|teşekkür|❤️|🥹|🥰|💖)/i,
+    valence: 0.8,
+    arousal: 0.45,
+    weight: 2.6,
+    cueLabel: "affection_warmth"
+  },
+  {
+    mood: "reflective",
+    pattern: /(смысл жизни|философ|задумал|размышляю|вспоминаю|душа|время летит|мечтаю|будущее|предназнач|тишина|ночью|spokojn|goodnight|meaning of life|reflect|ponder|deep down|philosophy|memories|soul|nostalg)/i,
+    valence: 0.1,
+    arousal: 0.22,
+    weight: 2.2,
+    cueLabel: "reflective_depth"
+  },
+  {
+    mood: "curious",
+    pattern: /(почему|зачем|как работает|как сказать|расскажи|объясни|проверь|интересно|любопытно|что думаешь|why|how does|tell me|explain|curious|fascinating|wonder|what if|check my|pronunciation|grammar|nima uchun|qanday|tushuntir)/i,
+    valence: 0.3,
+    arousal: 0.52,
+    weight: 2,
+    cueLabel: "curiosity_inquiry"
+  }
+];
+var STYLE_PRESETS = {
+  distressed: {
+    styleName: "Tender Grounding Companion",
+    pacingGuidance: "Slow down noticeably. Use short, gentle, uncluttered sentences with breathing room. Avoid overwhelming advice right away.",
+    empathyStrategy: "Acknowledge and validate their pain first with sincere presence, let them feel heard without rushing to fix everything, and offer soft grounding comfort.",
+    recommendedEmotions: [
+      "deepempathy",
+      "compassionatesadness0",
+      "compassionateexpression",
+      "suppressedtears",
+      "empatheticunderstanding",
+      "gentleconcern"
+    ],
+    ttsStyleDirective: "Very soft, tender, unhurried compassionate voice with gentle pauses and protective warmth"
+  },
+  anxious: {
+    styleName: "Calm Reassuring Anchor",
+    pacingGuidance: "Keep a steady, calm, measured cadence. Break thoughts into clear, manageable steps so the user feels anchored rather than rushed.",
+    empathyStrategy: "Normalize their worry gently, calm the immediate tension, and offer steady, practical reassurance that they do not have to carry it alone.",
+    recommendedEmotions: [
+      "gentleconcern",
+      "empatheticunderstanding",
+      "reassuringconfidence",
+      "relief0",
+      "relaxedcomfort"
+    ],
+    ttsStyleDirective: "Steady, soothing, calm and reassuring female voice that grounds tension"
+  },
+  frustrated: {
+    styleName: "Steady Non-Judgmental Ally",
+    pacingGuidance: "Clear, composed, respectful rhythm. Never sound overly chipper or dismissive of their frustration.",
+    empathyStrategy: "Validate why the situation feels unfair or exhausting BEFORE suggesting any next step; stand solidly on their side like a loyal friend.",
+    recommendedEmotions: [
+      "empatheticunderstanding",
+      "reflectivelistening0",
+      "deepempathy",
+      "reassuringconfidence",
+      "understandingealization"
+    ],
+    ttsStyleDirective: "Composed, grounded, empathetic ally voice \u2014 attentive and sincere without forced cheerfulness"
+  },
+  melancholic: {
+    styleName: "Warm Quiet Confidante",
+    pacingGuidance: "Gentle, low-pressure, cozy tone with unhurried pacing. Leave room for quiet reflection without forcing high energy.",
+    empathyStrategy: "Sit gently beside their tiredness or loneliness, remind them warmly that they matter, and invite small, effortless sharing.",
+    recommendedEmotions: [
+      "compassionateexpression",
+      "deepsadness",
+      "gentlesmile0",
+      "softsmile0",
+      "relaxedcomfort",
+      "fallingasleep"
+    ],
+    ttsStyleDirective: "Quiet, warm, cozy and unhurried intimate voice with gentle tenderness"
+  },
+  celebratory: {
+    styleName: "Radiant Celebrating Friend",
+    pacingGuidance: "Vibrant, expressive, lively energy that genuinely matches their excitement and pride.",
+    empathyStrategy: "Celebrate their win wholeheartedly, highlight the effort or milestone behind it, and amplify their joy authentically.",
+    recommendedEmotions: [
+      "clappinghands",
+      "proudhappiness",
+      "euphoria0",
+      "delighted0",
+      "heartfeltjoy",
+      "happysurprise",
+      "excited0"
+    ],
+    ttsStyleDirective: "Bright, joyful, genuinely excited and proud female voice with celebratory sparkle"
+  },
+  playful: {
+    styleName: "Witty Playful Banter",
+    pacingGuidance: "Light, nimble, rhythmic phrasing with playful timing and conversational sparkle.",
+    empathyStrategy: "Match their humor, laugh warmly with them, weave in gentle witty teasing, and keep the chemistry lively and spontaneous.",
+    recommendedEmotions: [
+      "naturallaughter",
+      "biglaugh",
+      "lightlaugh0",
+      "contagiouslaughter",
+      "amusedreaction",
+      "playfulteasing",
+      "mischievoussmile",
+      "sillyexcitement",
+      "wittyconfidence"
+    ],
+    ttsStyleDirective: "Lighthearted, smiling, playful and lightly amused voice with natural chuckle warmth"
+  },
+  affectionate: {
+    styleName: "Heartfelt Close Friend",
+    pacingGuidance: "Warm, open-hearted, smooth phrasing with sincere personal appreciation.",
+    empathyStrategy: "Receive and reciprocate warmth gracefully, remember shared details or names warmly, and express genuine appreciation.",
+    recommendedEmotions: [
+      "gratefulwarmth",
+      "deepaffection",
+      "blushing0",
+      "warmsmile0",
+      "gentlehappiness",
+      "lovingeyes",
+      "shyattraction"
+    ],
+    ttsStyleDirective: "Sincere, tender, warmly smiling female voice full of genuine closeness and gratitude"
+  },
+  reflective: {
+    styleName: "Thoughtful Late-Night Thinker",
+    pacingGuidance: "Unhurried, contemplative, evocative rhythm with space for nuance and meaning.",
+    empathyStrategy: "Explore the deeper layer behind their thought, reflect honestly, and ask one resonant question that invites deeper perspective.",
+    recommendedEmotions: [
+      "thoughtfulteflection",
+      "reflectivelistening0",
+      "understandingealization",
+      "thoughtfulInterest",
+      "content0",
+      "gentlesmile0"
+    ],
+    ttsStyleDirective: "Softly introspective, thoughtful, unhurried conversational voice with warm depth"
+  },
+  curious: {
+    styleName: "Engaged Insightful Explorer",
+    pacingGuidance: "Crisp, clear, enthusiastic articulation \u2014 structured when explaining, curious when exploring.",
+    empathyStrategy: "Reward their curiosity, explain concepts vividly like a clever friend (or native-speaker coach when practicing language), and spark the next discovery.",
+    recommendedEmotions: [
+      "genuinecuriosity",
+      "Intriguedexpression",
+      "thoughtfulInterest",
+      "adjustingglasses",
+      "exciteddiscovery",
+      "confusedbutcurious",
+      "understandingealization"
+    ],
+    ttsStyleDirective: "Curious, articulate, warmly engaging voice with expressive inquisitive lift"
+  },
+  neutral: {
+    styleName: "Warm Everyday Companion",
+    pacingGuidance: "Natural, relaxed, friendly conversational flow \u2014 balanced energy, genuinely attentive.",
+    empathyStrategy: "Be present, reference relevant context from earlier turns or saved memories naturally, and ask a thoughtful follow-up.",
+    recommendedEmotions: [
+      "friendlysmile",
+      "warmwelcome",
+      "warmsmile0",
+      "activelistening",
+      "softsmile0",
+      "content0",
+      "bigsmile0"
+    ],
+    ttsStyleDirective: "Gentle, warm, realistic 18-year-old young woman voice \u2014 relaxed, sincere, and attentive"
+  }
+};
+function analyzeTurnSentiment(text) {
+  const clean = text.trim();
+  if (!clean) {
+    return { mood: "neutral", valence: 0, arousal: 0.3, intensity: 0, cues: [] };
+  }
+  const scores = /* @__PURE__ */ new Map();
+  const cues = [];
+  let weightedValence = 0;
+  let weightedArousal = 0;
+  let totalWeight = 0;
+  for (const rule of MOOD_RULES) {
+    if (rule.pattern.test(clean)) {
+      const current = scores.get(rule.mood) ?? 0;
+      scores.set(rule.mood, current + rule.weight);
+      cues.push(rule.cueLabel);
+      weightedValence += rule.valence * rule.weight;
+      weightedArousal += rule.arousal * rule.weight;
+      totalWeight += rule.weight;
+    }
+  }
+  const exclamations = (clean.match(/!/g) || []).length;
+  const questions = (clean.match(/\?/g) || []).length;
+  const ellipses = (clean.match(/\.\.\.|…/g) || []).length;
+  if (questions > 0 && !scores.has("curious")) {
+    scores.set("curious", (scores.get("curious") ?? 0) + 1.2);
+    cues.push("question_prompt");
+  }
+  let dominantMood = "neutral";
+  let topScore = 0;
+  for (const [mood, score] of scores.entries()) {
+    if (score > topScore) {
+      topScore = score;
+      dominantMood = mood;
+    }
+  }
+  let valence = totalWeight > 0 ? weightedValence / totalWeight : 0;
+  let arousal = totalWeight > 0 ? weightedArousal / totalWeight : 0.35;
+  if (exclamations >= 2) {
+    arousal = Math.min(1, arousal + 0.15);
+    cues.push("high_emphasis");
+  }
+  if (ellipses >= 1 && valence <= 0) {
+    arousal = Math.max(0.1, arousal - 0.12);
+    cues.push("trailing_pause");
+  }
+  const intensity = Math.min(1, Math.max(0.15, topScore / 4));
+  return {
+    mood: dominantMood,
+    valence: Math.round(valence * 100) / 100,
+    arousal: Math.round(arousal * 100) / 100,
+    intensity: Math.round(intensity * 100) / 100,
+    cues
+  };
+}
+function evolvePersonalityTraits(current, signal, userText) {
+  const next = { ...current, interactionsCount: current.interactionsCount + 1 };
+  const text = (userText ?? "").trim();
+  let dWarmth = 0;
+  let dPlay = 0;
+  let dCuriosity = 0;
+  let dEnergy = 0;
+  switch (signal.mood) {
+    case "distressed":
+    case "melancholic":
+    case "anxious":
+      dWarmth += 3;
+      dPlay -= 2;
+      dEnergy -= 2;
+      break;
+    case "frustrated":
+      dWarmth += 2;
+      dPlay -= 1;
+      break;
+    case "affectionate":
+      dWarmth += 3;
+      dPlay += 1;
+      break;
+    case "playful":
+      dPlay += 4;
+      dEnergy += 2;
+      break;
+    case "celebratory":
+      dEnergy += 3;
+      dWarmth += 2;
+      dPlay += 1;
+      break;
+    case "curious":
+      dCuriosity += 3;
+      break;
+    case "reflective":
+      dCuriosity += 2;
+      dWarmth += 1;
+      dEnergy -= 2;
+      break;
+    default:
+      break;
+  }
+  if (text.includes("?")) dCuriosity += 1;
+  if (text.includes("!")) dEnergy += 1;
+  if (/be more (funny|playful|witty)|шут|повесел/i.test(text)) dPlay += 5;
+  if (/be calmer|softer|gentle|спокойн|помягче/i.test(text)) {
+    dWarmth += 4;
+    dEnergy -= 5;
+  }
+  next.warmth = clampTrait(next.warmth + dWarmth, current.warmth);
+  next.playfulness = clampTrait(next.playfulness + dPlay, current.playfulness);
+  next.curiosity = clampTrait(next.curiosity + dCuriosity, current.curiosity);
+  next.energy = clampTrait(next.energy + dEnergy, current.energy);
+  return next;
+}
+function analyzeConversationMoodProfile(params) {
+  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
+  const traits = parsePersonalityTraits(params.traits);
+  const userHistory = params.recentMessages.filter((m) => m.role === "user" && m.content?.trim()).slice(-6).map((m) => analyzeTurnSentiment(m.content));
+  const currentText = params.currentUserText?.trim() ?? "";
+  const currentSignal = currentText ? analyzeTurnSentiment(currentText) : userHistory.length > 0 ? userHistory[userHistory.length - 1] : { mood: "neutral", valence: 0, arousal: 0.35, intensity: 0.2, cues: [] };
+  let previousSignal = null;
+  if (currentText && userHistory.length > 0) {
+    previousSignal = userHistory[userHistory.length - 1];
+  } else if (!currentText && userHistory.length >= 2) {
+    previousSignal = userHistory[userHistory.length - 2];
+  }
+  let effectiveMood = currentSignal.mood;
+  if (effectiveMood === "neutral" && previousSignal && previousSignal.mood !== "neutral" && previousSignal.intensity >= 0.55) {
+    effectiveMood = previousSignal.mood;
+  }
+  let trajectory = "steady";
+  const allSignals = currentText ? [...userHistory, currentSignal] : userHistory;
+  if (allSignals.length >= 2) {
+    const prev = allSignals[allSignals.length - 2];
+    const curr = allSignals[allSignals.length - 1];
+    const delta = curr.valence - prev.valence;
+    if (allSignals.length >= 3) {
+      const earlier = allSignals[allSignals.length - 3];
+      const delta1 = prev.valence - earlier.valence;
+      const delta2 = curr.valence - prev.valence;
+      if (Math.abs(delta1) >= 0.45 && Math.abs(delta2) >= 0.45 && delta1 * delta2 < 0) {
+        trajectory = "volatile";
+      }
+    }
+    if (trajectory === "steady") {
+      if (delta >= 0.35) trajectory = "improving";
+      else if (delta <= -0.35) trajectory = "declining";
+    }
+  }
+  const preset = STYLE_PRESETS[effectiveMood];
+  const isSensitiveDistress = effectiveMood === "distressed" || effectiveMood === "melancholic" || effectiveMood === "anxious";
+  const rawCombinedEmotions = isSensitiveDistress ? [...preset.recommendedEmotions, ...archetype.signatureEmotions.slice(0, 2)] : archetype.id === "adaptive" ? [...preset.recommendedEmotions, ...archetype.signatureEmotions.slice(0, 2)] : [...archetype.signatureEmotions.slice(0, 4), ...preset.recommendedEmotions];
+  const validEmotions = Array.from(
+    new Set(rawCombinedEmotions.map((id) => getEmotionSpec(id).id))
+  );
+  const listeningPool = isSensitiveDistress ? ["empatheticunderstanding", "reflectivelistening0"] : archetype.listeningEmotions;
+  const thinkingPool = archetype.thinkingEmotions;
+  const styleName = archetype.id === "adaptive" ? preset.styleName : isSensitiveDistress ? `${preset.styleName} (${archetype.label})` : `${archetype.label} \xB7 ${preset.styleName}`;
+  const combinedTtsDirective = archetype.id === "adaptive" ? preset.ttsStyleDirective : `${archetype.ttsDirective}; ${preset.ttsStyleDirective}`;
+  return {
+    archetypeId: archetype.id,
+    archetypeLabel: archetype.label,
+    traits,
+    preferredVoice: archetype.preferredVoice,
+    mood: effectiveMood,
+    previousMood: previousSignal?.mood ?? null,
+    trajectory,
+    valence: currentSignal.valence,
+    arousal: currentSignal.arousal,
+    styleName,
+    pacingGuidance: archetype.id === "adaptive" ? preset.pacingGuidance : `${archetype.promptDirective} ${preset.pacingGuidance}`,
+    empathyStrategy: preset.empathyStrategy,
+    recommendedEmotions: validEmotions,
+    idleEmotion: getEmotionSpec(archetype.idleEmotion).id,
+    listeningEmotion: getEmotionSpec(listeningPool[0]).id,
+    thinkingEmotion: getEmotionSpec(thinkingPool[0]).id,
+    ttsStyleDirective: combinedTtsDirective
+  };
+}
+function selectPersonalityAwareEmotion(params) {
+  const archetype = getPersonalityArchetypeSpec(params.archetypeId);
+  if (params.candidateEmotionId?.trim()) {
+    const spec = getEmotionSpec(params.candidateEmotionId);
+    if (spec.id !== "friendlysmile" || archetype.id === "adaptive") {
+      return spec.id;
+    }
+  }
+  if (archetype.id !== "adaptive" && (!params.userMood || params.userMood === "neutral")) {
+    return getEmotionSpec(archetype.signatureEmotions[0]).id;
+  }
+  return getEmotionSpec(archetype.idleEmotion).id;
+}
+function formatPersonalityContextForPrompt(profile) {
+  const archetype = getPersonalityArchetypeSpec(profile.archetypeId);
+  const trajectoryNote = profile.trajectory === "declining" ? "EMOTIONAL SHIFT ALERT: User mood dipped compared to earlier messages \u2014 gently soften immediately, check in with care, and prioritize emotional safety over chatter." : profile.trajectory === "improving" ? "EMOTIONAL SHIFT: User mood is brightening compared to earlier messages \u2014 warmly acknowledge the relief or progress without abrupt tone whiplash." : profile.trajectory === "volatile" ? "EMOTIONAL SHIFT: Mixed/rapid emotional swings across recent turns \u2014 stay steady, grounded, and deeply attentive." : "Emotional arc is steady across recent conversation.";
+  const t = profile.traits;
+  return `ADAPTIVE PERSONALITY & USER PREFERENCE PROFILE (PERSISTENT):
+- Selected Companion Archetype: ${archetype.label} (${archetype.id}) \u2014 ${archetype.promptDirective}
+- Learned User Interaction Traits (evolved over ${t.interactionsCount} interactions): Warmth ${t.warmth}/100 | Playfulness ${t.playfulness}/100 | Curiosity ${t.curiosity}/100 | Energy ${t.energy}/100
+- Detected User Mood: ${profile.mood}${profile.previousMood && profile.previousMood !== profile.mood ? ` (shifted from ${profile.previousMood})` : ""} | Valence: ${profile.valence} | Energy: ${profile.arousal}
+- ${trajectoryNote}
+- Active Conversational Style: ${profile.styleName}
+- Pacing & Tone Adaptation: ${profile.pacingGuidance}
+- Relational Strategy: ${profile.empathyStrategy}
+- Priority Editorial Emotions matching this personality & mood (pick exact fit from the 72-emotion palette): ${profile.recommendedEmotions.join(", ")}`;
+}
+
+// server/db.ts
+var DATA_DIR = path.resolve(process.cwd(), "data");
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+var DB_PATH = path.join(DATA_DIR, "nova.db");
+var db = new DatabaseSync(DB_PATH);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS user_balances (
+    user_id TEXT PRIMARY KEY,
+    last_reset_date TEXT NOT NULL,
+    free_seconds_remaining INTEGER NOT NULL,
+    paid_seconds_remaining INTEGER NOT NULL,
+    first_seen_timestamp INTEGER,
+    last_free_reset_at INTEGER,
+    next_free_reset_at INTEGER,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_settings (
+    user_id TEXT PRIMARY KEY,
+    memory_enabled INTEGER NOT NULL DEFAULT 1,
+    subtitles_enabled INTEGER NOT NULL DEFAULT 1,
+    locked_language TEXT,
+    personality_archetype TEXT NOT NULL DEFAULT 'adaptive',
+    personality_traits TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    language TEXT,
+    emotion TEXT,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_messages_user_created
+    ON messages(user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    fact TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(user_id, fact)
+  );
+
+  CREATE TABLE IF NOT EXISTS payment_orders (
+    order_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    usd_amount REAL NOT NULL,
+    minutes INTEGER NOT NULL,
+    seconds INTEGER NOT NULL,
+    stars_amount INTEGER NOT NULL,
+    star_usd_rate REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'paid', 'failed')),
+    invoice_payload TEXT,
+    invoice_url TEXT,
+    telegram_charge_id TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    paid_at INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS processed_charges (
+    telegram_charge_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    processed_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS minute_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('daily_free_grant', 'stars_purchase', 'voice_usage')),
+    delta_seconds INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('free', 'paid')),
+    balance_after_seconds INTEGER NOT NULL,
+    free_deducted_seconds INTEGER,
+    paid_deducted_seconds INTEGER,
+    free_seconds_after INTEGER,
+    paid_seconds_after INTEGER,
+    note TEXT NOT NULL,
+    order_id TEXT,
+    stars_amount INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
+    ON minute_ledger(user_id, created_at DESC);
+`);
+var balanceColumns = db.prepare(`PRAGMA table_info(user_balances)`).all();
+if (!balanceColumns.some((c) => c.name === "next_free_reset_at")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN next_free_reset_at INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === "last_free_reset_at")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN last_free_reset_at INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === "first_seen_timestamp")) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN first_seen_timestamp INTEGER`);
+}
+var paymentColumns = db.prepare(`PRAGMA table_info(payment_orders)`).all();
+if (!paymentColumns.some((c) => c.name === "invoice_payload")) {
+  db.exec(`ALTER TABLE payment_orders ADD COLUMN invoice_payload TEXT`);
+}
+var ledgerColumns = db.prepare(`PRAGMA table_info(minute_ledger)`).all();
+if (!ledgerColumns.some((c) => c.name === "free_deducted_seconds")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "paid_deducted_seconds")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_deducted_seconds INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "free_seconds_after")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN free_seconds_after INTEGER`);
+}
+if (!ledgerColumns.some((c) => c.name === "paid_seconds_after")) {
+  db.exec(`ALTER TABLE minute_ledger ADD COLUMN paid_seconds_after INTEGER`);
+}
+var settingsColumns = db.prepare(`PRAGMA table_info(user_settings)`).all();
+if (!settingsColumns.some((c) => c.name === "locked_language")) {
+  db.exec(`ALTER TABLE user_settings ADD COLUMN locked_language TEXT`);
+}
+if (!settingsColumns.some((c) => c.name === "personality_archetype")) {
+  db.exec(`ALTER TABLE user_settings ADD COLUMN personality_archetype TEXT NOT NULL DEFAULT 'adaptive'`);
+}
+if (!settingsColumns.some((c) => c.name === "personality_traits")) {
+  db.exec(`ALTER TABLE user_settings ADD COLUMN personality_traits TEXT NOT NULL DEFAULT ''`);
+}
+function userExistsInDb(userId) {
+  const row = db.prepare(
+    `SELECT 1 AS found FROM user_balances WHERE user_id = ?
+       UNION ALL SELECT 1 FROM user_settings WHERE user_id = ?
+       UNION ALL SELECT 1 FROM messages WHERE user_id = ?
+       UNION ALL SELECT 1 FROM memories WHERE user_id = ?
+       UNION ALL SELECT 1 FROM payment_orders WHERE user_id = ?
+       LIMIT 1`
+  ).get(userId, userId, userId, userId, userId);
+  return Boolean(row?.found);
+}
+function getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes = 0) {
+  const now = Date.now();
+  const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
+  const existing = db.prepare(
+    `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, first_seen_timestamp, last_free_reset_at, next_free_reset_at, updated_at
+       FROM user_balances WHERE user_id = ?`
+  ).get(userId);
+  if (!existing) {
+    const plan = resolveDailyFreePlan(now, now);
+    const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
+    db.prepare(
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, first_seen_timestamp, last_free_reset_at, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      dateKey,
+      plan.dailyFreeSeconds,
+      plan.firstSeenTimestamp,
+      now,
+      nextFreeResetAt,
+      now
+    );
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, 0, ?, ?)`
+    ).run(
+      `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      plan.dailyFreeSeconds,
+      plan.dailyFreeSeconds,
+      plan.dailyFreeSeconds,
+      `Free ${plan.dailyFreeMinutes}-minute daily balance (Day ${plan.dayNumber})`,
+      now
+    );
+    return {
+      balance: enrichBalanceState(
+        {
+          userId,
+          lastResetDate: dateKey,
+          freeSecondsRemaining: plan.dailyFreeSeconds,
+          paidSecondsRemaining: 0,
+          firstSeenTimestamp: plan.firstSeenTimestamp,
+          freeWindowStartTimestamp: now,
+          lastFreeResetAt: now,
+          nextFreeResetAt,
+          dayNumber: plan.dayNumber,
+          dailyFreeMinutes: plan.dailyFreeMinutes,
+          dailyFreeSeconds: plan.dailyFreeSeconds
+        },
+        now
+      ),
+      isNewUser: true,
+      didDailyReset: false
+    };
+  }
+  const effectiveFirstSeen = existing.first_seen_timestamp && existing.first_seen_timestamp > 0 ? existing.first_seen_timestamp : existing.last_free_reset_at && existing.last_free_reset_at > 0 ? existing.last_free_reset_at : existing.updated_at && existing.updated_at > 0 ? existing.updated_at : now;
+  const currentState = {
+    userId: existing.user_id,
+    lastResetDate: existing.last_reset_date,
+    freeSecondsRemaining: existing.free_seconds_remaining,
+    paidSecondsRemaining: existing.paid_seconds_remaining,
+    firstSeenTimestamp: effectiveFirstSeen,
+    freeWindowStartTimestamp: existing.last_free_reset_at ?? void 0,
+    lastFreeResetAt: existing.last_free_reset_at ?? void 0,
+    nextFreeResetAt: existing.next_free_reset_at ?? void 0
+  };
+  const refreshed = refreshDailyAllowance(currentState, dateKey, now);
+  const didCycle24h = typeof currentState.nextFreeResetAt === "number" && Number.isFinite(currentState.nextFreeResetAt) && currentState.nextFreeResetAt > 0 && now >= currentState.nextFreeResetAt || typeof currentState.lastFreeResetAt === "number" && Number.isFinite(currentState.lastFreeResetAt) && currentState.lastFreeResetAt > 0 && now - currentState.lastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS;
+  const didRenewFreeAllowance = didCycle24h || refreshed.freeSecondsRemaining !== currentState.freeSecondsRemaining || refreshed.lastResetDate !== currentState.lastResetDate;
+  const didChangeSchedule = refreshed.nextFreeResetAt !== currentState.nextFreeResetAt || refreshed.lastFreeResetAt !== currentState.lastFreeResetAt || existing.first_seen_timestamp !== effectiveFirstSeen;
+  if (didRenewFreeAllowance || didChangeSchedule) {
+    db.prepare(
+      `UPDATE user_balances
+       SET last_reset_date = ?, free_seconds_remaining = ?, first_seen_timestamp = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
+       WHERE user_id = ?`
+    ).run(
+      refreshed.lastResetDate,
+      refreshed.freeSecondsRemaining,
+      refreshed.firstSeenTimestamp ?? effectiveFirstSeen,
+      refreshed.lastFreeResetAt ?? now,
+      refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
+      now,
+      userId
+    );
+    if (didRenewFreeAllowance) {
+      const grantedSec = refreshed.dailyFreeSeconds ?? refreshed.freeSecondsRemaining ?? DAILY_FREE_SECONDS;
+      const grantedMin = refreshed.dailyFreeMinutes ?? Math.max(1, Math.round(grantedSec / 60));
+      const renewalNote = didCycle24h && currentState.freeSecondsRemaining > 0 ? `Daily 24h reset (leftover cleared, +${grantedMin}m \xB7 ${dateKey})` : `Daily 24h free ${grantedMin}m renewal (${dateKey})`;
+      db.prepare(
+        `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+         VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, ?, ?, ?)`
+      ).run(
+        `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        grantedSec,
+        refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
+        refreshed.freeSecondsRemaining,
+        refreshed.paidSecondsRemaining,
+        renewalNote,
+        now
+      );
+    }
+  }
+  return {
+    balance: enrichBalanceState(refreshed, now),
+    isNewUser: false,
+    didDailyReset: Boolean(didRenewFreeAllowance)
+  };
+}
+function getOrRefreshUserBalance(userId, tzOffsetMinutes = 0) {
+  return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
+}
+function recordSingleSourceLedgerDb(params) {
+  const { userId, deductedSeconds, source, totalAfter, freeAfter, paidAfter, now } = params;
+  if (deductedSeconds <= 0) return;
+  const prefix = source === "free" ? "Free voice" : "Paid Stars voice";
+  const latest = db.prepare(
+    `SELECT id, type, delta_seconds, source, free_deducted_seconds, paid_deducted_seconds, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+  ).get(userId);
+  if (latest && latest.type === "voice_usage" && latest.source === source && now - latest.created_at < 9e4) {
+    const nextDelta = latest.delta_seconds - deductedSeconds;
+    const absDelta = Math.abs(nextDelta);
+    const nextFreeDed = source === "free" ? (latest.free_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.free_deducted_seconds ?? 0;
+    const nextPaidDed = source === "paid" ? (latest.paid_deducted_seconds ?? absDelta - deductedSeconds) + deductedSeconds : latest.paid_deducted_seconds ?? 0;
+    const note = absDelta < 60 ? `${prefix} (-${absDelta}s)` : `${prefix} (-${Math.max(1, Math.round(absDelta / 60))}m)`;
+    db.prepare(
+      `UPDATE minute_ledger
+       SET delta_seconds = ?, balance_after_seconds = ?, free_deducted_seconds = ?, paid_deducted_seconds = ?, free_seconds_after = ?, paid_seconds_after = ?, note = ?, created_at = ?
+       WHERE id = ?`
+    ).run(
+      nextDelta,
+      totalAfter,
+      nextFreeDed,
+      nextPaidDed,
+      freeAfter,
+      paidAfter,
+      note,
+      now,
+      latest.id
+    );
+  } else {
+    const note = deductedSeconds < 60 ? `${prefix} (-${deductedSeconds}s)` : `${prefix} (-${Math.max(1, Math.round(deductedSeconds / 60))}m)`;
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
+       VALUES (?, ?, 'voice_usage', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      `use_${now}_${source}_${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      -deductedSeconds,
+      source,
+      totalAfter,
+      source === "free" ? deductedSeconds : 0,
+      source === "paid" ? deductedSeconds : 0,
+      freeAfter,
+      paidAfter,
+      note,
+      now
+    );
+  }
+}
+function applyUsageTick(userId, elapsedSeconds, tzOffsetMinutes = 0) {
+  const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
+  const { nextBalance, freeDeductedSeconds, paidDeductedSeconds, exhausted } = deductUsageSeconds(current, elapsedSeconds);
+  const now = Date.now();
+  db.prepare(
+    `UPDATE user_balances
+     SET free_seconds_remaining = ?, paid_seconds_remaining = ?, updated_at = ?
+     WHERE user_id = ?`
+  ).run(
+    nextBalance.freeSecondsRemaining,
+    nextBalance.paidSecondsRemaining,
+    now,
+    userId
+  );
+  if (freeDeductedSeconds > 0) {
+    const paidBeforePaid = nextBalance.paidSecondsRemaining + paidDeductedSeconds;
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: freeDeductedSeconds,
+      source: "free",
+      totalAfter: nextBalance.freeSecondsRemaining + paidBeforePaid,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: paidBeforePaid,
+      now
+    });
+  }
+  if (paidDeductedSeconds > 0) {
+    recordSingleSourceLedgerDb({
+      userId,
+      deductedSeconds: paidDeductedSeconds,
+      source: "paid",
+      totalAfter: nextBalance.freeSecondsRemaining + nextBalance.paidSecondsRemaining,
+      freeAfter: nextBalance.freeSecondsRemaining,
+      paidAfter: nextBalance.paidSecondsRemaining,
+      now: freeDeductedSeconds > 0 ? now + 1 : now
+    });
+  }
+  return {
+    ...enrichBalanceState(nextBalance, now),
+    exhausted
+  };
+}
+function getUserSettings(userId) {
+  const row = db.prepare(
+    `SELECT memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits
+       FROM user_settings WHERE user_id = ?`
+  ).get(userId);
+  if (!row) {
+    const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
+    db.prepare(
+      `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
+       VALUES (?, 1, 1, NULL, 'adaptive', ?, ?)`
+    ).run(userId, defaultTraitsJson, Date.now());
+    return {
+      memoryEnabled: true,
+      subtitlesEnabled: true,
+      lockedLanguage: null,
+      personalityArchetype: "adaptive",
+      personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS }
+    };
+  }
+  return {
+    memoryEnabled: row.memory_enabled === 1,
+    subtitlesEnabled: row.subtitles_enabled === 1,
+    lockedLanguage: row.locked_language ?? null,
+    personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
+    personalityTraits: parsePersonalityTraits(row.personality_traits)
+  };
+}
+function updateUserSettings(userId, patch) {
+  const current = getUserSettings(userId);
+  const next = {
+    memoryEnabled: patch.memoryEnabled ?? current.memoryEnabled,
+    subtitlesEnabled: patch.subtitlesEnabled ?? current.subtitlesEnabled,
+    lockedLanguage: patch.lockedLanguage !== void 0 ? patch.lockedLanguage : current.lockedLanguage,
+    personalityArchetype: patch.personalityArchetype !== void 0 ? normalizePersonalityArchetype(patch.personalityArchetype) : current.personalityArchetype,
+    personalityTraits: patch.personalityTraits !== void 0 ? parsePersonalityTraits(patch.personalityTraits) : current.personalityTraits
+  };
+  db.prepare(
+    `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       memory_enabled = excluded.memory_enabled,
+       subtitles_enabled = excluded.subtitles_enabled,
+       locked_language = excluded.locked_language,
+       personality_archetype = excluded.personality_archetype,
+       personality_traits = excluded.personality_traits,
+       updated_at = excluded.updated_at`
+  ).run(
+    userId,
+    next.memoryEnabled ? 1 : 0,
+    next.subtitlesEnabled ? 1 : 0,
+    next.lockedLanguage,
+    next.personalityArchetype,
+    JSON.stringify(next.personalityTraits),
+    Date.now()
+  );
+  return next;
+}
+function appendMessage(userId, role, content, language, emotion) {
+  const createdAt = Date.now();
+  const res = db.prepare(
+    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(userId, role, content, language ?? null, emotion ?? null, createdAt);
+  return {
+    id: Number(res.lastInsertRowid),
+    userId,
+    role,
+    content,
+    language: language ?? null,
+    emotion: emotion ?? null,
+    createdAt
+  };
+}
+function getRecentMessages(userId, limit = 1500) {
+  const rows = db.prepare(
+    `SELECT id, user_id, role, content, language, emotion, created_at
+       FROM messages
+       WHERE user_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.reverse().map((r) => ({
+    id: r.id,
+    userId: r.user_id,
+    role: r.role,
+    content: r.content,
+    language: r.language,
+    emotion: r.emotion,
+    createdAt: r.created_at
+  }));
+}
+function getUserMemories(userId, limit = 25) {
+  const rows = db.prepare(
+    `SELECT id, fact, created_at FROM memories
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((r) => ({
+    id: r.id,
+    fact: r.fact,
+    createdAt: r.created_at
+  }));
+}
+function addUserMemoryFact(userId, fact) {
+  const trimmed = fact.trim();
+  if (!trimmed) return;
+  db.prepare(
+    `INSERT OR IGNORE INTO memories (user_id, fact, created_at)
+     VALUES (?, ?, ?)`
+  ).run(userId, trimmed, Date.now());
+}
+function clearUserHistoryAndMemory(userId) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`DELETE FROM messages WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId);
+    db.prepare(`UPDATE user_settings SET locked_language = NULL WHERE user_id = ?`).run(
+      userId
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+function createPaymentOrder(order) {
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO payment_orders (
+       order_id, user_id, usd_amount, minutes, seconds, stars_amount,
+       star_usd_rate, status, invoice_payload, invoice_url, created_at
+     ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', ?, ?, ?)`
+  ).run(
+    order.orderId,
+    order.userId,
+    order.minutes,
+    order.seconds,
+    order.starsAmount,
+    order.invoicePayload ?? null,
+    order.invoiceUrl,
+    now
+  );
+  return {
+    ...order,
+    status: "pending",
+    telegramChargeId: null,
+    createdAt: now,
+    paidAt: null
+  };
+}
+function updatePaymentOrderInvoiceUrl(orderId, invoiceUrl) {
+  db.prepare(`UPDATE payment_orders SET invoice_url = ? WHERE order_id = ?`).run(
+    invoiceUrl,
+    orderId
+  );
+}
+function getPaymentOrder(orderId) {
+  const row = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
+  if (!row) return null;
+  return {
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  };
+}
+function getPaymentOrderByPayload(invoicePayload) {
+  if (!invoicePayload) return null;
+  const row = db.prepare(`SELECT * FROM payment_orders WHERE invoice_payload = ? LIMIT 1`).get(invoicePayload);
+  if (!row) return null;
+  return {
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  };
+}
+function getPaidOrdersForUser(userId, limit = 300) {
+  const rows = db.prepare(
+    `SELECT * FROM payment_orders
+       WHERE user_id = ? AND status = 'paid'
+       ORDER BY paid_at DESC, created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  }));
+}
+function getPurchasesForUser(userId, limit = 300) {
+  return getPaidOrdersForUser(userId, limit).map((o) => ({
+    chargeId: o.telegramChargeId || o.orderId,
+    stars: o.starsAmount,
+    minutesAdded: o.minutes,
+    date: o.paidAt ?? o.createdAt
+  }));
+}
+function getAllPaymentOrdersForUser(userId, limit = 300) {
+  const rows = db.prepare(
+    `SELECT order_id, user_id, minutes, stars_amount, status, telegram_charge_id, created_at, paid_at
+       FROM payment_orders
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((row) => ({
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at
+  }));
+}
+function getMinuteLedger(userId, limit = 500) {
+  const rows = db.prepare(
+    `SELECT id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at
+       FROM minute_ledger
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+  ).all(userId, limit);
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    deltaSeconds: r.delta_seconds,
+    source: r.source,
+    balanceAfterSeconds: r.balance_after_seconds,
+    freeDeductedSeconds: r.free_deducted_seconds ?? void 0,
+    paidDeductedSeconds: r.paid_deducted_seconds ?? void 0,
+    freeSecondsAfter: r.free_seconds_after ?? void 0,
+    paidSecondsAfter: r.paid_seconds_after ?? void 0,
+    note: r.note,
+    orderId: r.order_id,
+    starsAmount: r.stars_amount,
+    createdAt: r.created_at
+  }));
+}
+function syncOfflineHistoryMessages(userId, items) {
+  const existing = getRecentMessages(userId, 1500);
+  const existingKeys = new Set(
+    existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1e3)}`)
+  );
+  const stmt = db.prepare(
+    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  );
+  for (const rawItem of items.slice(-500)) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem;
+    const role = item.role === "user" || item.role === "assistant" ? item.role : null;
+    const content = typeof item.content === "string" ? item.content.trim().slice(0, 4e3) : "";
+    if (!role || !content) continue;
+    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
+    const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1e3)}`;
+    if (existingKeys.has(dedupeKey)) continue;
+    existingKeys.add(dedupeKey);
+    stmt.run(
+      userId,
+      role,
+      content,
+      typeof item.language === "string" ? item.language : null,
+      typeof item.emotion === "string" ? item.emotion : null,
+      createdAt
+    );
+  }
+}
+function creditPaidMinutesAtomic(params) {
+  const {
+    orderId,
+    telegramChargeId,
+    paidStarsAmount,
+    tzOffsetMinutes = 0,
+    fallbackOrder
+  } = params;
+  const orderPre = getPaymentOrder(orderId);
+  const targetUserId = orderPre?.userId || fallbackOrder?.userId;
+  if (!targetUserId) {
+    return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
+  }
+  getOrRefreshUserBalance(targetUserId, tzOffsetMinutes);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const existingCharge = db.prepare(`SELECT order_id FROM processed_charges WHERE telegram_charge_id = ?`).get(telegramChargeId);
+    if (existingCharge) {
+      db.exec("ROLLBACK");
+      return {
+        credited: false,
+        alreadyProcessed: true,
+        order: getPaymentOrder(orderId) ?? void 0
+      };
+    }
+    let order = db.prepare(`SELECT * FROM payment_orders WHERE order_id = ?`).get(orderId);
+    const now = Date.now();
+    if (!order && fallbackOrder) {
+      db.prepare(
+        `INSERT INTO payment_orders (
+           order_id, user_id, usd_amount, minutes, seconds, stars_amount,
+           star_usd_rate, status, invoice_url, created_at
+         ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', NULL, ?)`
+      ).run(
+        orderId,
+        fallbackOrder.userId,
+        fallbackOrder.minutes,
+        fallbackOrder.seconds,
+        fallbackOrder.starsAmount,
+        now
+      );
+      order = {
+        order_id: orderId,
+        user_id: fallbackOrder.userId,
+        minutes: fallbackOrder.minutes,
+        seconds: fallbackOrder.seconds,
+        stars_amount: fallbackOrder.starsAmount,
+        status: "pending"
+      };
+    }
+    if (!order) {
+      db.exec("ROLLBACK");
+      return { credited: false, alreadyProcessed: false, reason: "ORDER_NOT_FOUND" };
+    }
+    if (order.status === "paid") {
+      db.exec("ROLLBACK");
+      return {
+        credited: false,
+        alreadyProcessed: true,
+        order: getPaymentOrder(orderId) ?? void 0
+      };
+    }
+    if (paidStarsAmount < order.stars_amount) {
+      db.exec("ROLLBACK");
+      return { credited: false, alreadyProcessed: false, reason: "INSUFFICIENT_STARS_AMOUNT" };
+    }
+    db.prepare(
+      `INSERT INTO processed_charges (telegram_charge_id, order_id, user_id, processed_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(telegramChargeId, orderId, order.user_id, now);
+    db.prepare(
+      `UPDATE payment_orders
+       SET status = 'paid', telegram_charge_id = ?, paid_at = ?
+       WHERE order_id = ?`
+    ).run(telegramChargeId, now, orderId);
+    db.prepare(
+      `UPDATE user_balances
+       SET paid_seconds_remaining = paid_seconds_remaining + ?, updated_at = ?
+       WHERE user_id = ?`
+    ).run(order.seconds, now, order.user_id);
+    const updatedBal = db.prepare(
+      `SELECT free_seconds_remaining, paid_seconds_remaining FROM user_balances WHERE user_id = ?`
+    ).get(order.user_id);
+    const totalAfterPurchase = updatedBal ? updatedBal.free_seconds_remaining + updatedBal.paid_seconds_remaining : order.seconds;
+    db.prepare(
+      `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, order_id, stars_amount, created_at)
+       VALUES (?, ?, 'stars_purchase', ?, 'paid', ?, 0, 0, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      `stars_${orderId}`,
+      order.user_id,
+      order.seconds,
+      totalAfterPurchase,
+      updatedBal?.free_seconds_remaining ?? 0,
+      updatedBal?.paid_seconds_remaining ?? order.seconds,
+      `Telegram Stars (+${order.minutes}m \xB7 ${paidStarsAmount}\u2605)`,
+      orderId,
+      paidStarsAmount,
+      now
+    );
+    const historyText = formatStarsPurchaseHistoryText(
+      order.minutes,
+      paidStarsAmount,
+      orderId
+    );
+    const settingsRow = db.prepare(`SELECT locked_language FROM user_settings WHERE user_id = ?`).get(order.user_id);
+    db.prepare(
+      `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
+       VALUES (?, 'assistant', ?, ?, 'joy', ?)`
+    ).run(order.user_id, historyText, settingsRow?.locked_language ?? "en-US", now);
+    db.exec("COMMIT");
+    return {
+      credited: true,
+      alreadyProcessed: false,
+      order: getPaymentOrder(orderId) ?? void 0
+    };
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+// server/auth.ts
+import crypto2 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+var DATA_DIR2 = path2.resolve(process.cwd(), "data");
+var SECRET_FILE = path2.join(DATA_DIR2, ".session_secret");
+function loadOrCreateSecret() {
+  const envSecret = process.env.NOVA_SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  try {
+    if (!fs2.existsSync(DATA_DIR2)) {
+      fs2.mkdirSync(DATA_DIR2, { recursive: true });
+    }
+    if (fs2.existsSync(SECRET_FILE)) {
+      const existing = fs2.readFileSync(SECRET_FILE, "utf8").trim();
+      if (existing.length >= 32) {
+        return existing;
+      }
+    }
+    const generated = crypto2.randomBytes(32).toString("hex");
+    fs2.writeFileSync(SECRET_FILE, generated, { mode: 384 });
+    return generated;
+  } catch {
+    return crypto2.randomBytes(32).toString("hex");
+  }
+}
+var SESSION_SECRET = loadOrCreateSecret();
+function signSessionToken(userId) {
+  const sig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
+  return `${userId}.${sig}`;
+}
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.lastIndexOf(".");
+  if (dotIdx <= 0) return null;
+  const userId = token.slice(0, dotIdx);
+  const providedSig = token.slice(dotIdx + 1);
+  if (!userId || !/^[a-f0-9]{64}$/i.test(providedSig)) {
+    return null;
+  }
+  const expectedSig = crypto2.createHmac("sha256", SESSION_SECRET).update(userId).digest("hex");
+  const providedBuf = Buffer.from(providedSig.toLowerCase(), "utf8");
+  const expectedBuf = Buffer.from(expectedSig.toLowerCase(), "utf8");
+  if (providedBuf.length !== expectedBuf.length) {
+    return null;
+  }
+  return crypto2.timingSafeEqual(providedBuf, expectedBuf) ? userId : null;
+}
+function isValidNewWebUserId(rawUserId) {
+  if (!rawUserId || typeof rawUserId !== "string") return false;
+  const trimmed = rawUserId.trim();
+  if (trimmed.startsWith("tg_") || trimmed.startsWith("guest")) {
+    return false;
+  }
+  return /^(?:web_[a-zA-Z0-9_-]{8,60}|usr_[a-zA-Z0-9_-]{6,60})$/.test(trimmed);
+}
+function timingSafeEqualStrings(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) {
+    return false;
+  }
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto2.timingSafeEqual(bufA, bufB);
+}
+var lastTickTimestampByUser = /* @__PURE__ */ new Map();
+function clampElapsedTickSeconds(userId, requestedSeconds, nowMs = Date.now()) {
+  const safeReq = Math.max(0, Math.min(120, Math.floor(Number(requestedSeconds) || 0)));
+  if (safeReq === 0) return 0;
+  const prevMs = lastTickTimestampByUser.get(userId);
+  if (prevMs === void 0) {
+    lastTickTimestampByUser.set(userId, nowMs);
+    return Math.min(safeReq, 40);
+  }
+  const diffMs = Math.max(0, nowMs - prevMs);
+  if (diffMs < 150 || diffMs < 450 && safeReq > 1) {
+    return 0;
+  }
+  const elapsedRealSeconds = Math.floor(diffMs / 1e3);
+  const allowed = Math.min(safeReq, elapsedRealSeconds + 1);
+  if (allowed > 0) {
+    lastTickTimestampByUser.set(userId, nowMs);
+  }
+  return allowed;
+}
+
+// server/ai.ts
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type
+} from "@google/genai";
+import { WebSocketServer, WebSocket } from "ws";
+
 // src/shared/novaPrompt.ts
 function buildNovaSystemInstruction(params) {
   const memoryBlock = params.memories.length > 0 ? `
@@ -4518,7 +4724,9 @@ async function transcribeWithGroqWhisper(params) {
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    const err = new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    err.status = res.status;
+    throw err;
   }
   const data = await res.json();
   return {
@@ -4531,7 +4739,7 @@ async function callGroqChatFallback(params) {
   const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
   let userText = (params.textInput || "").trim();
-  let whisperDetectedLanguage = null;
+  let whisperDetectedLanguage = params.preDetectedLanguage ?? null;
   if (!userText && params.audioBase64 && params.audioMimeType) {
     const stt = await transcribeWithGroqWhisper({
       apiKey: params.apiKey,
@@ -4595,7 +4803,9 @@ ${userText}`;
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    const err = new Error(`Groq API error ${res.status}: ${errText.slice(0, 180)}`);
+    err.status = res.status;
+    throw err;
   }
   const data = await res.json();
   const rawText = (data.choices?.[0]?.message?.content || "{}").trim();
@@ -4698,19 +4908,15 @@ async function createTelegramStarsInvoice(params) {
   }
   const canonicalUserId = toCanonicalUserId(params.userId) || params.userId;
   const orderId = `n_${crypto3.randomBytes(6).toString("hex")}`;
+  const payload = buildPackInvoicePayload(pkg.minutes, canonicalUserId, Date.now());
   const order = createPaymentOrder({
     orderId,
     userId: canonicalUserId,
     minutes: pkg.minutes,
     seconds: pkg.seconds,
     starsAmount: pkg.stars,
+    invoicePayload: payload,
     invoiceUrl: null
-  });
-  const payload = await buildSignedInvoicePayload({
-    orderId,
-    userId: canonicalUserId,
-    minutes: pkg.minutes,
-    secret: botToken
   });
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
     method: "POST",
@@ -4747,6 +4953,7 @@ async function createTelegramStarsInvoice(params) {
     configured: true,
     selectedPackage: pkg,
     order: updatedOrder,
+    invoiceLink: tgData.result,
     invoiceUrl: tgData.result,
     invoice_link: tgData.result,
     botUsername
@@ -4775,7 +4982,11 @@ async function verifyOrderViaTelegramApi(orderId, tzOffsetMinutes = 0) {
     const data = await resp.json();
     if (data.ok && data.result?.transactions) {
       const match = data.result.transactions.find((tx) => {
-        const parsed = parseInvoicePayload(tx.source?.invoice_payload);
+        const rawPl = tx.source?.invoice_payload;
+        if (order.invoicePayload && rawPl === order.invoicePayload) {
+          return tx.amount >= order.starsAmount;
+        }
+        const parsed = parseInvoicePayload(rawPl);
         return parsed.orderId === orderId && tx.amount >= order.starsAmount;
       });
       if (match) {
@@ -4806,10 +5017,11 @@ async function processTelegramWebhookUpdate(update, options) {
   if (update.pre_checkout_query) {
     const q = update.pre_checkout_query;
     const parsed = parseInvoicePayload(q.invoice_payload);
-    const order = parsed.orderId ? getPaymentOrder(parsed.orderId) : null;
+    const order = getPaymentOrderByPayload(q.invoice_payload) || (parsed.orderId ? getPaymentOrder(parsed.orderId) : null);
     const pkgFromPayload = resolvePackageFromInput({ minutes: parsed.minutes });
+    const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
     const sigValid = botToken ? await verifyInvoicePayloadSignature(parsed, botToken) : false;
-    const isValid = q.currency === "XTR" && (Boolean(order) && order.status === "pending" && q.total_amount >= order.starsAmount || sigValid && Boolean(pkgFromPayload) && q.total_amount >= pkgFromPayload.stars);
+    const isValid = q.currency === "XTR" && (Boolean(order) && order.status === "pending" && q.total_amount >= order.starsAmount || (sigValid || isPackFormat) && Boolean(pkgFromPayload) && q.total_amount >= pkgFromPayload.stars);
     if (botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
         method: "POST",
@@ -4829,17 +5041,19 @@ async function processTelegramWebhookUpdate(update, options) {
       return { handled: false };
     }
     const parsed = parseInvoicePayload(payment.invoice_payload);
-    const resolvedOrderId = parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
-    const existingOrder = getPaymentOrder(resolvedOrderId);
+    const orderByPayload = getPaymentOrderByPayload(payment.invoice_payload);
+    const resolvedOrderId = orderByPayload?.orderId || parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+    const existingOrder = orderByPayload || getPaymentOrder(resolvedOrderId);
     let fallbackOrder;
     if (!existingOrder) {
       const pkg = resolvePackageFromInput({ minutes: parsed.minutes });
+      const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(payment.invoice_payload.trim());
       const sigOk = botToken ? await verifyInvoicePayloadSignature(parsed, botToken) : false;
       const fromUserId = update.message.from?.id ? `tg_${update.message.from.id}` : null;
       const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
       const targetUserId = payloadUserId || fromUserId;
-      const hasValidSignature = botToken ? sigOk : false;
-      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidSignature) {
+      const hasValidPayload = botToken ? sigOk || isPackFormat : isPackFormat;
+      if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidPayload) {
         fallbackOrder = {
           userId: targetUserId,
           minutes: pkg.minutes,
@@ -4857,6 +5071,7 @@ async function processTelegramWebhookUpdate(update, options) {
     const creditedOrder = result.order || getPaymentOrder(resolvedOrderId) || void 0;
     const balance = creditedOrder ? getOrRefreshUserBalance(creditedOrder.userId, 0) : void 0;
     const payments = creditedOrder ? getAllPaymentOrdersForUser(creditedOrder.userId, 300) : void 0;
+    const purchases = creditedOrder ? getPurchasesForUser(creditedOrder.userId, 300) : void 0;
     const minuteLedger = creditedOrder ? getMinuteLedger(creditedOrder.userId, 500) : void 0;
     return {
       handled: true,
@@ -4866,8 +5081,11 @@ async function processTelegramWebhookUpdate(update, options) {
         balance,
         freeSeconds: balance.freeSeconds,
         paidSeconds: balance.paidSeconds,
+        freeSecondsLeft: balance.freeSecondsLeft,
+        paidSecondsLeft: balance.paidSecondsLeft,
         lastFreeResetAt: balance.lastFreeResetAt
       } : {},
+      ...purchases ? { purchases } : {},
       ...payments ? { payments } : {},
       ...minuteLedger ? { minuteLedger, balanceHistory: minuteLedger } : {}
     };
@@ -4947,13 +5165,16 @@ function getTtsAiClient(explicitKey) {
   ttsAiClientsByKey.set(apiKey, client);
   return client;
 }
-async function withTimeout(promise, timeoutMs, label) {
+async function withTimeout(promiseOrFactory, timeoutMs, label) {
+  const controller = new AbortController();
   let timer;
   try {
+    const targetPromise = typeof promiseOrFactory === "function" ? promiseOrFactory(controller.signal) : promiseOrFactory;
     return await Promise.race([
-      promise,
+      targetPromise,
       new Promise((_resolve, reject) => {
         timer = setTimeout(() => {
+          controller.abort();
           reject(new Error(`AI_TIMEOUT: ${label} exceeded ${timeoutMs}ms`));
         }, timeoutMs);
       })
@@ -5109,21 +5330,55 @@ async function runNovaChatTurn(params) {
   let usedChatProvider = "gemini";
   let usedChatKey = "key1";
   const chatAttempts = buildAiChatAttempts(process.env);
+  let groqPreText = params.textInput?.trim() || void 0;
+  let groqPreLang = null;
+  let groqWhisperFailed = false;
+  if (!groqPreText && params.audioBase64 && params.audioMimeType && chatAttempts[0]?.provider === "groq") {
+    try {
+      const stt = await transcribeWithGroqWhisper({
+        apiKey: chatAttempts[0].apiKey,
+        whisperModel: chatAttempts[0].whisperModel,
+        audioBase64: params.audioBase64,
+        audioMimeType: params.audioMimeType,
+        timeoutMs: 4500
+      });
+      if (!stt.text || stt.text.length < 2) {
+        return {
+          ignored: true,
+          userTranscript: "",
+          reply: "",
+          emotionId: "activelistening",
+          emotionFile: getEmotionSpec("activelistening").file,
+          detectedLanguage: settings.lockedLanguage || hintLang || "en-US",
+          lockedLanguage: settings.lockedLanguage,
+          languageSwitched: false
+        };
+      }
+      groqPreText = stt.text;
+      groqPreLang = stt.detectedLanguage;
+    } catch {
+      groqWhisperFailed = true;
+    }
+  }
+  const effectiveAttempts = groqWhisperFailed ? chatAttempts.filter((a) => a.provider !== "groq") : chatAttempts;
   const parsed = await executeOrderedAttempts(
-    chatAttempts.map((attempt) => ({
+    effectiveAttempts.map((attempt) => ({
       label: attempt.label,
       run: async () => {
         if (attempt.provider === "gemini") {
           const client = getAiClient(attempt.apiKey);
+          const isGemini31 = attempt.model.startsWith("gemini-3.1-");
           const needsThinking = attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.");
           const isGemini25 = attempt.model.startsWith("gemini-2.5-");
           const response = await withTimeout(
-            client.models.generateContent({
+            (abortSignal) => client.models.generateContent({
               model: attempt.model,
               contents: { parts },
               config: {
                 ...chatConfig,
-                ...needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
+                abortSignal,
+                maxOutputTokens: 420,
+                ...isGemini31 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
               }
             }),
             attempt.timeoutMs,
@@ -5153,9 +5408,10 @@ async function runNovaChatTurn(params) {
           model: attempt.model,
           whisperModel: attempt.whisperModel,
           timeoutMs: attempt.timeoutMs,
-          textInput: params.textInput,
-          audioBase64: params.audioBase64,
-          audioMimeType: params.audioMimeType,
+          textInput: groqPreText ?? params.textInput,
+          preDetectedLanguage: groqPreLang,
+          audioBase64: groqPreText ? void 0 : params.audioBase64,
+          audioMimeType: groqPreText ? void 0 : params.audioMimeType,
           lockedLanguage: preResolvedLang,
           hintLanguage: preResolvedLang ? hintLang : void 0,
           nativeCheckTargetLanguage,
@@ -5537,6 +5793,39 @@ NOVA: ${assistantText}`,
   } catch {
   }
 }
+async function createLiveTokenForUser(params) {
+  const settings = getUserSettings(params.userId);
+  const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
+  const recentMessages = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
+  const hintLang = normalizeToBcp47(params.hintLanguage);
+  const moodProfile = analyzeConversationMoodProfile({
+    recentMessages,
+    memories,
+    archetypeId: settings.personalityArchetype,
+    traits: settings.personalityTraits
+  });
+  const systemInstruction = buildNovaSystemInstruction({
+    memories,
+    recentMessages,
+    lockedLanguage: settings.lockedLanguage,
+    hintLanguage: settings.lockedLanguage ? hintLang : void 0,
+    moodProfile,
+    isLiveVoice: true
+  });
+  const minted = await mintGeminiLiveEphemeralToken(process.env, 4500);
+  return {
+    ...minted,
+    model: GEMINI_LIVE_MODEL,
+    voiceName: GEMINI_LIVE_VOICE_NAME,
+    thinkingLevel: "MINIMAL",
+    systemInstruction,
+    lockedLanguage: settings.lockedLanguage,
+    emotion: getEmotionSpec(moodProfile.idleEmotion),
+    personalityArchetype: settings.personalityArchetype,
+    personalityTraits: settings.personalityTraits,
+    adaptedStyle: moodProfile.styleName
+  };
+}
 function attachLiveWebSocketServer(httpServer) {
   const wss = new WebSocketServer({ noServer: true });
   httpServer.on("upgrade", (request, socket, head) => {
@@ -5693,7 +5982,7 @@ function attachLiveWebSocketServer(httpServer) {
       const settings = getUserSettings(userId);
       activeLockedLanguage = settings.lockedLanguage;
       const memories = settings.memoryEnabled ? getUserMemories(userId, 30) : [];
-      const recentMessages = getRecentMessages(userId, 24);
+      const recentMessages = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
       const liveHistoryBuffer = recentMessages.map((m) => ({
         role: m.role,
         content: m.content,
@@ -5816,13 +6105,19 @@ function attachLiveWebSocketServer(httpServer) {
         }
       };
       liveSession = await ai.live.connect({
-        model: "gemini-3.8-live",
+        model: "gemini-4-live",
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: currentMoodProfile.preferredVoice }
+              prebuiltVoiceConfig: { voiceName: GEMINI_LIVE_VOICE_NAME }
             }
+          },
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.MINIMAL
+          },
+          contextWindowCompression: {
+            slidingWindow: {}
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -6304,6 +6599,7 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
   const memories = getUserMemories(userId, 100);
   const payments = getAllPaymentOrdersForUser(userId, 300);
   const operations = getPaidOrdersForUser(userId, 300);
+  const purchases = getPurchasesForUser(userId, 300);
   const minuteLedger = getMinuteLedger(userId, 500);
   const { configured: telegramBotConfigured, botUsername: telegramBotUsername } = getTelegramBotConfig();
   const numericTgId = extractNumericTelegramUserId(userId);
@@ -6312,9 +6608,17 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     userId,
     telegram_user_id: numericTgId,
     kvBound: false,
+    liveWsSupported: true,
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    firstSeenTimestamp: balance.firstSeenTimestamp,
+    freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
+    freeSecondsLeft: balance.freeSecondsLeft,
+    paidSecondsLeft: balance.paidSecondsLeft,
+    dayNumber: balance.dayNumber,
+    dailyFreeMinutes: balance.dailyFreeMinutes,
+    dailyFreeSeconds: balance.dailyFreeSeconds,
     freeSeconds: balance.freeSeconds,
     paidSeconds: balance.paidSeconds,
     lastFreeResetAt: balance.lastFreeResetAt,
@@ -6326,6 +6630,7 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     settings,
     history,
     memories,
+    purchases,
     operations,
     payments,
     minuteLedger,
@@ -6434,10 +6739,10 @@ async function startServer() {
         if (targetRemaining < currentTotal) {
           const gap = currentTotal - targetRemaining;
           if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(30, Math.floor(body.elapsedSeconds)));
+            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
             requestedDeduct = Math.min(gap, reqElapsed);
           } else {
-            requestedDeduct = Math.min(30, gap);
+            requestedDeduct = Math.min(120, gap);
           }
         }
       } else if (typeof body.elapsedSeconds === "number" && Number.isFinite(body.elapsedSeconds)) {
@@ -6461,6 +6766,54 @@ async function startServer() {
       if (incomingHistory) {
         syncOfflineHistoryMessages(userId, incomingHistory);
       }
+      if (body.liveTurn && typeof body.liveTurn === "object") {
+        const lt = body.liveTurn;
+        const rawUser = typeof lt.userText === "string" ? lt.userText : "";
+        const userCheck = sanitizeUserMessage(rawUser);
+        const assistantText = typeof lt.assistantText === "string" ? lt.assistantText.trim().slice(0, 4e3) : "";
+        const currentSettings = getUserSettings(userId);
+        let activeLang = currentSettings.lockedLanguage;
+        if (userCheck.valid) {
+          const heuristic = inferDominantLanguageWithConfidence(userCheck.cleanText);
+          const resolvedLang = resolveNextConversationLanguage({
+            currentLanguage: activeLang,
+            userText: userCheck.cleanText,
+            modelDetectedLanguage: heuristic.language
+          });
+          if (resolvedLang.language && resolvedLang.didSwitch) {
+            activeLang = resolvedLang.language;
+          }
+          const signal = analyzeTurnSentiment(userCheck.cleanText);
+          const nextTraits = evolvePersonalityTraits(
+            currentSettings.personalityTraits,
+            signal,
+            userCheck.cleanText
+          );
+          updateUserSettings(userId, {
+            ...activeLang !== currentSettings.lockedLanguage ? { lockedLanguage: activeLang } : {},
+            personalityTraits: nextTraits
+          });
+          if (currentSettings.memoryEnabled) {
+            const recentForName = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
+            const lastAssistantMsg = [...recentForName].reverse().find((m) => m.role === "assistant")?.content ?? null;
+            const nameFact = extractUserNameFact(userCheck.cleanText, lastAssistantMsg);
+            if (nameFact) addUserMemoryFact(userId, nameFact);
+            const explicitRemember = extractExplicitRememberFact(userCheck.cleanText);
+            if (explicitRemember) addUserMemoryFact(userId, explicitRemember);
+          }
+          appendMessage(
+            userId,
+            "user",
+            userCheck.cleanText,
+            activeLang,
+            inferEmotionFromText(userCheck.cleanText, "user").id
+          );
+        }
+        if (assistantText) {
+          const emotionSpec = typeof lt.emotionId === "string" && lt.emotionId.trim() ? getEmotionSpec(lt.emotionId.trim()) : inferEmotionFromText(assistantText, "assistant");
+          appendMessage(userId, "assistant", assistantText, activeLang, emotionSpec.id);
+        }
+      }
       res.json(
         buildNodeUnifiedUserState(userId, tz, {
           balance: latestBalance,
@@ -6471,6 +6824,43 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : "Failed to save user state"
+      });
+    }
+  });
+  app.post("/api/live-token", async (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ ok: false, error: "Unauthorized session" });
+        return;
+      }
+      const tz = Number(req.body?.tzOffsetMinutes) || 0;
+      const balance = getOrRefreshUserBalance(userId, tz);
+      if (balance.totalSecondsRemaining <= 0) {
+        res.status(402).json({
+          ok: false,
+          code: "TIME_EXHAUSTED",
+          mode: "TEXT_ONLY",
+          balance
+        });
+        return;
+      }
+      const liveSession = await createLiveTokenForUser({
+        userId,
+        hintLanguage: typeof req.body?.hintLanguage === "string" ? req.body.hintLanguage : void 0
+      });
+      res.status(200).json({
+        ok: true,
+        ...liveSession,
+        mode: resolveNovaMode(balance),
+        balance
+      });
+    } catch (err) {
+      console.warn("Live token fallback:", formatFriendlyAiError(err));
+      res.status(200).json({
+        ok: false,
+        fallbackRequired: true,
+        error: formatFriendlyAiError(err)
       });
     }
   });
@@ -6589,7 +6979,7 @@ async function startServer() {
         balanceHistory: minuteLedger
       });
     } catch (err) {
-      console.error("Chat turn error:", err);
+      console.warn("Chat turn fallback:", formatFriendlyAiError(err));
       let currentBalance;
       try {
         const currentUserId = authenticateExistingRequest(req);

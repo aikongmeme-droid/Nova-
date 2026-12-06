@@ -9,6 +9,7 @@ import {
   enrichBalanceState,
   getLocalDateKey,
   refreshDailyAllowance,
+  resolveDailyFreePlan,
 } from '../src/shared/billing';
 import { formatStarsPurchaseHistoryText } from '../src/shared/telegramStars';
 import type { MinuteLedgerItem, PaymentHistoryItem } from '../src/shared/userStateTypes';
@@ -37,6 +38,7 @@ db.exec(`
     last_reset_date TEXT NOT NULL,
     free_seconds_remaining INTEGER NOT NULL,
     paid_seconds_remaining INTEGER NOT NULL,
+    first_seen_timestamp INTEGER,
     last_free_reset_at INTEGER,
     next_free_reset_at INTEGER,
     updated_at INTEGER NOT NULL
@@ -82,6 +84,7 @@ db.exec(`
     stars_amount INTEGER NOT NULL,
     star_usd_rate REAL NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending', 'paid', 'failed')),
+    invoice_payload TEXT,
     invoice_url TEXT,
     telegram_charge_id TEXT UNIQUE,
     created_at INTEGER NOT NULL,
@@ -124,6 +127,16 @@ if (!balanceColumns.some((c) => c.name === 'next_free_reset_at')) {
 }
 if (!balanceColumns.some((c) => c.name === 'last_free_reset_at')) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN last_free_reset_at INTEGER`);
+}
+if (!balanceColumns.some((c) => c.name === 'first_seen_timestamp')) {
+  db.exec(`ALTER TABLE user_balances ADD COLUMN first_seen_timestamp INTEGER`);
+}
+
+const paymentColumns = db
+  .prepare(`PRAGMA table_info(payment_orders)`)
+  .all() as Array<{ name: string }>;
+if (!paymentColumns.some((c) => c.name === 'invoice_payload')) {
+  db.exec(`ALTER TABLE payment_orders ADD COLUMN invoice_payload TEXT`);
 }
 
 const ledgerColumns = db
@@ -187,10 +200,18 @@ export interface PaymentOrder {
   seconds: number;
   starsAmount: number;
   status: 'pending' | 'paid' | 'failed';
+  invoicePayload?: string | null;
   invoiceUrl: string | null;
   telegramChargeId: string | null;
   createdAt: number;
   paidAt: number | null;
+}
+
+export interface UserPurchaseRecord {
+  chargeId: string;
+  stars: number;
+  minutesAdded: number;
+  date: number;
 }
 
 export function userExistsInDb(userId: string): boolean {
@@ -214,10 +235,17 @@ export function getOrRefreshUserBalanceWithMeta(
   balance: UsageBalanceState & {
     freeSeconds: number;
     paidSeconds: number;
+    freeSecondsLeft: number;
+    paidSecondsLeft: number;
     totalSecondsRemaining: number;
+    firstSeenTimestamp: number;
+    freeWindowStartTimestamp: number;
     lastFreeResetAt: number;
     nextFreeResetAt: number;
     secondsUntilDailyReset: number;
+    dayNumber: number;
+    dailyFreeMinutes: number;
+    dailyFreeSeconds: number;
   };
   isNewUser: boolean;
   didDailyReset: boolean;
@@ -226,7 +254,7 @@ export function getOrRefreshUserBalanceWithMeta(
   const dateKey = getLocalDateKey(tzOffsetMinutes, new Date(now));
   const existing = db
     .prepare(
-      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at
+      `SELECT user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, first_seen_timestamp, last_free_reset_at, next_free_reset_at, updated_at
        FROM user_balances WHERE user_id = ?`
     )
     .get(userId) as
@@ -235,17 +263,28 @@ export function getOrRefreshUserBalanceWithMeta(
         last_reset_date: string;
         free_seconds_remaining: number;
         paid_seconds_remaining: number;
+        first_seen_timestamp: number | null;
         last_free_reset_at: number | null;
         next_free_reset_at: number | null;
+        updated_at: number | null;
       }
     | undefined;
 
   if (!existing) {
+    const plan = resolveDailyFreePlan(now, now);
     const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     db.prepare(
-      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, last_free_reset_at, next_free_reset_at, updated_at)
-       VALUES (?, ?, ?, 0, ?, ?, ?)`
-    ).run(userId, dateKey, DAILY_FREE_SECONDS, now, nextFreeResetAt, now);
+      `INSERT INTO user_balances (user_id, last_reset_date, free_seconds_remaining, paid_seconds_remaining, first_seen_timestamp, last_free_reset_at, next_free_reset_at, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      dateKey,
+      plan.dailyFreeSeconds,
+      plan.firstSeenTimestamp,
+      now,
+      nextFreeResetAt,
+      now
+    );
 
     db.prepare(
       `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
@@ -253,10 +292,10 @@ export function getOrRefreshUserBalanceWithMeta(
     ).run(
       `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
       userId,
-      DAILY_FREE_SECONDS,
-      DAILY_FREE_SECONDS,
-      DAILY_FREE_SECONDS,
-      'Free 30-minute daily balance',
+      plan.dailyFreeSeconds,
+      plan.dailyFreeSeconds,
+      plan.dailyFreeSeconds,
+      `Free ${plan.dailyFreeMinutes}-minute daily balance (Day ${plan.dayNumber})`,
       now
     );
 
@@ -265,10 +304,15 @@ export function getOrRefreshUserBalanceWithMeta(
         {
           userId,
           lastResetDate: dateKey,
-          freeSecondsRemaining: DAILY_FREE_SECONDS,
+          freeSecondsRemaining: plan.dailyFreeSeconds,
           paidSecondsRemaining: 0,
+          firstSeenTimestamp: plan.firstSeenTimestamp,
+          freeWindowStartTimestamp: now,
           lastFreeResetAt: now,
           nextFreeResetAt,
+          dayNumber: plan.dayNumber,
+          dailyFreeMinutes: plan.dailyFreeMinutes,
+          dailyFreeSeconds: plan.dailyFreeSeconds,
         },
         now
       ),
@@ -277,11 +321,22 @@ export function getOrRefreshUserBalanceWithMeta(
     };
   }
 
+  const effectiveFirstSeen =
+    existing.first_seen_timestamp && existing.first_seen_timestamp > 0
+      ? existing.first_seen_timestamp
+      : existing.last_free_reset_at && existing.last_free_reset_at > 0
+        ? existing.last_free_reset_at
+        : existing.updated_at && existing.updated_at > 0
+          ? existing.updated_at
+          : now;
+
   const currentState: UsageBalanceState = {
     userId: existing.user_id,
     lastResetDate: existing.last_reset_date,
     freeSecondsRemaining: existing.free_seconds_remaining,
     paidSecondsRemaining: existing.paid_seconds_remaining,
+    firstSeenTimestamp: effectiveFirstSeen,
+    freeWindowStartTimestamp: existing.last_free_reset_at ?? undefined,
     lastFreeResetAt: existing.last_free_reset_at ?? undefined,
     nextFreeResetAt: existing.next_free_reset_at ?? undefined,
   };
@@ -302,16 +357,18 @@ export function getOrRefreshUserBalanceWithMeta(
     refreshed.lastResetDate !== currentState.lastResetDate;
   const didChangeSchedule =
     refreshed.nextFreeResetAt !== currentState.nextFreeResetAt ||
-    refreshed.lastFreeResetAt !== currentState.lastFreeResetAt;
+    refreshed.lastFreeResetAt !== currentState.lastFreeResetAt ||
+    existing.first_seen_timestamp !== effectiveFirstSeen;
 
   if (didRenewFreeAllowance || didChangeSchedule) {
     db.prepare(
       `UPDATE user_balances
-       SET last_reset_date = ?, free_seconds_remaining = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
+       SET last_reset_date = ?, free_seconds_remaining = ?, first_seen_timestamp = ?, last_free_reset_at = ?, next_free_reset_at = ?, updated_at = ?
        WHERE user_id = ?`
     ).run(
       refreshed.lastResetDate,
       refreshed.freeSecondsRemaining,
+      refreshed.firstSeenTimestamp ?? effectiveFirstSeen,
       refreshed.lastFreeResetAt ?? now,
       refreshed.nextFreeResetAt ?? now + DAILY_FREE_RESET_INTERVAL_MS,
       now,
@@ -319,17 +376,19 @@ export function getOrRefreshUserBalanceWithMeta(
     );
 
     if (didRenewFreeAllowance) {
+      const grantedSec = refreshed.dailyFreeSeconds ?? refreshed.freeSecondsRemaining ?? DAILY_FREE_SECONDS;
+      const grantedMin = refreshed.dailyFreeMinutes ?? Math.max(1, Math.round(grantedSec / 60));
       const renewalNote =
         didCycle24h && currentState.freeSecondsRemaining > 0
-          ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
-          : `Daily 24h free 30m renewal (${dateKey})`;
+          ? `Daily 24h reset (leftover cleared, +${grantedMin}m · ${dateKey})`
+          : `Daily 24h free ${grantedMin}m renewal (${dateKey})`;
       db.prepare(
         `INSERT INTO minute_ledger (id, user_id, type, delta_seconds, source, balance_after_seconds, free_deducted_seconds, paid_deducted_seconds, free_seconds_after, paid_seconds_after, note, created_at)
          VALUES (?, ?, 'daily_free_grant', ?, 'free', ?, 0, 0, ?, ?, ?, ?)`
       ).run(
         `grant_${now}_${Math.random().toString(36).slice(2, 6)}`,
         userId,
-        DAILY_FREE_SECONDS,
+        grantedSec,
         refreshed.freeSecondsRemaining + refreshed.paidSecondsRemaining,
         refreshed.freeSecondsRemaining,
         refreshed.paidSecondsRemaining,
@@ -352,10 +411,17 @@ export function getOrRefreshUserBalance(
 ): UsageBalanceState & {
   freeSeconds: number;
   paidSeconds: number;
+  freeSecondsLeft: number;
+  paidSecondsLeft: number;
   totalSecondsRemaining: number;
+  firstSeenTimestamp: number;
+  freeWindowStartTimestamp: number;
   lastFreeResetAt: number;
   nextFreeResetAt: number;
   secondsUntilDailyReset: number;
+  dayNumber: number;
+  dailyFreeMinutes: number;
+  dailyFreeSeconds: number;
 } {
   return getOrRefreshUserBalanceWithMeta(userId, tzOffsetMinutes).balance;
 }
@@ -456,15 +522,7 @@ export function applyUsageTick(
   userId: string,
   elapsedSeconds: number,
   tzOffsetMinutes = 0
-): UsageBalanceState & {
-  freeSeconds: number;
-  paidSeconds: number;
-  totalSecondsRemaining: number;
-  lastFreeResetAt: number;
-  nextFreeResetAt: number;
-  secondsUntilDailyReset: number;
-  exhausted: boolean;
-} {
+): ReturnType<typeof enrichBalanceState> & { exhausted: boolean } {
   const current = getOrRefreshUserBalance(userId, tzOffsetMinutes);
   const { nextBalance, freeDeductedSeconds, paidDeductedSeconds, exhausted } =
     deductUsageSeconds(current, elapsedSeconds);
@@ -701,20 +759,22 @@ export function createPaymentOrder(order: {
   minutes: number;
   seconds: number;
   starsAmount: number;
+  invoicePayload?: string | null;
   invoiceUrl: string | null;
 }): PaymentOrder {
   const now = Date.now();
   db.prepare(
     `INSERT INTO payment_orders (
        order_id, user_id, usd_amount, minutes, seconds, stars_amount,
-       star_usd_rate, status, invoice_url, created_at
-     ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', ?, ?)`
+       star_usd_rate, status, invoice_payload, invoice_url, created_at
+     ) VALUES (?, ?, 0, ?, ?, ?, 0, 'pending', ?, ?, ?)`
   ).run(
     order.orderId,
     order.userId,
     order.minutes,
     order.seconds,
     order.starsAmount,
+    order.invoicePayload ?? null,
     order.invoiceUrl,
     now
   );
@@ -746,6 +806,7 @@ export function getPaymentOrder(orderId: string): PaymentOrder | null {
         seconds: number;
         stars_amount: number;
         status: 'pending' | 'paid' | 'failed';
+        invoice_payload: string | null;
         invoice_url: string | null;
         telegram_charge_id: string | null;
         created_at: number;
@@ -761,6 +822,43 @@ export function getPaymentOrder(orderId: string): PaymentOrder | null {
     seconds: row.seconds,
     starsAmount: row.stars_amount,
     status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at,
+  };
+}
+
+export function getPaymentOrderByPayload(invoicePayload: string): PaymentOrder | null {
+  if (!invoicePayload) return null;
+  const row = db
+    .prepare(`SELECT * FROM payment_orders WHERE invoice_payload = ? LIMIT 1`)
+    .get(invoicePayload) as
+    | {
+        order_id: string;
+        user_id: string;
+        minutes: number;
+        seconds: number;
+        stars_amount: number;
+        status: 'pending' | 'paid' | 'failed';
+        invoice_payload: string | null;
+        invoice_url: string | null;
+        telegram_charge_id: string | null;
+        created_at: number;
+        paid_at: number | null;
+      }
+    | undefined;
+
+  if (!row) return null;
+  return {
+    orderId: row.order_id,
+    userId: row.user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
     invoiceUrl: row.invoice_url,
     telegramChargeId: row.telegram_charge_id,
     createdAt: row.created_at,
@@ -783,6 +881,7 @@ export function getPaidOrdersForUser(userId: string, limit = 300): PaymentOrder[
     seconds: number;
     stars_amount: number;
     status: 'pending' | 'paid' | 'failed';
+    invoice_payload: string | null;
     invoice_url: string | null;
     telegram_charge_id: string | null;
     created_at: number;
@@ -796,10 +895,20 @@ export function getPaidOrdersForUser(userId: string, limit = 300): PaymentOrder[
     seconds: row.seconds,
     starsAmount: row.stars_amount,
     status: row.status,
+    invoicePayload: row.invoice_payload ?? null,
     invoiceUrl: row.invoice_url,
     telegramChargeId: row.telegram_charge_id,
     createdAt: row.created_at,
     paidAt: row.paid_at,
+  }));
+}
+
+export function getPurchasesForUser(userId: string, limit = 300): UserPurchaseRecord[] {
+  return getPaidOrdersForUser(userId, limit).map((o) => ({
+    chargeId: o.telegramChargeId || o.orderId,
+    stars: o.starsAmount,
+    minutesAdded: o.minutes,
+    date: o.paidAt ?? o.createdAt,
   }));
 }
 

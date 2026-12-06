@@ -9,6 +9,7 @@ import {
   getLocalDateKey,
   getStarPackage,
   refreshDailyAllowance,
+  resolveDailyFreePlan,
   resolveNovaMode,
 } from './billing';
 import {
@@ -44,7 +45,7 @@ import {
   selectPersonalityAwareEmotion,
 } from './personality';
 import {
-  buildSignedInvoicePayload,
+  buildPackInvoicePayload,
   extractNumericTelegramUserId,
   formatStarsPurchaseHistoryText,
   parseInvoicePayload,
@@ -195,9 +196,20 @@ interface EdgeOperationEntry {
   createdAt: number;
 }
 
+interface EdgePurchaseEntry {
+  chargeId: string;
+  stars: number;
+  minutesAdded: number;
+  date: number;
+}
+
 interface EdgeUserRecord {
   userId: string;
   telegramUserId: string | null;
+  firstSeenTimestamp?: number;
+  freeSecondsLeft?: number;
+  freeWindowStartTimestamp?: number;
+  paidSecondsLeft?: number;
   freeSeconds?: number;
   paidSeconds?: number;
   lastFreeResetAt?: number;
@@ -211,6 +223,7 @@ interface EdgeUserRecord {
   };
   history: EdgeHistoryEntry[];
   memories: EdgeMemoryEntry[];
+  purchases?: EdgePurchaseEntry[];
   operations: EdgeOperationEntry[];
   payments: PaymentHistoryItem[];
   minuteLedger: MinuteLedgerItem[];
@@ -226,6 +239,7 @@ interface EdgePaymentOrder {
   seconds: number;
   starsAmount: number;
   status: 'pending' | 'paid' | 'failed';
+  invoicePayload?: string | null;
   invoiceUrl: string | null;
   telegramChargeId: string | null;
   createdAt: number;
@@ -244,6 +258,10 @@ function legacyUserKvKey(rawUserId: string): string | null {
 
 function orderKvKey(orderId: string): string {
   return `order:${orderId}`;
+}
+
+function payloadKvKey(payload: string): string {
+  return `invpayload:${payload}`;
 }
 
 function chargeKvKey(chargeId: string): string {
@@ -276,7 +294,15 @@ function appendMemoryFactEdge(record: EdgeUserRecord, rawFact?: string | null): 
 }
 
 function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): void {
-  const enriched = enrichBalanceState(record.balance, nowMs);
+  const enriched = enrichBalanceState(
+    {
+      ...record.balance,
+      firstSeenTimestamp: record.firstSeenTimestamp ?? record.balance.firstSeenTimestamp,
+      freeWindowStartTimestamp:
+        record.freeWindowStartTimestamp ?? record.balance.freeWindowStartTimestamp,
+    },
+    nowMs
+  );
   record.balance = {
     userId: record.userId,
     lastResetDate: enriched.lastResetDate,
@@ -284,12 +310,33 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
     paidSecondsRemaining: enriched.paidSecondsRemaining,
     freeSeconds: enriched.freeSeconds,
     paidSeconds: enriched.paidSeconds,
+    freeSecondsLeft: enriched.freeSecondsLeft,
+    paidSecondsLeft: enriched.paidSecondsLeft,
+    firstSeenTimestamp: enriched.firstSeenTimestamp,
+    freeWindowStartTimestamp: enriched.freeWindowStartTimestamp,
     lastFreeResetAt: enriched.lastFreeResetAt,
     nextFreeResetAt: enriched.nextFreeResetAt,
+    dayNumber: enriched.dayNumber,
+    dailyFreeMinutes: enriched.dailyFreeMinutes,
+    dailyFreeSeconds: enriched.dailyFreeSeconds,
   };
+  record.firstSeenTimestamp = enriched.firstSeenTimestamp;
+  record.freeSecondsLeft = enriched.freeSecondsLeft;
+  record.freeWindowStartTimestamp = enriched.freeWindowStartTimestamp;
+  record.paidSecondsLeft = enriched.paidSecondsLeft;
   record.freeSeconds = enriched.freeSeconds;
   record.paidSeconds = enriched.paidSeconds;
   record.lastFreeResetAt = enriched.lastFreeResetAt;
+  if (!Array.isArray(record.purchases)) {
+    record.purchases = Array.isArray(record.operations)
+      ? record.operations.map((op) => ({
+          chargeId: op.telegramChargeId || op.id,
+          stars: op.starsAmount,
+          minutesAdded: op.minutes,
+          date: op.createdAt,
+        }))
+      : [];
+  }
   if (!Array.isArray(record.minuteLedger)) {
     record.minuteLedger = [];
   }
@@ -419,33 +466,45 @@ async function getOrCreateUserRecord(
 
   if (!existing) {
     const now = Date.now();
+    const plan = resolveDailyFreePlan(now, now);
     const nextFreeResetAt = now + DAILY_FREE_RESET_INTERVAL_MS;
     const ledgerEntry: MinuteLedgerItem = {
       id: `grant_${now}`,
       type: 'daily_free_grant',
-      deltaSeconds: DAILY_FREE_SECONDS,
+      deltaSeconds: plan.dailyFreeSeconds,
       source: 'free',
-      balanceAfterSeconds: DAILY_FREE_SECONDS,
-      freeSecondsAfter: DAILY_FREE_SECONDS,
+      balanceAfterSeconds: plan.dailyFreeSeconds,
+      freeSecondsAfter: plan.dailyFreeSeconds,
       paidSecondsAfter: 0,
-      note: 'Free 30-minute daily balance',
+      note: `Free ${plan.dailyFreeMinutes}-minute daily balance (Day ${plan.dayNumber})`,
       createdAt: now,
     };
     const created: EdgeUserRecord = {
       userId,
       telegramUserId: extractNumericTelegramUserId(userId),
-      freeSeconds: DAILY_FREE_SECONDS,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeSecondsLeft: plan.dailyFreeSeconds,
+      freeWindowStartTimestamp: now,
+      paidSecondsLeft: 0,
+      freeSeconds: plan.dailyFreeSeconds,
       paidSeconds: 0,
       lastFreeResetAt: now,
       balance: {
         userId,
         lastResetDate: dateKey,
-        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        freeSecondsRemaining: plan.dailyFreeSeconds,
         paidSecondsRemaining: 0,
-        freeSeconds: DAILY_FREE_SECONDS,
+        freeSeconds: plan.dailyFreeSeconds,
         paidSeconds: 0,
+        freeSecondsLeft: plan.dailyFreeSeconds,
+        paidSecondsLeft: 0,
+        firstSeenTimestamp: plan.firstSeenTimestamp,
+        freeWindowStartTimestamp: now,
         lastFreeResetAt: now,
         nextFreeResetAt,
+        dayNumber: plan.dayNumber,
+        dailyFreeMinutes: plan.dailyFreeMinutes,
+        dailyFreeSeconds: plan.dailyFreeSeconds,
       },
       settings: {
         memoryEnabled: true,
@@ -456,6 +515,7 @@ async function getOrCreateUserRecord(
       },
       history: [],
       memories: [],
+      purchases: [],
       operations: [],
       payments: [],
       minuteLedger: [ledgerEntry],
@@ -470,60 +530,115 @@ async function getOrCreateUserRecord(
     };
   }
 
+  const refreshNow = Date.now();
+  const initialFirstSeen =
+    typeof existing.firstSeenTimestamp === 'number' && existing.firstSeenTimestamp > 0
+      ? existing.firstSeenTimestamp
+      : typeof existing.balance?.firstSeenTimestamp === 'number' &&
+          existing.balance.firstSeenTimestamp > 0
+        ? existing.balance.firstSeenTimestamp
+        : typeof existing.freeWindowStartTimestamp === 'number' &&
+            existing.freeWindowStartTimestamp > 0
+          ? existing.freeWindowStartTimestamp
+          : typeof existing.lastFreeResetAt === 'number' && existing.lastFreeResetAt > 0
+            ? existing.lastFreeResetAt
+            : typeof existing.balance?.lastFreeResetAt === 'number' &&
+                existing.balance.lastFreeResetAt > 0
+              ? existing.balance.lastFreeResetAt
+              : typeof existing.updatedAt === 'number' && existing.updatedAt > 0
+                ? existing.updatedAt
+                : refreshNow;
+
+  const initialWindowStart =
+    typeof existing.freeWindowStartTimestamp === 'number' && existing.freeWindowStartTimestamp > 0
+      ? existing.freeWindowStartTimestamp
+      : typeof existing.balance?.freeWindowStartTimestamp === 'number' &&
+          existing.balance.freeWindowStartTimestamp > 0
+        ? existing.balance.freeWindowStartTimestamp
+        : typeof existing.lastFreeResetAt === 'number' && existing.lastFreeResetAt > 0
+          ? existing.lastFreeResetAt
+          : existing.balance?.lastFreeResetAt;
+
   // Hydrate top-level KV fields if present on older snapshots
   if (!existing.balance) {
     existing.balance = {
       userId,
       lastResetDate: dateKey,
-      freeSecondsRemaining: typeof existing.freeSeconds === 'number' ? existing.freeSeconds : 0,
-      paidSecondsRemaining: typeof existing.paidSeconds === 'number' ? existing.paidSeconds : 0,
-      lastFreeResetAt: existing.lastFreeResetAt,
+      freeSecondsRemaining:
+        typeof existing.freeSecondsLeft === 'number'
+          ? existing.freeSecondsLeft
+          : typeof existing.freeSeconds === 'number'
+            ? existing.freeSeconds
+            : 0,
+      paidSecondsRemaining:
+        typeof existing.paidSecondsLeft === 'number'
+          ? existing.paidSecondsLeft
+          : typeof existing.paidSeconds === 'number'
+            ? existing.paidSeconds
+            : 0,
+      firstSeenTimestamp: initialFirstSeen,
+      freeWindowStartTimestamp: initialWindowStart,
+      lastFreeResetAt: initialWindowStart,
     };
   } else {
+    existing.balance.firstSeenTimestamp = initialFirstSeen;
+    if (
+      typeof existing.balance.freeWindowStartTimestamp !== 'number' &&
+      typeof initialWindowStart === 'number'
+    ) {
+      existing.balance.freeWindowStartTimestamp = initialWindowStart;
+    }
     if (
       typeof existing.balance.lastFreeResetAt !== 'number' &&
-      typeof existing.lastFreeResetAt === 'number'
+      typeof initialWindowStart === 'number'
     ) {
-      existing.balance.lastFreeResetAt = existing.lastFreeResetAt;
+      existing.balance.lastFreeResetAt = initialWindowStart;
     }
-    if (
-      typeof existing.balance.freeSecondsRemaining !== 'number' &&
-      typeof existing.freeSeconds === 'number'
-    ) {
-      existing.balance.freeSecondsRemaining = existing.freeSeconds;
+    if (typeof existing.balance.freeSecondsRemaining !== 'number') {
+      if (typeof existing.freeSecondsLeft === 'number') {
+        existing.balance.freeSecondsRemaining = existing.freeSecondsLeft;
+      } else if (typeof existing.freeSeconds === 'number') {
+        existing.balance.freeSecondsRemaining = existing.freeSeconds;
+      }
     }
-    if (
-      typeof existing.balance.paidSecondsRemaining !== 'number' &&
-      typeof existing.paidSeconds === 'number'
-    ) {
-      existing.balance.paidSecondsRemaining = existing.paidSeconds;
+    if (typeof existing.balance.paidSecondsRemaining !== 'number') {
+      if (typeof existing.paidSecondsLeft === 'number') {
+        existing.balance.paidSecondsRemaining = existing.paidSecondsLeft;
+      } else if (typeof existing.paidSeconds === 'number') {
+        existing.balance.paidSecondsRemaining = existing.paidSeconds;
+      }
     }
   }
 
-  const refreshNow = Date.now();
   const prevFreeBeforeRefresh = Math.max(0, existing.balance.freeSecondsRemaining);
   const prevLastResetDate = existing.balance.lastResetDate;
   const prevNextFreeResetAt = existing.balance.nextFreeResetAt;
-  const prevLastFreeResetAt = existing.balance.lastFreeResetAt;
+  const prevWindowStart =
+    existing.balance.freeWindowStartTimestamp ?? existing.balance.lastFreeResetAt;
 
   const refreshed = refreshDailyAllowance(existing.balance, dateKey, refreshNow);
-  let dirty = migratedLegacy;
+  let dirty =
+    migratedLegacy ||
+    existing.firstSeenTimestamp !== refreshed.firstSeenTimestamp ||
+    existing.freeWindowStartTimestamp !== refreshed.freeWindowStartTimestamp ||
+    existing.freeSecondsLeft !== refreshed.freeSecondsRemaining ||
+    existing.paidSecondsLeft !== refreshed.paidSecondsRemaining;
   const didCycle24h =
     (typeof prevNextFreeResetAt === 'number' &&
       Number.isFinite(prevNextFreeResetAt) &&
       prevNextFreeResetAt > 0 &&
       refreshNow >= prevNextFreeResetAt) ||
-    (typeof prevLastFreeResetAt === 'number' &&
-      Number.isFinite(prevLastFreeResetAt) &&
-      prevLastFreeResetAt > 0 &&
-      refreshNow - prevLastFreeResetAt >= DAILY_FREE_RESET_INTERVAL_MS);
+    (typeof prevWindowStart === 'number' &&
+      Number.isFinite(prevWindowStart) &&
+      prevWindowStart > 0 &&
+      refreshNow - prevWindowStart >= DAILY_FREE_RESET_INTERVAL_MS);
   const didRenewFreeAllowance =
     didCycle24h ||
     refreshed.freeSecondsRemaining !== prevFreeBeforeRefresh ||
     refreshed.lastResetDate !== prevLastResetDate;
   const didChangeSchedule =
     refreshed.nextFreeResetAt !== prevNextFreeResetAt ||
-    refreshed.lastFreeResetAt !== prevLastFreeResetAt ||
+    refreshed.lastFreeResetAt !== prevWindowStart ||
     existing.freeSeconds !== refreshed.freeSecondsRemaining ||
     existing.paidSeconds !== refreshed.paidSecondsRemaining ||
     existing.lastFreeResetAt !== refreshed.lastFreeResetAt;
@@ -538,14 +653,16 @@ async function getOrCreateUserRecord(
   if (didRenewFreeAllowance || didChangeSchedule) {
     existing.balance = refreshed;
     if (didRenewFreeAllowance) {
+      const grantedSec = refreshed.dailyFreeSeconds ?? refreshed.freeSecondsRemaining ?? DAILY_FREE_SECONDS;
+      const grantedMin = refreshed.dailyFreeMinutes ?? Math.max(1, Math.round(grantedSec / 60));
       const renewalNote =
         didCycle24h && prevFreeBeforeRefresh > 0
-          ? `Daily 24h reset (leftover cleared, +30m · ${dateKey})`
-          : `Daily 24h free 30m renewal (${dateKey})`;
+          ? `Daily 24h reset (leftover cleared, +${grantedMin}m · ${dateKey})`
+          : `Daily 24h free ${grantedMin}m renewal (${dateKey})`;
       existing.minuteLedger.unshift({
         id: `grant_${refreshNow}`,
         type: 'daily_free_grant',
-        deltaSeconds: DAILY_FREE_SECONDS,
+        deltaSeconds: grantedSec,
         source: 'free',
         balanceAfterSeconds:
           refreshed.freeSecondsRemaining + Math.max(0, refreshed.paidSecondsRemaining),
@@ -569,6 +686,15 @@ async function getOrCreateUserRecord(
   }
   if (!Array.isArray(existing.operations)) {
     existing.operations = [];
+    dirty = true;
+  }
+  if (!Array.isArray(existing.purchases)) {
+    existing.purchases = existing.operations.map((op) => ({
+      chargeId: op.telegramChargeId || op.id,
+      stars: op.starsAmount,
+      minutesAdded: op.minutes,
+      date: op.createdAt,
+    }));
     dirty = true;
   }
   if (!Array.isArray(existing.history)) {
@@ -623,6 +749,13 @@ function buildUnifiedStateResponse(
     kvKey: userKvKey(record.userId),
     mode: resolveNovaMode(balance),
     balance,
+    firstSeenTimestamp: balance.firstSeenTimestamp,
+    freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
+    freeSecondsLeft: balance.freeSecondsLeft,
+    paidSecondsLeft: balance.paidSecondsLeft,
+    dayNumber: balance.dayNumber,
+    dailyFreeMinutes: balance.dailyFreeMinutes,
+    dailyFreeSeconds: balance.dailyFreeSeconds,
     freeSeconds: balance.freeSeconds,
     paidSeconds: balance.paidSeconds,
     lastFreeResetAt: balance.lastFreeResetAt,
@@ -633,6 +766,7 @@ function buildUnifiedStateResponse(
     ...(meta?.sessionToken ? { sessionToken: meta.sessionToken } : {}),
     history: record.history,
     memories: record.memories,
+    purchases: record.purchases ?? [],
     operations: record.operations,
     payments: record.payments,
     minuteLedger: record.minuteLedger,
@@ -1019,12 +1153,37 @@ async function creditEdgeOrderAtomic(params: {
     tzOffsetMinutes
   );
 
+  if (
+    Array.isArray(userRecord.purchases) &&
+    userRecord.purchases.some((p) => p.chargeId === telegramChargeId)
+  ) {
+    return {
+      credited: false,
+      alreadyProcessed: true,
+      order,
+      userRecord,
+    };
+  }
+
   userRecord.balance.paidSecondsRemaining =
     Math.max(0, userRecord.balance.paidSecondsRemaining) + order.seconds;
   syncRecordMirrorFields(userRecord, now);
   const balanceAfterTotal =
     Math.max(0, userRecord.balance.freeSecondsRemaining) +
     Math.max(0, userRecord.balance.paidSecondsRemaining);
+
+  if (!Array.isArray(userRecord.purchases)) {
+    userRecord.purchases = [];
+  }
+  userRecord.purchases.unshift({
+    chargeId: telegramChargeId,
+    stars: paidStarsAmount,
+    minutesAdded: order.minutes,
+    date: now,
+  });
+  if (userRecord.purchases.length > MAX_OPERATION_ITEMS) {
+    userRecord.purchases = userRecord.purchases.slice(0, MAX_OPERATION_ITEMS);
+  }
 
   userRecord.operations.unshift({
     id: telegramChargeId,
@@ -1626,14 +1785,14 @@ export async function handleEdgeApiRequest(
         if (targetRemaining < currentTotal) {
           const gap = currentTotal - targetRemaining;
           if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(60, Math.floor(body.elapsedSeconds)));
+            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
             secondsToDeduct = Math.min(gap, reqElapsed);
           } else {
-            secondsToDeduct = Math.min(60, gap);
+            secondsToDeduct = Math.min(120, gap);
           }
         }
       } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-        secondsToDeduct = Math.max(0, Math.min(30, Math.floor(body.elapsedSeconds)));
+        secondsToDeduct = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
       }
 
       if (secondsToDeduct > 0) {
@@ -1949,7 +2108,7 @@ export async function handleEdgeApiRequest(
     }
 
     const tz = Number(body.tzOffsetMinutes) || 0;
-    const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
+    const safeElapsed = Math.max(0, Math.min(120, Math.floor(Number(body.elapsedSeconds) || 0)));
     const { record } = await getOrCreateUserRecord(kv, userId, tz);
 
     let exhausted = false;
@@ -2032,14 +2191,9 @@ export async function handleEdgeApiRequest(
     const canonicalUserId = toCanonicalUserId(userId) || userId;
     const numericTgId = extractNumericTelegramUserId(canonicalUserId);
 
-    const payload = await buildSignedInvoicePayload({
-      orderId,
-      userId: canonicalUserId,
-      minutes: pkg.minutes,
-      secret: botToken,
-    });
-
     const now = Date.now();
+    const payload = buildPackInvoicePayload(pkg.minutes, canonicalUserId, now);
+
     const order: EdgePaymentOrder = {
       orderId,
       userId: canonicalUserId,
@@ -2048,12 +2202,14 @@ export async function handleEdgeApiRequest(
       seconds: pkg.seconds,
       starsAmount: pkg.stars,
       status: 'pending',
+      invoicePayload: payload,
       invoiceUrl: null,
       telegramChargeId: null,
       createdAt: now,
       paidAt: null,
     };
     await kv.putJson(orderKvKey(orderId), order);
+    await kv.putJson(payloadKvKey(payload), { orderId });
 
     const { record: userRecordForInvoice } = await getOrCreateUserRecord(kv, canonicalUserId);
     userRecordForInvoice.payments.unshift({
@@ -2115,6 +2271,7 @@ export async function handleEdgeApiRequest(
       configured: true,
       selectedPackage: pkg,
       order,
+      invoiceLink: tgData.result,
       invoiceUrl: tgData.result,
       invoice_link: tgData.result,
       botUsername,
@@ -2214,7 +2371,11 @@ export async function handleEdgeApiRequest(
         };
       };
       const match = data.result?.transactions?.find((tx) => {
-        const parsed = parseInvoicePayload(tx.source?.invoice_payload);
+        const rawPl = tx.source?.invoice_payload;
+        if (existingOrder.invoicePayload && rawPl === existingOrder.invoicePayload) {
+          return tx.amount >= existingOrder.starsAmount;
+        }
+        const parsed = parseInvoicePayload(rawPl);
         return parsed.orderId === orderId && tx.amount >= existingOrder.starsAmount;
       });
       if (match) {
@@ -2239,6 +2400,7 @@ export async function handleEdgeApiRequest(
           lastFreeResetAt: bal.lastFreeResetAt,
           history: record.history,
           operations: record.operations,
+          purchases: record.purchases ?? [],
           payments: record.payments,
           minuteLedger: record.minuteLedger,
           balanceHistory: record.minuteLedger,
@@ -2261,6 +2423,7 @@ export async function handleEdgeApiRequest(
       freeSeconds: bal.freeSeconds,
       paidSeconds: bal.paidSeconds,
       lastFreeResetAt: bal.lastFreeResetAt,
+      purchases: record.purchases ?? [],
       payments: record.payments,
       minuteLedger: record.minuteLedger,
       balanceHistory: record.minuteLedger,
@@ -2304,10 +2467,15 @@ export async function handleEdgeApiRequest(
     if (update.pre_checkout_query) {
       const q = update.pre_checkout_query;
       const parsed = parseInvoicePayload(q.invoice_payload);
-      const storedOrder = parsed.orderId
-        ? await kv.getJson<EdgePaymentOrder>(orderKvKey(parsed.orderId))
+      const indexedOrder = await kv.getJson<{ orderId?: string }>(
+        payloadKvKey(q.invoice_payload)
+      );
+      const lookupOrderId = indexedOrder?.orderId || parsed.orderId;
+      const storedOrder = lookupOrderId
+        ? await kv.getJson<EdgePaymentOrder>(orderKvKey(lookupOrderId))
         : null;
       const pkg = resolvePackageEdge(undefined, parsed.minutes);
+      const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
       const sigValid = botToken
         ? await verifyInvoicePayloadSignature(parsed, botToken)
         : false;
@@ -2317,7 +2485,7 @@ export async function handleEdgeApiRequest(
         ((Boolean(storedOrder) &&
           storedOrder!.status === 'pending' &&
           q.total_amount >= storedOrder!.starsAmount) ||
-          (sigValid && Boolean(pkg) && q.total_amount >= pkg!.stars));
+          ((sigValid || isPackFormat) && Boolean(pkg) && q.total_amount >= pkg!.stars));
 
       if (botToken) {
         await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
@@ -2347,8 +2515,13 @@ export async function handleEdgeApiRequest(
       }
 
       const parsed = parseInvoicePayload(payment.invoice_payload);
+      const indexedOrder = await kv.getJson<{ orderId?: string }>(
+        payloadKvKey(payment.invoice_payload)
+      );
       const resolvedOrderId =
-        parsed.orderId || `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+        indexedOrder?.orderId ||
+        parsed.orderId ||
+        `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
       const existingOrder = await kv.getJson<EdgePaymentOrder>(
         orderKvKey(resolvedOrderId)
       );
@@ -2358,6 +2531,7 @@ export async function handleEdgeApiRequest(
         | undefined;
       if (!existingOrder) {
         const pkg = resolvePackageEdge(undefined, parsed.minutes);
+        const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(payment.invoice_payload.trim());
         const sigOk = botToken
           ? await verifyInvoicePayloadSignature(parsed, botToken)
           : false;
@@ -2366,12 +2540,12 @@ export async function handleEdgeApiRequest(
           : null;
         const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
         const targetUserId = payloadUserId || fromUserId;
-        const hasValidSignature = botToken ? sigOk : false;
+        const hasValidPayload = botToken ? sigOk || isPackFormat : isPackFormat;
         if (
           pkg &&
           targetUserId &&
           payment.total_amount >= pkg.stars &&
-          hasValidSignature
+          hasValidPayload
         ) {
           fallbackOrder = {
             userId: targetUserId,
@@ -2408,7 +2582,10 @@ export async function handleEdgeApiRequest(
               balance: creditedBalance,
               freeSeconds: creditedBalance.freeSeconds,
               paidSeconds: creditedBalance.paidSeconds,
+              freeSecondsLeft: creditedBalance.freeSecondsLeft,
+              paidSecondsLeft: creditedBalance.paidSecondsLeft,
               lastFreeResetAt: creditedBalance.lastFreeResetAt,
+              purchases: result.userRecord!.purchases ?? [],
               balanceHistory: result.userRecord!.minuteLedger,
               minuteLedger: result.userRecord!.minuteLedger,
               payments: result.userRecord!.payments,
@@ -2710,7 +2887,7 @@ export async function handleEdgeApiRequest(
 
       // Deduct voice elapsedSeconds ONLY after the AI turn succeeded and was not ignored
       if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
-        const safeElapsed = Math.max(0, Math.min(30, Math.floor(Number(body.elapsedSeconds) || 0)));
+        const safeElapsed = Math.max(0, Math.min(120, Math.floor(Number(body.elapsedSeconds) || 0)));
         if (safeElapsed > 0) {
           const deducted = deductUsageSeconds(record.balance, safeElapsed);
           record.balance = deducted.nextBalance;

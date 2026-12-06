@@ -125,10 +125,33 @@ export async function buildSignedInvoicePayload(params: {
   return compactJson.slice(0, 128);
 }
 
+export function buildPackInvoicePayload(
+  minutes: number,
+  userId: string,
+  timestamp = Date.now()
+): string {
+  const tgId = (extractNumericTelegramUserId(userId) || userId || 'anon').replace(/[^a-zA-Z0-9-]/g, '');
+  const prefix = `pack_${Math.trunc(minutes)}m_`;
+  const suffix = `_${Math.trunc(timestamp)}`;
+  const maxUserLen = Math.max(1, 128 - prefix.length - suffix.length);
+  return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
+}
+
 export function parseInvoicePayload(rawPayload: string | null | undefined): ParsedInvoicePayload {
   const raw = typeof rawPayload === 'string' ? rawPayload.trim() : '';
   if (!raw) {
     return { orderId: '', telegram_user_id: null, minutes: null, sig: null };
+  }
+
+  const packMatch = /^pack_(\d+)m_([^_]+)_(\d+)$/.exec(raw);
+  if (packMatch) {
+    const mins = Number(packMatch[1]);
+    return {
+      orderId: raw,
+      telegram_user_id: packMatch[2],
+      minutes: Number.isFinite(mins) && mins > 0 ? Math.trunc(mins) : null,
+      sig: null,
+    };
   }
 
   if (raw.startsWith('{')) {

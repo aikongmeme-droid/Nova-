@@ -8,6 +8,9 @@ import {
 
 interface TopTimerBarProps {
   totalSecondsRemaining: number;
+  freeSecondsRemaining?: number;
+  paidSecondsRemaining?: number;
+  dailyFreeMinutes?: number;
   nextFreeResetAt?: number;
   isMicActive: boolean;
   isLoadingBalance?: boolean;
@@ -16,8 +19,21 @@ interface TopTimerBarProps {
   onOpenHistoryDrawer: () => void;
 }
 
+function formatCompactBalanceDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  if (sec === 0) return '0м';
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins === 0) return `${remSec}с`;
+  if (remSec === 0) return `${mins}м`;
+  return `${mins}м ${remSec}с`;
+}
+
 export function TopTimerBar({
   totalSecondsRemaining,
+  freeSecondsRemaining,
+  paidSecondsRemaining,
+  dailyFreeMinutes,
   nextFreeResetAt,
   isMicActive,
   isLoadingBalance = false,
@@ -50,6 +66,14 @@ export function TopTimerBar({
   }, [isLoadingBalance, nextFreeResetAt, nowMs, onDailyResetReached]);
 
   const formatted = isLoadingBalance ? '--:--' : formatCountdownSeconds(totalSecondsRemaining);
+  const resolvedFreeSec =
+    typeof freeSecondsRemaining === 'number'
+      ? Math.max(0, freeSecondsRemaining)
+      : Math.max(0, totalSecondsRemaining);
+  const resolvedPaidSec =
+    typeof paidSecondsRemaining === 'number' ? Math.max(0, paidSecondsRemaining) : 0;
+  const freeLabel = formatCompactBalanceDuration(resolvedFreeSec);
+  const paidLabel = formatCompactBalanceDuration(resolvedPaidSec);
   const dailyResetSeconds = getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs);
   const dailyResetFormatted = format24hCountdown(dailyResetSeconds);
   const timerColorClass = isLoadingBalance
@@ -62,8 +86,8 @@ export function TopTimerBar({
 
   return (
     <header className="fixed inset-x-0 top-0 z-20 flex items-start justify-between px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 pointer-events-none">
-      {/* Top-Left Corner: Large, crisp, bright-green countdown timer digits + 24h free reset timer */}
-      <div className="pointer-events-auto flex flex-col items-start select-none">
+      {/* Top-Left Corner: Large, crisp, bright-green countdown timer digits + Free/Paid breakdown & 24h reset */}
+      <div className="pointer-events-auto flex flex-col items-start select-none min-w-0 pr-2">
         <div
           className="flex items-center gap-2"
           aria-label={
@@ -85,12 +109,31 @@ export function TopTimerBar({
             {formatted}
           </span>
         </div>
-        <span
+        <div
           data-testid="daily-reset-countdown"
-          className="mt-1 text-[11px] font-medium text-white/70 tabular-nums tracking-wide drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+          className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-white/80 tabular-nums tracking-wide leading-tight drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+          title={
+            typeof dailyFreeMinutes === 'number'
+              ? `Текущий лимит: ${dailyFreeMinutes} мин / 24ч`
+              : undefined
+          }
         >
-          {isLoadingBalance ? 'Loading balance...' : `24h free reset · ${dailyResetFormatted}`}
-        </span>
+          {isLoadingBalance ? (
+            <span>Loading balance...</span>
+          ) : (
+            <>
+              <span className="whitespace-nowrap">Беспл: {freeLabel}</span>
+              <span aria-hidden="true" className="text-white/45">
+                ·
+              </span>
+              <span className="whitespace-nowrap">Купл: {paidLabel}</span>
+              <span aria-hidden="true" className="text-white/45">
+                ·
+              </span>
+              <span className="whitespace-nowrap">↺ {dailyResetFormatted}</span>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Top-Right Corner: History & Memory drawer icon + Buy Minutes button */}

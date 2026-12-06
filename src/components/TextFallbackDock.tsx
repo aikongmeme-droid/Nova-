@@ -10,6 +10,7 @@ import {
 interface TextFallbackDockProps {
   visible: boolean;
   nextFreeResetAt?: number;
+  dailyFreeMinutes?: number;
   packages: readonly StarPackage[];
   onSelectPackage: (packageId: StarPackageId) => void;
   onUnlockMic: () => void;
@@ -18,6 +19,7 @@ interface TextFallbackDockProps {
 export function TextFallbackDock({
   visible,
   nextFreeResetAt,
+  dailyFreeMinutes = 30,
   packages,
   onSelectPackage,
   onUnlockMic,
@@ -60,7 +62,7 @@ export function TextFallbackDock({
           </button>
 
           <p className="text-xs text-white/80 leading-snug tabular-nums">
-            Daily 30m resets in <span className="text-white font-semibold">{resetLabel}</span> · Buy +50m / +100m Stars to unlock voice now.
+            Daily {dailyFreeMinutes}m resets in <span className="text-white font-semibold">{resetLabel}</span> · Buy +50m / +100m Stars to unlock voice now.
           </p>
         </div>
 

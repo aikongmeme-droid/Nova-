@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {
+  buildPackInvoicePayload,
   buildSignedInvoicePayload,
   parseInvoicePayload,
   resolveTelegramBotToken,
@@ -1460,6 +1461,7 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 3 G
       'key1:groq:openai/gpt-oss-120b',
       'key1:groq:openai/gpt-oss-20b',
       'key1:groq:qwen/qwen3.8-27b',
+      'key1:groq:llama-3.1-8b-instant',
       'key2:gemini:gemini-3.1-flash-lite',
     ]);
   } finally {
@@ -1525,6 +1527,174 @@ test('edgeApiHandler /api/chat uses Key #1 GROQ_API_KEY cleanly when GEMINI_API_
     globalThis.fetch = originalFetch;
   }
 });
+
+test('tiered NOVA_KV billing (Days 1-3 30m -> Day 4+ 5m), pack_ payload, purchases ledger, and 30s batch sync', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TIERED_STARS_KV_BOT';
+  const tgUserId = 77112233;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+  };
+
+  // Verify buildPackInvoicePayload & parseInvoicePayload format
+  const rawPack50 = buildPackInvoicePayload(50, String(tgUserId), 1700000001000);
+  assert.equal(rawPack50, `pack_50m_${tgUserId}_1700000001000`);
+  const parsedPack50 = parseInvoicePayload(rawPack50);
+  assert.equal(parsedPack50.minutes, 50);
+  assert.equal(parsedPack50.telegram_user_id, String(tgUserId));
+
+  const originalFetch = globalThis.fetch;
+  let capturedPayload = '';
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.endsWith('/createInvoiceLink')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { payload?: string };
+      capturedPayload = String(body.payload || '');
+      return new Response(
+        JSON.stringify({ ok: true, result: 'https://t.me/$pack_50_link' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    // 1. Initialize Day 1 user
+    const sRes = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const sJson = (await sRes!.json()) as {
+      sessionToken: string;
+      firstSeenTimestamp: number;
+      freeSecondsLeft: number;
+      paidSecondsLeft: number;
+      dailyFreeMinutes: number;
+      dayNumber: number;
+    };
+    assert.ok(sJson.firstSeenTimestamp > 0);
+    assert.equal(sJson.freeSecondsLeft, 1800);
+    assert.equal(sJson.paidSecondsLeft, 0);
+    assert.equal(sJson.dailyFreeMinutes, 30);
+    assert.equal(sJson.dayNumber, 1);
+
+    // 2. 30-second batch sync deducts full 30s without clipping
+    const batchRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sJson.sessionToken,
+        },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          elapsedSeconds: 30,
+          remainingSeconds: 1770,
+        }),
+      }),
+      env
+    );
+    const batchJson = (await batchRes!.json()) as {
+      freeSecondsLeft: number;
+      remainingSeconds: number;
+    };
+    assert.equal(batchJson.freeSecondsLeft, 1770);
+    assert.equal(batchJson.remainingSeconds, 1770);
+
+    // 3. Create Stars invoice -> returns invoiceLink and uses pack_50m_<id>_<ts> payload
+    const invRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/create-invoice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sJson.sessionToken,
+        },
+        body: JSON.stringify({ packageId: 'pack_50' }),
+      }),
+      env
+    );
+    const invJson = (await invRes!.json()) as { ok: boolean; invoiceLink: string };
+    assert.equal(invJson.ok, true);
+    assert.equal(invJson.invoiceLink, 'https://t.me/$pack_50_link');
+    assert.ok(capturedPayload.startsWith(`pack_50m_${tgUserId}_`));
+
+    // 4. Credit successful_payment -> adds to purchases array & paidSecondsLeft
+    const hookRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/telegram-webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: {
+            from: { id: tgUserId },
+            successful_payment: {
+              currency: 'XTR',
+              total_amount: 50,
+              invoice_payload: capturedPayload,
+              telegram_payment_charge_id: 'chg_pack50_kv_01',
+            },
+          },
+        }),
+      }),
+      env
+    );
+    const hookJson = (await hookRes!.json()) as { action: string; paidSeconds: number };
+    assert.equal(hookJson.action, 'credited');
+    assert.equal(hookJson.paidSeconds, 3000);
+
+    // 5. Simulate Day 4+ (firstSeenTimestamp 4 days ago, freeWindowStartTimestamp 25h ago)
+    const rawKv = JSON.parse(kv.map.get(`user:${tgUserId}`)!) as Record<string, any>;
+    const fourDaysAgo = Date.now() - 4 * 24 * 3600 * 1000;
+    const windowExpired = Date.now() - 25 * 3600 * 1000;
+    rawKv.firstSeenTimestamp = fourDaysAgo;
+    rawKv.freeWindowStartTimestamp = windowExpired;
+    rawKv.lastFreeResetAt = windowExpired;
+    rawKv.balance.firstSeenTimestamp = fourDaysAgo;
+    rawKv.balance.freeWindowStartTimestamp = windowExpired;
+    rawKv.balance.lastFreeResetAt = windowExpired;
+    rawKv.balance.nextFreeResetAt = windowExpired + 24 * 3600 * 1000;
+    await kv.put(`user:${tgUserId}`, JSON.stringify(rawKv));
+
+    const day4Res = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    const day4Json = (await day4Res!.json()) as {
+      firstSeenTimestamp: number;
+      freeSecondsLeft: number;
+      paidSecondsLeft: number;
+      remainingSeconds: number;
+      dailyFreeMinutes: number;
+      dayNumber: number;
+      purchases: Array<{ chargeId: string; stars: number; minutesAdded: number }>;
+    };
+    assert.equal(day4Json.firstSeenTimestamp, fourDaysAgo);
+    assert.equal(day4Json.dayNumber, 5);
+    assert.equal(day4Json.dailyFreeMinutes, 5);
+    assert.equal(day4Json.freeSecondsLeft, 300); // 5 minutes!
+    assert.equal(day4Json.paidSecondsLeft, 3000); // Never cleared!
+    assert.equal(day4Json.remainingSeconds, 3300); // Unified total 55m
+    assert.equal(day4Json.purchases.length, 1);
+    assert.equal(day4Json.purchases[0].chargeId, 'chg_pack50_kv_01');
+    assert.equal(day4Json.purchases[0].stars, 50);
+    assert.equal(day4Json.purchases[0].minutesAdded, 50);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 
 

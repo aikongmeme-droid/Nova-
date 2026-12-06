@@ -120,7 +120,7 @@ test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY
   assert.equal(fallbackData.fallbackRequired, true);
 });
 
-test('POST /api/chat runs 3 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
+test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
   const env: EdgeApiEnv = {
     NOVA_KV: createMemoryKv(),
     SESSION_SECRET: 'test-secret-123',
@@ -138,11 +138,10 @@ test('POST /api/chat runs 3 Groq models sequentially on 429/503 without charging
       messages?: Array<{ role: string; content: string }>;
     };
     calledModels.push(parsed.model || '');
-    if (calledModels.length === 1) {
-      return new Response('rate limit', { status: 429 });
-    }
-    if (calledModels.length === 2) {
-      return new Response('overloaded', { status: 503 });
+    if (calledModels.length <= 3) {
+      return new Response('rate limit / overloaded', {
+        status: calledModels.length === 1 ? 429 : 503,
+      });
     }
     seenMessagesCount = Array.isArray(parsed.messages) ? parsed.messages.length : 0;
     return new Response(
@@ -194,6 +193,7 @@ test('POST /api/chat runs 3 Groq models sequentially on 429/503 without charging
       'openai/gpt-oss-120b',
       'openai/gpt-oss-20b',
       'qwen/qwen3.8-27b',
+      'llama-3.1-8b-instant',
     ]);
     assert.ok(seenMessagesCount <= 7);
 
@@ -229,6 +229,12 @@ test('POST /api/chat runs 3 Groq models sequentially on 429/503 without charging
     assert.equal(failData.ok, false);
     assert.equal(failData.minutesDeducted, false);
     assert.equal(failData.balance?.totalSecondsRemaining, 1800);
+    assert.deepEqual(calledModels, [
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'qwen/qwen3.8-27b',
+      'llama-3.1-8b-instant',
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -1,5 +1,9 @@
 export const DAILY_FREE_MINUTES = 30;
-export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 1800 seconds
+export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 1800 seconds (Days 1-3)
+export const FIRST_3_DAYS_FREE_MINUTES = 30;
+export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 1800 seconds
+export const AFTER_3_DAYS_FREE_MINUTES = 5;
+export const AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60; // 300 seconds
 export const DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export type StarPackageId = 'pack_50' | 'pack_100';
@@ -34,6 +38,37 @@ export function getStarPackage(packageId: string | null | undefined): StarPackag
   return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
 }
 
+/**
+ * Calculates the user's current day number since first entry and their 24h free minute allowance:
+ * - Days 1–3 (`dayNumber <= 3`): 30 free minutes (1800s) every 24h
+ * - Day 4+ (`dayNumber >= 4`): 5 free minutes (300s) every 24h
+ */
+export function resolveDailyFreePlan(
+  firstSeenTimestamp?: number | null,
+  nowMs = Date.now()
+): {
+  firstSeenTimestamp: number;
+  dayNumber: number;
+  dailyFreeMinutes: number;
+  dailyFreeSeconds: number;
+} {
+  const effectiveFirstSeen =
+    typeof firstSeenTimestamp === 'number' &&
+    Number.isFinite(firstSeenTimestamp) &&
+    firstSeenTimestamp > 0
+      ? Math.min(firstSeenTimestamp, nowMs)
+      : nowMs;
+  const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
+  const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
+  const isFirstThreeDays = dayNumber <= 3;
+  return {
+    firstSeenTimestamp: effectiveFirstSeen,
+    dayNumber,
+    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
+    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS,
+  };
+}
+
 export interface UsageBalanceState {
   userId: string;
   lastResetDate: string;
@@ -41,8 +76,15 @@ export interface UsageBalanceState {
   paidSecondsRemaining: number;
   freeSeconds?: number;
   paidSeconds?: number;
+  freeSecondsLeft?: number;
+  paidSecondsLeft?: number;
+  firstSeenTimestamp?: number;
+  freeWindowStartTimestamp?: number;
   lastFreeResetAt?: number;
   nextFreeResetAt?: number;
+  dayNumber?: number;
+  dailyFreeMinutes?: number;
+  dailyFreeSeconds?: number;
 }
 
 export type NovaMode = 'VOICE_FREE' | 'VOICE_PAID' | 'TEXT_ONLY';
@@ -57,7 +99,7 @@ export function resolveNovaMode(balance: {
 }
 
 /**
- * Microphone access is enabled while daily free 30 minutes remain
+ * Microphone access is enabled while daily free minutes remain
  * or while paid Stars minutes remain on the user's balance.
  */
 export function canActivateMicrophone(balance: {
@@ -79,38 +121,79 @@ export function getLocalDateKey(timezoneOffsetMinutes = 0, now = new Date()): st
 }
 
 /**
- * Every 24 hours (when `nowMs >= nextFreeResetAt` or `nowMs - lastFreeResetAt >= 24h`),
- * restores the daily 30-minute free allowance (1800s) without ever touching purchased paid minutes.
+ * Every 24 hours (when `nowMs >= nextFreeResetAt` or `nowMs - freeWindowStartTimestamp >= 24h`),
+ * replaces expired unused free seconds with the user's current daily tier
+ * (Days 1–3: 1800s / 30m, Day 4+: 300s / 5m) without ever touching purchased paid minutes.
  */
 export function refreshDailyAllowance(
   balance: UsageBalanceState,
   currentDateKey: string,
   nowMs = Date.now()
 ): UsageBalanceState {
+  const windowAnchor =
+    typeof balance.freeWindowStartTimestamp === 'number' &&
+    Number.isFinite(balance.freeWindowStartTimestamp) &&
+    balance.freeWindowStartTimestamp > 0
+      ? balance.freeWindowStartTimestamp
+      : typeof balance.lastFreeResetAt === 'number' &&
+          Number.isFinite(balance.lastFreeResetAt) &&
+          balance.lastFreeResetAt > 0
+        ? balance.lastFreeResetAt
+        : typeof balance.nextFreeResetAt === 'number' &&
+            Number.isFinite(balance.nextFreeResetAt) &&
+            balance.nextFreeResetAt > 0
+          ? balance.nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS
+          : nowMs;
+
+  const firstSeenAnchor =
+    typeof balance.firstSeenTimestamp === 'number' &&
+    Number.isFinite(balance.firstSeenTimestamp) &&
+    balance.firstSeenTimestamp > 0
+      ? balance.firstSeenTimestamp
+      : windowAnchor;
+
+  const plan = resolveDailyFreePlan(firstSeenAnchor, nowMs);
+
   const hasNextReset =
     typeof balance.nextFreeResetAt === 'number' &&
     Number.isFinite(balance.nextFreeResetAt) &&
     balance.nextFreeResetAt > 0;
 
-  const hasLastReset =
-    typeof balance.lastFreeResetAt === 'number' &&
-    Number.isFinite(balance.lastFreeResetAt) &&
-    balance.lastFreeResetAt > 0;
+  const hasWindowStart =
+    (typeof balance.freeWindowStartTimestamp === 'number' &&
+      Number.isFinite(balance.freeWindowStartTimestamp) &&
+      balance.freeWindowStartTimestamp > 0) ||
+    (typeof balance.lastFreeResetAt === 'number' &&
+      Number.isFinite(balance.lastFreeResetAt) &&
+      balance.lastFreeResetAt > 0);
 
-  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
-  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
 
-  if (!hasNextReset && !hasLastReset) {
+  if (!hasNextReset && !hasWindowStart) {
     if (balance.lastResetDate !== currentDateKey) {
       return {
         ...balance,
         lastResetDate: currentDateKey,
-        freeSecondsRemaining: DAILY_FREE_SECONDS,
+        freeSecondsRemaining: plan.dailyFreeSeconds,
         paidSecondsRemaining: paid,
-        freeSeconds: DAILY_FREE_SECONDS,
+        freeSeconds: plan.dailyFreeSeconds,
         paidSeconds: paid,
+        freeSecondsLeft: plan.dailyFreeSeconds,
+        paidSecondsLeft: paid,
+        firstSeenTimestamp: plan.firstSeenTimestamp,
+        freeWindowStartTimestamp: nowMs,
         lastFreeResetAt: nowMs,
         nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+        dayNumber: plan.dayNumber,
+        dailyFreeMinutes: plan.dailyFreeMinutes,
+        dailyFreeSeconds: plan.dailyFreeSeconds,
       };
     }
     return {
@@ -119,40 +202,60 @@ export function refreshDailyAllowance(
       paidSecondsRemaining: paid,
       freeSeconds: free,
       paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
       lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds,
     };
   }
 
   const effectiveNextResetAt = hasNextReset
     ? balance.nextFreeResetAt!
-    : balance.lastFreeResetAt! + DAILY_FREE_RESET_INTERVAL_MS;
-  const effectiveLastResetAt = hasLastReset
-    ? balance.lastFreeResetAt!
+    : windowAnchor + DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveWindowStart = hasWindowStart
+    ? windowAnchor
     : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
 
   const expiredByNext = nowMs >= effectiveNextResetAt;
-  const expiredByLast =
-    hasLastReset && nowMs - balance.lastFreeResetAt! >= DAILY_FREE_RESET_INTERVAL_MS;
+  const expiredByWindow =
+    hasWindowStart && nowMs - effectiveWindowStart >= DAILY_FREE_RESET_INTERVAL_MS;
 
-  if (expiredByNext || expiredByLast) {
+  if (expiredByNext || expiredByWindow) {
     return {
       ...balance,
       lastResetDate: currentDateKey,
-      freeSecondsRemaining: DAILY_FREE_SECONDS,
+      freeSecondsRemaining: plan.dailyFreeSeconds,
       paidSecondsRemaining: paid,
-      freeSeconds: DAILY_FREE_SECONDS,
+      freeSeconds: plan.dailyFreeSeconds,
       paidSeconds: paid,
+      freeSecondsLeft: plan.dailyFreeSeconds,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
       lastFreeResetAt: nowMs,
       nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds,
     };
   }
 
   if (
     balance.nextFreeResetAt !== effectiveNextResetAt ||
-    balance.lastFreeResetAt !== effectiveLastResetAt ||
+    balance.lastFreeResetAt !== effectiveWindowStart ||
+    balance.freeWindowStartTimestamp !== effectiveWindowStart ||
+    balance.firstSeenTimestamp !== plan.firstSeenTimestamp ||
     balance.freeSeconds !== free ||
-    balance.paidSeconds !== paid
+    balance.paidSeconds !== paid ||
+    balance.freeSecondsLeft !== free ||
+    balance.paidSecondsLeft !== paid ||
+    balance.dayNumber !== plan.dayNumber ||
+    balance.dailyFreeSeconds !== plan.dailyFreeSeconds
   ) {
     return {
       ...balance,
@@ -160,8 +263,15 @@ export function refreshDailyAllowance(
       paidSecondsRemaining: paid,
       freeSeconds: free,
       paidSeconds: paid,
-      lastFreeResetAt: effectiveLastResetAt,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: effectiveWindowStart,
+      lastFreeResetAt: effectiveWindowStart,
       nextFreeResetAt: effectiveNextResetAt,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds,
     };
   }
 
@@ -196,29 +306,50 @@ export function enrichBalanceState(
 ): UsageBalanceState & {
   freeSeconds: number;
   paidSeconds: number;
+  freeSecondsLeft: number;
+  paidSecondsLeft: number;
   totalSecondsRemaining: number;
+  firstSeenTimestamp: number;
+  freeWindowStartTimestamp: number;
   lastFreeResetAt: number;
   nextFreeResetAt: number;
   secondsUntilDailyReset: number;
+  dayNumber: number;
+  dailyFreeMinutes: number;
+  dailyFreeSeconds: number;
 } {
-  const free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
-  const paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const windowAnchor =
+    typeof balance.freeWindowStartTimestamp === 'number' &&
+    Number.isFinite(balance.freeWindowStartTimestamp) &&
+    balance.freeWindowStartTimestamp > 0
+      ? balance.freeWindowStartTimestamp
+      : typeof balance.lastFreeResetAt === 'number' &&
+          Number.isFinite(balance.lastFreeResetAt) &&
+          balance.lastFreeResetAt > 0
+        ? balance.lastFreeResetAt
+        : undefined;
   const nextFreeResetAt =
     typeof balance.nextFreeResetAt === 'number' &&
     Number.isFinite(balance.nextFreeResetAt) &&
     balance.nextFreeResetAt > 0
       ? balance.nextFreeResetAt
-      : typeof balance.lastFreeResetAt === 'number' &&
-          Number.isFinite(balance.lastFreeResetAt) &&
-          balance.lastFreeResetAt > 0
-        ? balance.lastFreeResetAt + DAILY_FREE_RESET_INTERVAL_MS
+      : windowAnchor !== undefined
+        ? windowAnchor + DAILY_FREE_RESET_INTERVAL_MS
         : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
-  const lastFreeResetAt =
-    typeof balance.lastFreeResetAt === 'number' &&
-    Number.isFinite(balance.lastFreeResetAt) &&
-    balance.lastFreeResetAt > 0
-      ? balance.lastFreeResetAt
-      : nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const freeWindowStartTimestamp =
+    windowAnchor ?? nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const plan = resolveDailyFreePlan(
+    balance.firstSeenTimestamp ?? freeWindowStartTimestamp,
+    nowMs
+  );
 
   return {
     ...balance,
@@ -226,10 +357,17 @@ export function enrichBalanceState(
     paidSecondsRemaining: paid,
     freeSeconds: free,
     paidSeconds: paid,
+    freeSecondsLeft: free,
+    paidSecondsLeft: paid,
     totalSecondsRemaining: free + paid,
-    lastFreeResetAt,
+    firstSeenTimestamp: plan.firstSeenTimestamp,
+    freeWindowStartTimestamp,
+    lastFreeResetAt: freeWindowStartTimestamp,
     nextFreeResetAt,
     secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs),
+    dayNumber: plan.dayNumber,
+    dailyFreeMinutes: plan.dailyFreeMinutes,
+    dailyFreeSeconds: plan.dailyFreeSeconds,
   };
 }
 
@@ -244,8 +382,14 @@ export function deductUsageSeconds(
   exhausted: boolean;
 } {
   const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
-  let free = Math.max(0, balance.freeSecondsRemaining ?? balance.freeSeconds ?? 0);
-  let paid = Math.max(0, balance.paidSecondsRemaining ?? balance.paidSeconds ?? 0);
+  let free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  let paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
 
   if (safeElapsed === 0) {
     const total = free + paid;
@@ -256,6 +400,8 @@ export function deductUsageSeconds(
         paidSecondsRemaining: paid,
         freeSeconds: free,
         paidSeconds: paid,
+        freeSecondsLeft: free,
+        paidSecondsLeft: paid,
       },
       deductedSeconds: 0,
       freeDeductedSeconds: 0,
@@ -283,6 +429,8 @@ export function deductUsageSeconds(
       paidSecondsRemaining: paid,
       freeSeconds: free,
       paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
     },
     deductedSeconds,
     freeDeductedSeconds: fromFree,

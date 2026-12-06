@@ -8,6 +8,7 @@ export const GROQ_CHAT_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'qwen/qwen3.8-27b',
+  'llama-3.1-8b-instant',
 ] as const;
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
@@ -177,12 +178,13 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   };
 
-  // Step 1: 3-model sequential Groq failover chain (3500ms timeout each)
+  // Step 1: 4-model sequential Groq failover chain (3500ms timeout each)
   if (groqKey) {
     const groqLabels: Array<GroqAttemptTarget['label']> = [
       'groq_primary',
       'groq_secondary',
       'groq_tertiary',
+      'groq_fallback',
     ];
     GROQ_CHAT_MODELS.forEach((model, idx) => {
       attempts.push({
