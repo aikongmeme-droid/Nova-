@@ -21,12 +21,12 @@ interface TopTimerBarProps {
 
 function formatCompactBalanceDuration(totalSeconds: number): string {
   const sec = Math.max(0, Math.floor(totalSeconds));
-  if (sec === 0) return '0м';
+  if (sec === 0) return '0m';
   const mins = Math.floor(sec / 60);
   const remSec = sec % 60;
-  if (mins === 0) return `${remSec}с`;
-  if (remSec === 0) return `${mins}м`;
-  return `${mins}м ${remSec}с`;
+  if (mins === 0) return `${remSec}s`;
+  if (remSec === 0) return `${mins}m`;
+  return `${mins}m ${remSec}s`;
 }
 
 export function TopTimerBar({
@@ -114,7 +114,7 @@ export function TopTimerBar({
           className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-white/80 tabular-nums tracking-wide leading-tight drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
           title={
             typeof dailyFreeMinutes === 'number'
-              ? `Текущий лимит: ${dailyFreeMinutes} мин / 24ч`
+              ? `Current daily limit: ${dailyFreeMinutes} min / 24h`
               : undefined
           }
         >
@@ -122,11 +122,11 @@ export function TopTimerBar({
             <span>Loading balance...</span>
           ) : (
             <>
-              <span className="whitespace-nowrap">Беспл: {freeLabel}</span>
+              <span className="whitespace-nowrap">Free: {freeLabel}</span>
               <span aria-hidden="true" className="text-white/45">
                 ·
               </span>
-              <span className="whitespace-nowrap">Купл: {paidLabel}</span>
+              <span className="whitespace-nowrap">Paid: {paidLabel}</span>
               <span aria-hidden="true" className="text-white/45">
                 ·
               </span>

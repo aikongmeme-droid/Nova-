@@ -147,6 +147,40 @@ test('buildNovaSystemInstruction enforces 1-2 short spoken sentences and slices 
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(livePrompt.includes('1 to 2 sentences'));
   assert.ok(livePrompt.includes('1–2 short sentences'));
+  assert.ok(livePrompt.includes('I am Nova, your friend'));
+  assert.ok(livePrompt.includes('practice any language in the world and talk about any topic'));
+  assert.ok(livePrompt.includes('What is your name?'));
+  assert.ok(livePrompt.includes('Nice to meet you, [Name]! How can I help you?'));
+  assert.ok(livePrompt.includes('NEVER react to other languages'));
+  assert.ok(livePrompt.includes('STRICTLY obey and execute EVERY explicit user command'));
+
+  const knownNameFollowup = buildNovaSystemInstruction({
+    memories: [{ fact: "User's name is Timur" }],
+    recentMessages: [
+      { role: 'assistant', content: 'Assalomu alaykum! I am Nova, your friend. What is your name?' },
+      { role: 'user', content: 'Timur' },
+    ],
+    lockedLanguage: 'uz-UZ',
+    isLiveVoice: true,
+  });
+  assert.ok(knownNameFollowup.includes('Nice to meet you, Timur! How can I help you?'));
+
+  const justAskedUnknownNamePrompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [
+      { role: 'user', content: 'Salom!' },
+      {
+        role: 'assistant',
+        content:
+          'Assalomu alaykum! I am Nova, your friend. We can practice any language in the world and talk about any topic. What is your name?',
+      },
+    ],
+    lockedLanguage: 'uz-UZ',
+    isLiveVoice: false,
+  });
+  assert.ok(justAskedUnknownNamePrompt.includes('STEP 2 (IMMEDIATELY AFTER THE USER TELLS YOU THEIR NAME)'));
+  assert.ok(justAskedUnknownNamePrompt.includes('Nice to meet you, [Name]! How can I help you?'));
+  assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (FIRST REPLY WHEN YOU DON\'T KNOW THEIR NAME YET)'));
 });
 
 test('hasAnyAiProviderConfigured detects GEMINI_API_KEY, GEMINI_FALLBACK_API_KEY, or GROQ_API_KEY', () => {

@@ -7,6 +7,9 @@ export interface UnloadStatePayloadParams {
   remainingSeconds: number;
   elapsedSeconds: number;
   sessionAction?: 'start' | 'stop';
+  settings?: {
+    lockedLanguage?: string | null;
+  };
   history?: unknown[];
 }
 
@@ -27,6 +30,7 @@ export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): s
     remainingSeconds: Math.max(0, Math.floor(params.remainingSeconds)),
     elapsedSeconds: Math.max(0, Math.floor(params.elapsedSeconds)),
     ...(params.sessionAction ? { sessionAction: params.sessionAction } : {}),
+    ...(params.settings ? { settings: params.settings } : {}),
   };
 
   if (Array.isArray(params.history) && params.history.length > 0) {

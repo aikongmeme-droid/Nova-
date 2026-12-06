@@ -95,10 +95,17 @@ test('dispatchUserStateFlush uses sendBeacon on unload and falls back cleanly to
     remainingSeconds: 1500,
     elapsedSeconds: 300,
     sessionAction: 'stop',
+    settings: { lockedLanguage: 'uz-UZ' },
     history: [{ role: 'user', content: 'Hello after 5 minutes' }],
   });
-  const parsedStop = JSON.parse(stopBody) as Record<string, unknown>;
+  const parsedStop = JSON.parse(stopBody) as {
+    sessionAction?: string;
+    elapsedSeconds?: number;
+    remainingSeconds?: number;
+    settings?: { lockedLanguage?: string | null };
+  };
   assert.equal(parsedStop.sessionAction, 'stop');
   assert.equal(parsedStop.elapsedSeconds, 300);
   assert.equal(parsedStop.remainingSeconds, 1500);
+  assert.equal(parsedStop.settings?.lockedLanguage, 'uz-UZ');
 });

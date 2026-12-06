@@ -921,6 +921,34 @@ export function detectNativeCheckRequest(text: string): string | null {
   return lookupDynamicWorldLanguageInText(trimmed);
 }
 
+const NON_LEXICAL_NOISE_FILLERS = new Set([
+  'hmm',
+  'hm',
+  'uh',
+  'um',
+  'aha',
+  'uh-huh',
+  'mhm',
+  'mmm',
+  'хм',
+  'ага',
+  'угу',
+  'эй',
+  'ой',
+  'ау',
+]);
+
+function isPureNonLexicalFiller(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?,…:;()"'«»]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return true;
+  return NON_LEXICAL_NOISE_FILLERS.has(cleaned);
+}
+
 /**
  * Identifies short single-word / filler utterances that should NOT trigger an unexpected language switch.
  */
@@ -1302,7 +1330,8 @@ export function resolveNextConversationLanguage(params: {
   }
 
   // 3. No language locked yet: first spoken/written phrase locks onto ANY world language
-  if (text && isAmbiguousShortUtterance(text) && !dominant.confident) {
+  // Skip locking only on pure non-lexical noise fillers ("hmm", "uh", "um", etc.)
+  if (text && isPureNonLexicalFiller(text) && !dominant.confident) {
     return {
       language: null,
       lockedLanguage: null,
@@ -1323,9 +1352,9 @@ export function resolveNextConversationLanguage(params: {
     } else {
       initialLock = dominant.language;
     }
-  } else if (fromModel && (!text || !dominant.isAmbiguous)) {
+  } else if (fromModel && (!text || !isPureNonLexicalFiller(text))) {
     initialLock = fromModel;
-  } else if (dominant.language && !dominant.isAmbiguous) {
+  } else if (dominant.language && !isPureNonLexicalFiller(text)) {
     initialLock = dominant.language;
   }
 

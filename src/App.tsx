@@ -12,6 +12,7 @@ import {
   resolveNovaMode,
 } from './shared/billing';
 import {
+  NOVA_EMOTION_CATALOG,
   getEmotionSpec,
   inferEmotionFromText,
   selectEditorialThinkingEmotion,
@@ -20,10 +21,16 @@ import {
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
 import {
+  hasExplicitLanguageSwitchIntent,
   inferDominantLanguageWithConfidence,
+  normalizeToBcp47,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
 } from './shared/languageLock';
+import {
+  extractExplicitRememberFact,
+  extractUserNameFact,
+} from './shared/memoryHelpers';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type PersonalityArchetypeId,
@@ -204,10 +211,12 @@ export default function App() {
   const fallbackTimerRef = useRef<number | null>(null);
   const usingFallbackRef = useRef<boolean>(false);
   const isDirectLiveWsRef = useRef<boolean>(false);
+  const foreignTurnBlockedRef = useRef<boolean>(false);
   const directLiveTranscriptRef = useRef<{ userText: string; assistantText: string }>({
     userText: '',
     assistantText: '',
   });
+  const lastLiveUserTranscriptRef = useRef<string>('');
   const inFlightFallbackTurnRef = useRef<boolean>(false);
   const voiceSessionSeqRef = useRef<number>(0);
   const statusRef = useRef<NovaVoiceStatus>('idle');
@@ -362,7 +371,9 @@ export default function App() {
     statusRef.current = 'idle';
     voiceSessionSeqRef.current += 1;
     silenceTrackerRef.current.reset();
+    foreignTurnBlockedRef.current = false;
     directLiveTranscriptRef.current = { userText: '', assistantText: '' };
+    lastLiveUserTranscriptRef.current = '';
 
     if (liveReadyTimeoutRef.current !== null) {
       window.clearTimeout(liveReadyTimeoutRef.current);
@@ -503,6 +514,9 @@ export default function App() {
           remainingSeconds: balanceRef.current.totalSecondsRemaining,
           elapsedSeconds: pendingSec,
           ...(hadServerSession ? { sessionAction: 'stop' as const } : {}),
+          settings: {
+            lockedLanguage: lockedLanguageRef.current,
+          },
           history: historyRef.current,
         };
 
@@ -1463,18 +1477,73 @@ export default function App() {
       let activeLang = lockedLanguageRef.current;
 
       if (cleanUser.valid) {
+        lastLiveUserTranscriptRef.current = cleanUser.cleanText;
         const heuristic = inferDominantLanguageWithConfidence(cleanUser.cleanText);
         const resolvedLang = resolveNextConversationLanguage({
           currentLanguage: activeLang,
           userText: cleanUser.cleanText,
           modelDetectedLanguage: heuristic.language,
         });
+        if (activeLang && resolvedLang.shouldIgnoreForeignSpeech && !cleanAssistant) {
+          return;
+        }
         if (resolvedLang.language && resolvedLang.didSwitch) {
           activeLang = resolvedLang.language;
           lockedLanguageRef.current = activeLang;
           setLockedLanguage(activeLang);
           speechSyncRef.current.setLanguage(activeLang);
           hasGreetedRef.current = true;
+          if (
+            isDirectLiveWsRef.current &&
+            wsRef.current &&
+            wsRef.current.readyState === WebSocket.OPEN
+          ) {
+            try {
+              wsRef.current.send(
+                JSON.stringify({
+                  clientContent: {
+                    turns: [
+                      {
+                        role: 'user',
+                        parts: [
+                          {
+                            text: `[SYSTEM LANGUAGE LOCK: The active conversation language is strictly ${activeLang}. Always respond natively in ${activeLang}. Ignore any background or other-language speech unless the user explicitly commands changing languages.]`,
+                          },
+                        ],
+                      },
+                    ],
+                    turnComplete: false,
+                  },
+                })
+              );
+            } catch {
+              // ignore silent context sync failures
+            }
+          }
+        }
+        if (memoryEnabledRef.current) {
+          const lastAssistantMsg =
+            [...historyRef.current].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+          const extractedFacts = [
+            extractUserNameFact(cleanUser.cleanText, lastAssistantMsg),
+            extractExplicitRememberFact(cleanUser.cleanText),
+          ].filter((f): f is string => Boolean(f));
+          if (extractedFacts.length > 0) {
+            setMemories((prev) => {
+              const existingLower = new Set(prev.map((m) => m.fact.trim().toLowerCase()));
+              const additions: MemoryFact[] = [];
+              extractedFacts.forEach((fact, idx) => {
+                if (!existingLower.has(fact.toLowerCase())) {
+                  existingLower.add(fact.toLowerCase());
+                  additions.push({ id: nowTurn + 10 + idx, fact, createdAt: nowTurn });
+                }
+              });
+              if (additions.length === 0) return prev;
+              const next = [...additions, ...prev].slice(0, 100);
+              memoriesRef.current = next;
+              return next;
+            });
+          }
         }
       }
 
@@ -1896,7 +1965,9 @@ export default function App() {
     isActiveRef.current = true;
     usingFallbackRef.current = false;
     isDirectLiveWsRef.current = false;
+    foreignTurnBlockedRef.current = false;
     directLiveTranscriptRef.current = { userText: '', assistantText: '' };
+    lastLiveUserTranscriptRef.current = '';
     silenceTrackerRef.current.reset();
     syncStatus('connecting');
     setVoiceInitPhase('requesting_mic');
@@ -2346,6 +2417,43 @@ export default function App() {
               systemInstruction: {
                 parts: [{ text: tokenData?.systemInstruction || '' }],
               },
+              tools: [
+                {
+                  functionDeclarations: [
+                    {
+                      name: 'set_emotion',
+                      description:
+                        'Switch NOVA full-screen emotional video expression to match the current conversational emotion.',
+                      parameters: {
+                        type: 'OBJECT',
+                        properties: {
+                          emotionId: {
+                            type: 'STRING',
+                            description: `One emotion ID from: ${NOVA_EMOTION_CATALOG.map((e) => e.id).join(', ')}`,
+                          },
+                        },
+                        required: ['emotionId'],
+                      },
+                    },
+                    {
+                      name: 'switch_language',
+                      description:
+                        'Lock the first spoken world language detected, or switch strictly ONLY when the user explicitly commands changing languages.',
+                      parameters: {
+                        type: 'OBJECT',
+                        properties: {
+                          languageCode: {
+                            type: 'STRING',
+                            description:
+                              'BCP-47 language tag such as en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES.',
+                          },
+                        },
+                        required: ['languageCode'],
+                      },
+                    },
+                  ],
+                },
+              ],
               inputAudioTranscription: {},
               outputAudioTranscription: {},
               contextWindowCompression: {
@@ -2389,14 +2497,82 @@ export default function App() {
           return;
         }
 
+        const toolCalls = Array.isArray(msg.toolCall?.functionCalls)
+          ? (msg.toolCall.functionCalls as Array<{ id?: string; name?: string; args?: Record<string, unknown> }>)
+          : [];
+        if (toolCalls.length > 0 && ws.readyState === WebSocket.OPEN) {
+          const functionResponses: Array<Record<string, unknown>> = [];
+          for (const call of toolCalls) {
+            if (call.name === 'set_emotion') {
+              const requestedEmotion =
+                typeof call.args?.emotionId === 'string' ? call.args.emotionId : 'friendlysmile';
+              const spec = getEmotionSpec(requestedEmotion);
+              applyEmotionState(spec.id);
+              functionResponses.push({
+                id: call.id,
+                name: call.name,
+                response: { status: 'ok', activeEmotion: spec.id },
+              });
+            } else if (call.name === 'switch_language') {
+              const rawCode =
+                typeof call.args?.languageCode === 'string' ? call.args.languageCode : '';
+              const normalizedArg = normalizeToBcp47(rawCode);
+              const validationText =
+                directLiveTranscriptRef.current.userText.trim() ||
+                lastLiveUserTranscriptRef.current;
+              const hasExplicitCmd = validationText
+                ? hasExplicitLanguageSwitchIntent(validationText)
+                : false;
+              const allowInitialLock =
+                !lockedLanguageRef.current && Boolean(normalizedArg);
+              const resolved = resolveNextConversationLanguage({
+                currentLanguage: lockedLanguageRef.current,
+                userText: validationText,
+                modelDetectedLanguage: allowInitialLock ? normalizedArg : null,
+                modelExplicitSwitchLanguage:
+                  allowInitialLock || (Boolean(lockedLanguageRef.current) && hasExplicitCmd)
+                    ? normalizedArg
+                    : null,
+                allowModelSwitchWithoutRegex: Boolean(allowInitialLock || hasExplicitCmd),
+              });
+              if (resolved.language && resolved.didSwitch) {
+                lockedLanguageRef.current = resolved.language;
+                setLockedLanguage(resolved.language);
+                speechSyncRef.current.setLanguage(resolved.language);
+                hasGreetedRef.current = true;
+              }
+              const activeNow = lockedLanguageRef.current || normalizedArg || 'en-US';
+              functionResponses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  status:
+                    lockedLanguageRef.current &&
+                    !resolved.didSwitch &&
+                    normalizedArg !== lockedLanguageRef.current
+                      ? 'locked'
+                      : 'ok',
+                  activeLanguage: activeNow,
+                  rule: `Speak STRICTLY in ${activeNow}. Ignore background speech in other languages; switch STRICTLY ONLY if the user explicitly commands changing languages.`,
+                },
+              });
+            }
+          }
+          if (functionResponses.length > 0) {
+            ws.send(JSON.stringify({ toolResponse: { functionResponses } }));
+          }
+        }
+
         const sc = msg.serverContent as Record<string, any> | undefined;
         if (!sc) return;
 
         if (sc.interrupted) {
           playerRef.current?.stop();
+          const wasForeignBlocked = foreignTurnBlockedRef.current;
+          foreignTurnBlockedRef.current = false;
           const interruptedTurn = directLiveTranscriptRef.current;
           directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-          if (interruptedTurn.userText.trim() || interruptedTurn.assistantText.trim()) {
+          if (!wasForeignBlocked && (interruptedTurn.userText.trim() || interruptedTurn.assistantText.trim())) {
             void persistDirectLiveTurn(interruptedTurn.userText, interruptedTurn.assistantText);
           }
           if (isActiveRef.current) {
@@ -2414,6 +2590,23 @@ export default function App() {
             directLiveTranscriptRef.current.userText
           );
           if (valid) {
+            const langCheck = lockedLanguageRef.current
+              ? resolveNextConversationLanguage({
+                  currentLanguage: lockedLanguageRef.current,
+                  userText: cleanText,
+                })
+              : null;
+            if (langCheck?.shouldIgnoreForeignSpeech) {
+              foreignTurnBlockedRef.current = true;
+              directLiveTranscriptRef.current.assistantText = '';
+              playerRef.current?.stop();
+              if (statusRef.current === 'speaking' || statusRef.current === 'thinking') {
+                syncStatus('listening');
+                applyEmotionState('activelistening');
+              }
+              return;
+            }
+            foreignTurnBlockedRef.current = false;
             silenceTrackerRef.current.onVoiceActivity();
             if (!directLiveTranscriptRef.current.assistantText) {
               setSubtitleText(cleanText);
@@ -2426,7 +2619,7 @@ export default function App() {
 
         const outText =
           typeof sc.outputTranscription?.text === 'string' ? sc.outputTranscription.text : '';
-        if (outText) {
+        if (outText && !foreignTurnBlockedRef.current) {
           directLiveTranscriptRef.current.assistantText += outText;
           const cleanAssistant = directLiveTranscriptRef.current.assistantText.trim();
           if (cleanAssistant) {
@@ -2441,24 +2634,30 @@ export default function App() {
         const parts = Array.isArray(sc.modelTurn?.parts)
           ? (sc.modelTurn.parts as Array<Record<string, any>>)
           : [];
-        for (const part of parts) {
-          const b64Audio =
-            typeof part?.inlineData?.data === 'string' ? part.inlineData.data : '';
-          if (b64Audio) {
-            syncStatus('speaking');
-            playerRef.current?.enqueuePcm24k(b64Audio);
+        if (!foreignTurnBlockedRef.current) {
+          for (const part of parts) {
+            const b64Audio =
+              typeof part?.inlineData?.data === 'string' ? part.inlineData.data : '';
+            if (b64Audio) {
+              syncStatus('speaking');
+              playerRef.current?.enqueuePcm24k(b64Audio);
+            }
           }
         }
 
         if (sc.turnComplete) {
+          const wasForeignBlocked = foreignTurnBlockedRef.current;
+          foreignTurnBlockedRef.current = false;
           const finishedTurn = directLiveTranscriptRef.current;
           directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-          const cleanAssistant = finishedTurn.assistantText.trim();
-          const finalEmotion = cleanAssistant
-            ? inferEmotionFromText(cleanAssistant, 'assistant').id
-            : undefined;
-          if (finishedTurn.userText.trim() || cleanAssistant) {
-            void persistDirectLiveTurn(finishedTurn.userText, cleanAssistant, finalEmotion);
+          if (!wasForeignBlocked) {
+            const cleanAssistant = finishedTurn.assistantText.trim();
+            const finalEmotion = cleanAssistant
+              ? inferEmotionFromText(cleanAssistant, 'assistant').id
+              : undefined;
+            if (finishedTurn.userText.trim() || cleanAssistant) {
+              void persistDirectLiveTurn(finishedTurn.userText, cleanAssistant, finalEmotion);
+            }
           }
           if (statusRef.current === 'thinking' && isActiveRef.current) {
             syncStatus('listening');

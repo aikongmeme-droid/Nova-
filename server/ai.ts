@@ -302,10 +302,10 @@ export async function runNovaChatTurn(params: {
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-      }. Greet them warmly in 2-3 crisp spoken sentences in their national cultural spirit, clearly say your name is NOVA, briefly tell them how you can help as a real friend, and ${
+      }. Greet them warmly in 1-2 crisp spoken sentences in their national cultural spirit, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ${
         knownName
           ? `welcome ${knownName} warmly by name.`
-          : 'ask for their name so you can get to know them.'
+          : 'ask "What is your name?" in their language.'
       }`,
     });
   }
@@ -502,7 +502,7 @@ export async function runNovaChatTurn(params: {
   const isAudioOnlyTurn = Boolean(params.audioBase64 && !params.textInput?.trim());
   const transcriptCheck = sanitizeUserMessage(userTranscript);
   if (isAudioOnlyTurn && (!transcriptCheck.valid || !reply)) {
-    console.log('Игнорирован короткий или посторонний иноязычный звук');
+    console.log('Ignored short or foreign background speech');
     return {
       ignored: true,
       userTranscript: '',
@@ -532,7 +532,7 @@ export async function runNovaChatTurn(params: {
       };
 
   if (isAudioOnlyTurn && finalLang.shouldIgnoreForeignSpeech) {
-    console.log('Игнорирован посторонний язык без команды переключения');
+    console.log('Ignored foreign language speech without switch command');
     return {
       ignored: true,
       userTranscript: '',
@@ -1063,6 +1063,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
     let explicitToolEmotionForTurn = false;
     let activeLockedLanguage: string | null = getUserSettings(userId).lockedLanguage;
     let lastAssistantPromptInSession: string | null = null;
+    let foreignTurnIgnored = false;
     let turnQueue: Promise<void> = Promise.resolve();
     let generationCompleteTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1282,7 +1283,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
           } else if (msg.text) {
             const { valid, cleanText } = sanitizeUserMessage(msg.text);
             if (!valid) {
-              console.log('Слишком короткий звук проигнорирован');
+              console.log('Short input ignored');
               return;
             }
             currentUserTranscript = cleanText;
@@ -1353,6 +1354,20 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
               currentUserTranscript += content.inputTranscription.text;
               const transcriptCheck = sanitizeUserMessage(currentUserTranscript);
               if (transcriptCheck.valid) {
+                const langCheck = activeLockedLanguage
+                  ? resolveNextConversationLanguage({
+                      currentLanguage: activeLockedLanguage,
+                      userText: transcriptCheck.cleanText,
+                    })
+                  : null;
+                if (langCheck?.shouldIgnoreForeignSpeech) {
+                  foreignTurnIgnored = true;
+                  currentAssistantTranscript = '';
+                  currentAssistantAudioCount = 0;
+                  clientWs.send(JSON.stringify({ type: 'interrupted' }));
+                  return;
+                }
+                foreignTurnIgnored = false;
                 clientWs.send(
                   JSON.stringify({
                     type: 'user_transcript',
@@ -1399,7 +1414,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
               }
             }
 
-            if (content?.outputTranscription?.text) {
+            if (content?.outputTranscription?.text && !foreignTurnIgnored) {
               clearGenerationCompleteTimer();
               currentAssistantTranscript += content.outputTranscription.text;
               clientWs.send(
@@ -1429,16 +1444,18 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
               }
             }
 
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                clearGenerationCompleteTimer();
-                currentAssistantAudioCount++;
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'audio',
-                    audio: part.inlineData.data,
-                  })
-                );
+            if (!foreignTurnIgnored) {
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  clearGenerationCompleteTimer();
+                  currentAssistantAudioCount++;
+                  clientWs.send(
+                    JSON.stringify({
+                      type: 'audio',
+                      audio: part.inlineData.data,
+                    })
+                  );
+                }
               }
             }
 
@@ -1529,10 +1546,19 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
             }
 
             if (content?.interrupted) {
+              foreignTurnIgnored = false;
               clientWs.send(JSON.stringify({ type: 'interrupted' }));
             }
 
             const finalizeCompletedTurn = () => {
+              if (foreignTurnIgnored) {
+                foreignTurnIgnored = false;
+                currentUserTranscript = '';
+                currentAssistantTranscript = '';
+                currentAssistantAudioCount = 0;
+                explicitToolEmotionForTurn = false;
+                return;
+              }
               const userCheck = sanitizeUserMessage(currentUserTranscript);
               const userLine = userCheck.valid ? userCheck.cleanText : '';
               const assistantLine = currentAssistantTranscript.trim();
@@ -1745,7 +1771,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
           ? `The user just returned and tapped the microphone to continue your saved conversation STRICTLY in ${greetLabel}. Greet ${
               knownName ? `${knownName} warmly by name` : 'them warmly'
             } in ${greetLabel}, naturally pick up from the saved conversation history, and stay strictly in ${greetLabel} unless explicitly commanded to switch.`
-          : `Greet the user warmly in ${greetLabel}, clearly introduce yourself as NOVA, explain how you can help as a true friend, and ask their name.`;
+          : `Greet the user warmly in ${greetLabel} in the cultural spirit of their nation, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ask "What is your name?".`;
         liveSession.sendClientContent({
           turns: [{ role: 'user', parts: [{ text: greetPrompt }] }],
           turnComplete: true,

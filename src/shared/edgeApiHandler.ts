@@ -1572,10 +1572,10 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-      }. Greet them warmly in 2-3 crisp spoken sentences in their national cultural spirit, clearly introduce yourself as NOVA, briefly share how you can help as a true friend, and ${
+      }. Greet them warmly in 1-2 crisp spoken sentences in their national cultural spirit, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ${
         knownName
           ? `welcome ${knownName} warmly by name.`
-          : 'ask for their name so you can get to know them.'
+          : 'ask "What is your name?" in their language.'
       }`,
     });
   }

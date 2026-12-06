@@ -174,3 +174,62 @@ test('does NOT misclassify Uzbek/Central-Asian Cyrillic greetings as Russian on 
   assert.equal(firstForeignLatin.language, 'tr-TR');
   assert.equal(firstForeignLatin.didSwitch, true);
 });
+
+test('Turn 1 locks short real greetings (Hi/Hey/Oi) while skipping pure non-lexical noise fillers', () => {
+  const noiseOnly = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'hmm...',
+    modelDetectedLanguage: 'en-US',
+  });
+  assert.equal(noiseOnly.language, null);
+  assert.equal(noiseOnly.lockedLanguage, null);
+  assert.equal(noiseOnly.didSwitch, false);
+
+  const shortHi = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'Hi',
+    modelDetectedLanguage: 'en-US',
+  });
+  assert.equal(shortHi.language, 'en-US');
+  assert.equal(shortHi.lockedLanguage, 'en-US');
+  assert.equal(shortHi.didSwitch, true);
+  assert.equal(shortHi.shouldIgnoreForeignSpeech, false);
+
+  const shortHey = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'Hey',
+    modelDetectedLanguage: 'en-US',
+  });
+  assert.equal(shortHey.language, 'en-US');
+  assert.equal(shortHey.didSwitch, true);
+
+  const shortOi = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'Oi',
+    modelDetectedLanguage: 'pt-BR',
+  });
+  assert.equal(shortOi.language, 'pt-BR');
+  assert.equal(shortOi.lockedLanguage, 'pt-BR');
+  assert.equal(shortOi.didSwitch, true);
+
+  // Once locked onto uz-UZ, short "ok" neither switches nor triggers foreign-speech ignore
+  const lockedShort = resolveNextConversationLanguage({
+    currentLanguage: 'uz-UZ',
+    userText: 'ok',
+    modelDetectedLanguage: 'en-US',
+  });
+  assert.equal(lockedShort.language, 'uz-UZ');
+  assert.equal(lockedShort.didSwitch, false);
+  assert.equal(lockedShort.shouldIgnoreForeignSpeech, false);
+
+  // Foreign full sentence without switch command keeps lock and sets shouldIgnoreForeignSpeech
+  const lockedForeign = resolveNextConversationLanguage({
+    currentLanguage: 'uz-UZ',
+    userText: 'Could you tell me about the weather in London today?',
+    modelDetectedLanguage: 'en-US',
+  });
+  assert.equal(lockedForeign.language, 'uz-UZ');
+  assert.equal(lockedForeign.didSwitch, false);
+  assert.equal(lockedForeign.shouldIgnoreForeignSpeech, true);
+});
+

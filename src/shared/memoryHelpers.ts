@@ -94,8 +94,8 @@ function cleanCandidateName(raw: string): string | null {
     .join(' ');
 }
 
-const ASKED_FOR_NAME_REGEX =
-  /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|what(?:'s| is)\s+your\s+name|who\s+am\s+i\s+talking\s+to|ismingiz\s+nima|isming\s+nima|c[oó]mo\s+te\s+llamas|ad[ıi]n\s+ne|isminiz\s+ne|wie\s+hei[ßs]t\s+du|comment\s+(?:tu\s+t'appelles|vous\s+appelez-vous)|номи\s+шумо\s+чист|номи\s+ту\s+чист|атың\s+кім|есіміңіз\s+кім|атыңыз\s+ким|ما\s+اسمك|اسمت\s+چیه)/iu;
+export const ASKED_FOR_NAME_REGEX =
+  /(?:как\s+(?:тебя|вас)\s+зовут|тво[её]\s+имя|ваш[её]\s+имя|как\s+(?:к\s+тебе|к\s+вам)\s+обращаться|what(?:'s| is)\s+your\s+name|may\s+i\s+(?:know|ask)\s+your\s+name|who\s+am\s+i\s+(?:talking|speaking)\s+(?:to|with)|ismingiz\s+(?:nima|kim)|isming\s+(?:nima|kim)|isminiz\s+nima|c[oó]mo\s+te\s+llamas|ad[ıi]n\s+ne|isminiz\s+ne|senin\s+ad[ıi]n\s+ne|wie\s+hei[ßs]t\s+du|comment\s+(?:tu\s+t'appelles|vous\s+appelez-vous)|номи\s+шумо\s+чист|номи\s+ту\s+чист|атың\s+кім|есіміңіз\s+кім|атыңыз\s+ким|ما\s+اسمك|اسمت\s+چیه|你叫什么名字|お名前は|이름이\s*뭐|आपका\s+नाम)/iu;
 
 /**
  * Deterministically extracts a user's name when they explicitly introduce themselves
@@ -110,10 +110,10 @@ export function extractUserNameFact(
   if (text.length < 2) return null;
 
   const patterns: RegExp[] = [
-    /(?:меня\s+зовут|зови\s+меня|мо[её]\s+имя(?:\s*[-—:]|\s+это)?)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
+    /(?:меня\s+зовут|зови\s+меня|зовут\s+меня|мо[её]\s+имя(?:\s*[-—:]|\s+это)?)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
     /(?:^|[.!?,]\s*)(?:привет[,!.]?\s*)?я\s*[-—:]?\s*([\p{L}'’-]+)(?:$|[.!?,])/iu,
-    /(?:my\s+name\s+is|call\s+me)\s+([A-Za-z][A-Za-z'’-]+(?:\s+[A-Za-z][A-Za-z'’-]+)?)/i,
-    /(?:^|[.!?,]\s*)(?:hi|hello|hey)?[,!]?\s*(?:i\s+am|i['’]m)\s+([A-Z][a-z'’-]{1,20})(?:$|[.!?,])/i,
+    /(?:my\s+name\s+is|call\s+me|name['’]?s)\s+([A-Za-z][A-Za-z'’-]+(?:\s+[A-Za-z][A-Za-z'’-]+)?)/i,
+    /(?:^|[.!?,]\s*)(?:hi|hello|hey)?[,!]?\s*(?:i\s+am|i['’]m|it['’]s)\s+([A-Z][a-z'’-]{1,20})(?:$|[.!?,])/i,
     /(?:mening\s+ismim|ismim)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
     /(?:benim\s+ad[ıi]m|ad[ıi]m)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,
     /(?:me\s+llamo|mi\s+nombre\s+es)\s+([\p{L}'’-]+(?:\s+[\p{L}'’-]+)?)/iu,

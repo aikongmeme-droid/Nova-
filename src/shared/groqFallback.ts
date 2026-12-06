@@ -148,8 +148,10 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1
     const knownName = extractKnownUserName(memoriesList);
     userPrompt = `The user just tapped the microphone to start talking with you in ${
       greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-    }. Greet them warmly in their national cultural spirit, clearly introduce yourself as NOVA, explain how you can help as a true friend, and ${
-      knownName ? `welcome ${knownName} warmly by name.` : 'ask for their name so you can get to know them.'
+    }. Greet them warmly in their national cultural spirit, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ${
+      knownName
+        ? `welcome ${knownName} warmly by name.`
+        : 'ask "What is your name?" in their language.'
     }`;
   } else if (whisperDetectedLanguage && !params.lockedLanguage) {
     userPrompt = `[Voice transcript, spoken language detected: ${whisperDetectedLanguage} | Active archetype: ${archetype.label}]\n${userText}`;

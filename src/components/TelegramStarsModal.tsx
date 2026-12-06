@@ -46,12 +46,12 @@ interface TelegramStarsModalProps {
 
 function formatBreakdownDuration(totalSeconds: number): string {
   const sec = Math.max(0, Math.floor(totalSeconds));
-  if (sec === 0) return '0 мин';
+  if (sec === 0) return '0 min';
   const mins = Math.floor(sec / 60);
   const remSec = sec % 60;
-  if (mins === 0) return `${remSec} сек`;
-  if (remSec === 0) return `${mins} мин`;
-  return `${mins} мин ${remSec} сек`;
+  if (mins === 0) return `${remSec} sec`;
+  if (remSec === 0) return `${mins} min`;
+  return `${mins} min ${remSec} sec`;
 }
 
 export function TelegramStarsModal({
@@ -93,7 +93,7 @@ export function TelegramStarsModal({
       try {
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           if (attempt > 0) {
-            setNoticeMsg('Подтверждаем оплату Telegram Stars и начисляем минуты...');
+            setNoticeMsg('Confirming Telegram Stars payment and crediting minutes...');
             await new Promise((r) => window.setTimeout(r, 900 * attempt));
           }
 
@@ -370,14 +370,14 @@ export function TelegramStarsModal({
           <div className="grid grid-cols-2 gap-2 mb-4 text-xs">
             <div className="rounded-xl bg-white/[0.04] border border-white/10 px-3 py-2">
               <p className="text-[11px] text-white/55">
-                Бесплатно ({balance.dailyFreeMinutes ?? 30}м / 24ч)
+                Free ({balance.dailyFreeMinutes ?? 30}m / 24h)
               </p>
               <p className="font-semibold text-[#24ff82] tabular-nums mt-0.5">
                 {formatBreakdownDuration(balance.freeSecondsRemaining)}
               </p>
             </div>
             <div className="rounded-xl bg-white/[0.04] border border-amber-300/20 px-3 py-2">
-              <p className="text-[11px] text-white/55">Купленные (бессрочные)</p>
+              <p className="text-[11px] text-white/55">Purchased (Never expires)</p>
               <p className="font-semibold text-amber-300 tabular-nums mt-0.5">
                 {formatBreakdownDuration(balance.paidSecondsRemaining)}
               </p>
@@ -385,7 +385,7 @@ export function TelegramStarsModal({
           </div>
         )}
 
-        {/* Two Stars-Only Packages: 50 минут / 50 ⭐ and 100 минут / 100 ⭐ */}
+        {/* Two Stars-Only Packages: 50 min / 50 ⭐ and 100 min / 100 ⭐ */}
         {!paidSuccess && (
           <div className="space-y-3 mb-5">
             {activePackages.map((pkg) => {
@@ -401,15 +401,15 @@ export function TelegramStarsModal({
                 >
                   <div>
                     <p className="text-lg font-display font-bold text-white">
-                      +{pkg.minutes} минут
+                      +{pkg.minutes} min
                     </p>
                     <p className="text-xs text-white/60 mt-0.5">
-                      Бессрочные · Telegram Stars (XTR)
+                      Never expires · Telegram Stars (XTR)
                     </p>
                   </div>
                   <div className="px-3.5 py-2 rounded-xl bg-amber-400/18 border border-amber-300/60 text-amber-200 font-semibold text-sm flex items-center gap-1.5 whitespace-nowrap shrink-0">
                     <Sparkles className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
-                    <span>{isBusy ? 'Открытие...' : `${pkg.stars} ⭐`}</span>
+                    <span>{isBusy ? 'Opening...' : `${pkg.stars} ⭐`}</span>
                   </div>
                 </button>
               );

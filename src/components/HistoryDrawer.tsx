@@ -427,7 +427,7 @@ export function HistoryDrawer({
                     </span>
                     {balance && (
                       <div className="text-[10px] text-white/55 tabular-nums mt-0.5">
-                        Сброс {balance.dailyFreeMinutes ?? 30} мин через{' '}
+                        Resets {balance.dailyFreeMinutes ?? 30}m in{' '}
                         {format24hCountdown(
                           getSecondsUntilDailyReset(
                             { nextFreeResetAt: balance.nextFreeResetAt },
@@ -445,11 +445,11 @@ export function HistoryDrawer({
                       data-testid="balance-breakdown-free"
                       className="rounded-lg bg-white/[0.04] border border-white/10 px-2.5 py-1.5"
                     >
-                      <div className="text-[10px] text-white/55">Бесплатно на сегодня</div>
+                      <div className="text-[10px] text-white/55">Free today</div>
                       <div className="font-semibold text-[#24ff82] tabular-nums">
-                        {Math.floor(balance.freeSecondsRemaining / 60)} мин
+                        {Math.floor(balance.freeSecondsRemaining / 60)} min
                         {balance.freeSecondsRemaining % 60 > 0
-                          ? ` ${balance.freeSecondsRemaining % 60} сек`
+                          ? ` ${balance.freeSecondsRemaining % 60} sec`
                           : ''}
                       </div>
                     </div>
@@ -457,11 +457,11 @@ export function HistoryDrawer({
                       data-testid="balance-breakdown-paid"
                       className="rounded-lg bg-white/[0.04] border border-amber-300/20 px-2.5 py-1.5"
                     >
-                      <div className="text-[10px] text-white/55">Купленные (бессрочные)</div>
+                      <div className="text-[10px] text-white/55">Purchased (Never expires)</div>
                       <div className="font-semibold text-amber-300 tabular-nums">
-                        {Math.floor(balance.paidSecondsRemaining / 60)} мин
+                        {Math.floor(balance.paidSecondsRemaining / 60)} min
                         {balance.paidSecondsRemaining % 60 > 0
-                          ? ` ${balance.paidSecondsRemaining % 60} сек`
+                          ? ` ${balance.paidSecondsRemaining % 60} sec`
                           : ''}
                       </div>
                     </div>
@@ -517,12 +517,12 @@ export function HistoryDrawer({
                           : `${leftMins}m`;
                       const sourceBadge =
                         entry.type === 'stars_purchase'
-                          ? 'Stars · бессрочные'
+                          ? 'Stars · Never expires'
                           : entry.type === 'daily_free_grant'
-                            ? 'Лимит 24ч'
+                            ? '24h Limit'
                             : entry.source === 'paid'
-                              ? 'Купленные'
-                              : 'Бесплатные';
+                              ? 'Purchased'
+                              : 'Free';
                       return (
                         <li
                           key={entry.id}
