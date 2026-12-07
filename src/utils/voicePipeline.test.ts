@@ -8,6 +8,7 @@ import {
   evaluateAudioGraphHealth,
   formatConnectedAudioNodes,
   getVoiceInitPhaseMeta,
+  isMicPermissionDeniedError,
 } from './voicePipeline';
 
 test('maps explicit voice initialization phases cleanly', () => {
@@ -140,4 +141,14 @@ test('detects missing nodes, suspended context, or stalled zero-frame audio grap
     }),
     { ok: false, reason: 'missing_nodes' }
   );
+});
+
+test('isMicPermissionDeniedError classifies user permission denial accurately without false positives', () => {
+  assert.equal(isMicPermissionDeniedError({ name: 'NotAllowedError', message: 'Permission denied' }), true);
+  assert.equal(isMicPermissionDeniedError({ name: 'PermissionDeniedError', message: 'Denied' }), true);
+  assert.equal(isMicPermissionDeniedError(new Error('Permission denied by system')), true);
+  assert.equal(isMicPermissionDeniedError({ name: 'NotFoundError', message: 'Requested device not found' }), false);
+  assert.equal(isMicPermissionDeniedError({ name: 'OverconstrainedError', message: 'Invalid constraint' }), false);
+  assert.equal(isMicPermissionDeniedError({ name: 'NotReadableError', message: 'Device in use' }), false);
+  assert.equal(isMicPermissionDeniedError(null), false);
 });

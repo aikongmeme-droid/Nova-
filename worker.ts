@@ -1,7 +1,21 @@
-import { type EdgeKvNamespace, handleEdgeApiRequest } from './src/shared/edgeApiHandler';
+import {
+  type EdgeKvNamespace,
+  handleEdgeApiRequest,
+  runDailyNotificationsEdge,
+} from './src/shared/edgeApiHandler';
 
 interface CfAssetFetcher {
   fetch(request: Request): Promise<Response>;
+}
+
+interface CfScheduledEvent {
+  cron?: string;
+  scheduledTime?: number;
+}
+
+interface CfExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
 }
 
 export interface Env {
@@ -24,6 +38,11 @@ export interface Env {
   BOT_TOKEN?: string;
   TELEGRAM_BOT_USERNAME?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
+  NOVA_PHOTO_FILE_ID?: string;
+  NOVA_PHOTO_URL?: string;
+  NOVA_MINI_APP_URL?: string;
+  DAILY_INACTIVE_HOURS?: string | number;
+  CRON_SECRET?: string;
   APP_URL?: string;
   WEBAPP_URL?: string;
 }
@@ -58,5 +77,18 @@ export default {
       }
       return env.ASSETS.fetch(request);
     }
+  },
+
+  async scheduled(
+    _event: CfScheduledEvent,
+    env: Env,
+    ctx: CfExecutionContext
+  ): Promise<void> {
+    ctx.waitUntil(
+      runDailyNotificationsEdge({
+        ...env,
+        runtimeName: 'cloudflare-worker-cron',
+      })
+    );
   },
 };

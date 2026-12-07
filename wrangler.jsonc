@@ -17,5 +17,8 @@
     {
       "binding": "NOVA_KV"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["0 9 * * *"]
+  }
 }

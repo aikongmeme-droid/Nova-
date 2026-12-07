@@ -135,30 +135,18 @@ export function MicController({
                 : 'bg-black/60 hover:bg-black/75 backdrop-blur-xl text-[#24ff82] border border-[#24ff82]/40 hover:border-[#24ff82]/75 shadow-[0_0_26px_rgba(36,255,130,0.22),0_12px_32px_rgba(0,0,0,0.7)]'
           }`}
         >
-          {initMeta.isInitializing ? (
+          {isActive ? (
             <>
               <span
-                className="w-5 h-5 rounded-full border-2 border-[#03120b]/30 border-t-[#03120b] animate-spin"
                 aria-hidden="true"
-              />
-              <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">
-                Stop
+                data-testid="mic-recording-pulse"
+                className="absolute top-1.5 right-1.5 flex h-3 w-3"
+              >
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-85" />
+                <span className="relative inline-flex rounded-full h-3 w-3 bg-rose-500 border border-[#03120b]" />
               </span>
-            </>
-          ) : status === 'thinking' ? (
-            <>
-              <span
-                className="w-5 h-5 rounded-full border-2 border-[#03120b]/30 border-t-[#03120b] animate-spin"
-                aria-hidden="true"
-              />
-              <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">
-                Stop
-              </span>
-            </>
-          ) : isActive ? (
-            <>
               <Square className="w-5 h-5 fill-current stroke-[2]" aria-hidden="true" />
-              <span className="text-[10px] font-bold tracking-wider uppercase leading-none">
+              <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">
                 Stop
               </span>
             </>

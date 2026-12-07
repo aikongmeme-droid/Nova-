@@ -158,3 +158,18 @@ export function evaluateAudioGraphHealth(params: {
 
   return { ok: true };
 }
+
+export function isMicPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; message?: unknown };
+  const name = typeof e.name === 'string' ? e.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return true;
+  }
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    msg.includes('permission denied') ||
+    msg.includes('not allowed') ||
+    msg.includes('permission dismissed')
+  );
+}

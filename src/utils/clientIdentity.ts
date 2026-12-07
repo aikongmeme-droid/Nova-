@@ -82,6 +82,7 @@ export function setStoredSessionToken(userId: string, token: string): void {
 export function rotateWebIdentity(): {
   userId: string;
   telegramUserId: string | null;
+  firstName: string | null;
   tgInitData: string;
   sessionToken: string;
   tzOffsetMinutes: number;
@@ -97,6 +98,7 @@ export function rotateWebIdentity(): {
   return {
     userId: nextId,
     telegramUserId: null,
+    firstName: null,
     tgInitData: '',
     sessionToken: '',
     tzOffsetMinutes: new Date().getTimezoneOffset(),
@@ -107,6 +109,7 @@ export function rotateWebIdentity(): {
 export function getClientIdentity(): {
   userId: string;
   telegramUserId: string | null;
+  firstName: string | null;
   tgInitData: string;
   sessionToken: string;
   tzOffsetMinutes: number;
@@ -116,6 +119,10 @@ export function getClientIdentity(): {
   const tgInitData = tg?.initData || '';
   const tgUser = tg?.initDataUnsafe?.user;
   const tzOffsetMinutes = new Date().getTimezoneOffset();
+  const firstName =
+    typeof tgUser?.first_name === 'string' && tgUser.first_name.trim()
+      ? tgUser.first_name.trim()
+      : null;
   const telegramUserId =
     extractNumericTelegramUserId(tgUser?.id ?? null) ||
     parseTelegramUserIdFromInitData(tgInitData);
@@ -125,6 +132,7 @@ export function getClientIdentity(): {
     return {
       userId,
       telegramUserId,
+      firstName,
       tgInitData,
       sessionToken: getStoredSessionToken(userId),
       tzOffsetMinutes,
@@ -146,6 +154,7 @@ export function getClientIdentity(): {
   return {
     userId: stored,
     telegramUserId: null,
+    firstName: null,
     tgInitData: '',
     sessionToken: getStoredSessionToken(stored),
     tzOffsetMinutes,

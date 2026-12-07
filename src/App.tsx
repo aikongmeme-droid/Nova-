@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageCircle } from 'lucide-react';
+import { MessageCircle, X } from 'lucide-react';
 import {
   type NovaMode,
   STAR_PACKAGES,
@@ -60,6 +60,7 @@ import {
   computeRmsLevel,
   createAudioContext,
   downsampleTo16k,
+  encodePcm16ToWavBase64,
   float32ToPcm16Base64,
 } from './utils/audio';
 import {
@@ -75,6 +76,7 @@ import {
   disposeAudioNodes,
   evaluateAudioGraphHealth,
   formatConnectedAudioNodes,
+  isMicPermissionDeniedError,
 } from './utils/voicePipeline';
 import { getSafeViteGeminiApiKey } from './utils/clientEnv';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
@@ -193,6 +195,8 @@ export default function App() {
   const [sendingText, setSendingText] = useState<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
   const speakingMessageIdRef = useRef<number | null>(null);
+  const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
+  const micToastTimerRef = useRef<number | null>(null);
 
   // Singleton refs for real-time mic MediaStream, AudioContext, speech synthesis & WebSocket lifecycle
   const wsRef = useRef<WebSocket | null>(null);
@@ -351,8 +355,30 @@ export default function App() {
     setAudioNodesStatus('none');
   }, []);
 
-  const stopAllAudioPipeline = useCallback((options?: { isUnloading?: boolean }) => {
-    const isUnloading = Boolean(options?.isUnloading);
+  const dismissMicToast = useCallback(() => {
+    if (micToastTimerRef.current !== null) {
+      window.clearTimeout(micToastTimerRef.current);
+      micToastTimerRef.current = null;
+    }
+    setMicPermissionToast(null);
+  }, []);
+
+  const showMicPermissionToast = useCallback((message: string) => {
+    if (micToastTimerRef.current !== null) {
+      window.clearTimeout(micToastTimerRef.current);
+      micToastTimerRef.current = null;
+    }
+    setMicPermissionToast(message);
+    micToastTimerRef.current = window.setTimeout(() => {
+      micToastTimerRef.current = null;
+      setMicPermissionToast(null);
+    }, 9000);
+  }, []);
+
+  const stopAllAudioPipeline = useCallback(
+    (options?: { isUnloading?: boolean; skipServerStop?: boolean }) => {
+      const isUnloading = Boolean(options?.isUnloading);
+      const skipServerStop = Boolean(options?.skipServerStop);
     const wasActiveSession =
       isActiveRef.current ||
       activeServerSessionStartedRef.current ||
@@ -495,6 +521,7 @@ export default function App() {
     };
 
     if (
+      !skipServerStop &&
       stateHydratedRef.current &&
       wasActiveSession &&
       (id.sessionToken || id.tgInitData || id.telegramUserId)
@@ -733,6 +760,8 @@ export default function App() {
             idState.telegramUserId || ''
           )}&userId=${encodeURIComponent(idState.userId)}&tgInitData=${encodeURIComponent(
             idState.tgInitData
+          )}&first_name=${encodeURIComponent(
+            idState.firstName || ''
           )}&tzOffsetMinutes=${idState.tzOffsetMinutes}`,
           {
             headers: idState.sessionToken ? { 'x-nova-session': idState.sessionToken } : undefined,
@@ -758,6 +787,7 @@ export default function App() {
             body: JSON.stringify({
               userId: idArg.userId,
               telegram_user_id: idArg.telegramUserId,
+              first_name: idArg.firstName,
               tgInitData: idArg.tgInitData,
               tzOffsetMinutes: idArg.tzOffsetMinutes,
             }),
@@ -850,6 +880,10 @@ export default function App() {
     sessionReadyPromiseRef.current = sessionPromise;
 
     return () => {
+      if (micToastTimerRef.current !== null) {
+        window.clearTimeout(micToastTimerRef.current);
+        micToastTimerRef.current = null;
+      }
       stopAllAudioPipeline({ isUnloading: true });
       player.dispose();
     };
@@ -1368,12 +1402,6 @@ export default function App() {
     [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline]
   );
 
-  const openManualTextChatFallback = useCallback(() => {
-    stopAllAudioPipeline();
-    setChatInitialSettingsOpen(false);
-    setHistoryDrawerOpen(true);
-  }, [stopAllAudioPipeline]);
-
   const setMicTracksEnabled = useCallback((enabled: boolean) => {
     const stream = micStreamRef.current;
     if (!stream) return;
@@ -1386,14 +1414,16 @@ export default function App() {
 
   // Singleton MediaStream acquisition: calls getUserMedia ONLY ONCE per session while tracks remain live
   const acquireOrReuseMicStream = useCallback(
-    async (sessionSeq: number): Promise<MediaStream | null> => {
+    async (
+      sessionSeq: number
+    ): Promise<{ stream: MediaStream | null; permissionDenied: boolean }> => {
       if (hasLiveMicStream(micStreamRef.current)) {
         for (const track of micStreamRef.current.getAudioTracks()) {
           if (track.readyState === 'live') {
             track.enabled = true;
           }
         }
-        return micStreamRef.current;
+        return { stream: micStreamRef.current, permissionDenied: false };
       }
 
       if (
@@ -1401,7 +1431,7 @@ export default function App() {
         !navigator.mediaDevices ||
         typeof navigator.mediaDevices.getUserMedia !== 'function'
       ) {
-        return null;
+        return { stream: null, permissionDenied: false };
       }
 
       let stream: MediaStream;
@@ -1415,22 +1445,23 @@ export default function App() {
             },
           });
         } catch (constraintErr) {
-          const cName = constraintErr instanceof DOMException ? constraintErr.name : '';
-          if (cName === 'OverconstrainedError' || cName === 'ConstraintNotSatisfiedError') {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          } else {
+          if (isMicPermissionDeniedError(constraintErr)) {
             throw constraintErr;
           }
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         }
-      } catch {
-        return null;
+      } catch (err) {
+        return {
+          stream: null,
+          permissionDenied: isMicPermissionDeniedError(err),
+        };
       }
 
       if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
         for (const track of stream.getTracks()) {
           track.stop();
         }
-        return null;
+        return { stream: null, permissionDenied: false };
       }
 
       const audioTracks = stream.getAudioTracks();
@@ -1438,7 +1469,7 @@ export default function App() {
         for (const track of stream.getTracks()) {
           track.stop();
         }
-        return null;
+        return { stream: null, permissionDenied: false };
       }
 
       if (trackEndedCleanupRef.current) {
@@ -1462,7 +1493,7 @@ export default function App() {
         }
       };
 
-      return stream;
+      return { stream, permissionDenied: false };
     },
     [stopAllAudioPipeline, syncStatus]
   );
@@ -1601,7 +1632,7 @@ export default function App() {
           ? micStreamRef.current
           : null;
       if (!stream) {
-        openManualTextChatFallback();
+        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
         return;
       }
       setMicTracksEnabled(true);
@@ -1629,31 +1660,45 @@ export default function App() {
       silenceTrackerRef.current.onVoiceActivity();
       setMicTracksEnabled(true);
 
-      const ctx =
-        audioCtxRef.current && audioCtxRef.current.state !== 'closed'
-          ? audioCtxRef.current
-          : createAudioContext();
-      audioCtxRef.current = ctx;
-      if (ctx.state === 'suspended') {
-        try {
-          await ctx.resume();
-        } catch {
-          // ignore resume errors
+      let ctx: AudioContext;
+      try {
+        ctx =
+          audioCtxRef.current && audioCtxRef.current.state !== 'closed'
+            ? audioCtxRef.current
+            : createAudioContext();
+        audioCtxRef.current = ctx;
+        if (ctx.state === 'suspended') {
+          try {
+            await ctx.resume();
+          } catch {
+            // ignore resume errors
+          }
         }
+      } catch {
+        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
+        return;
       }
       if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
 
       releaseAudioNodes();
 
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      const zeroGain = ctx.createGain();
-      zeroGain.gain.value = 0;
+      let source: MediaStreamAudioSourceNode;
+      let analyser: AnalyserNode;
+      let zeroGain: GainNode;
+      try {
+        source = ctx.createMediaStreamSource(stream);
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        zeroGain = ctx.createGain();
+        zeroGain.gain.value = 0;
 
-      source.connect(analyser);
-      analyser.connect(zeroGain);
-      zeroGain.connect(ctx.destination);
+        source.connect(analyser);
+        analyser.connect(zeroGain);
+        zeroGain.connect(ctx.destination);
+      } catch {
+        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
+        return;
+      }
 
       mediaSourceRef.current = source;
       analyserRef.current = analyser;
@@ -1669,6 +1714,163 @@ export default function App() {
 
       const dataArr = new Float32Array(analyser.fftSize);
 
+      const startPcmWavFallbackLoop = () => {
+        if (
+          !isActiveRef.current ||
+          voiceSessionSeqRef.current !== sessionSeq ||
+          balanceRef.current.totalSecondsRemaining <= 0
+        ) {
+          return;
+        }
+        try {
+          const processor = ctx.createScriptProcessor(4096, 1, 1);
+          processorRef.current = processor;
+          analyser.connect(processor);
+          processor.connect(zeroGain);
+          setAudioNodesStatus(
+            formatConnectedAudioNodes({
+              source,
+              analyser,
+              processor,
+              zeroGain,
+            })
+          );
+
+          const preRollFrames: Float32Array[] = [];
+          let capturedFrames: Float32Array[] = [];
+          let isRecordingSpeech = false;
+          let speechStartedAt = 0;
+          let silenceStartedAt = 0;
+
+          const submitCapturedSpeech = async (frames: Float32Array[]) => {
+            if (
+              frames.length === 0 ||
+              inFlightFallbackTurnRef.current ||
+              !isActiveRef.current ||
+              voiceSessionSeqRef.current !== sessionSeq
+            ) {
+              return;
+            }
+            const totalSamples = frames.reduce((acc, f) => acc + f.length, 0);
+            if (totalSamples < Math.floor((ctx.sampleRate || 16000) * 0.25)) {
+              if (statusRef.current === 'thinking') {
+                syncStatus('listening');
+              }
+              return;
+            }
+            const merged = new Float32Array(totalSamples);
+            let offset = 0;
+            for (const f of frames) {
+              merged.set(f, offset);
+              offset += f.length;
+            }
+            const pcm16k = downsampleTo16k(merged, ctx.sampleRate || 16000);
+            const wavBase64 = encodePcm16ToWavBase64(pcm16k, 16000);
+
+            syncStatus('thinking');
+            inFlightFallbackTurnRef.current = true;
+            setMicTracksEnabled(false);
+            try {
+              await runTurnRequest({
+                audioBase64: wavBase64,
+                audioMimeType: 'audio/wav',
+                fromVoiceSession: true,
+              });
+            } catch {
+              // Keep microphone listening cleanly even if a turn fails
+            } finally {
+              inFlightFallbackTurnRef.current = false;
+              if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
+                setMicTracksEnabled(true);
+              }
+            }
+            if (
+              isActiveRef.current &&
+              voiceSessionSeqRef.current === sessionSeq &&
+              balanceRef.current.totalSecondsRemaining > 0
+            ) {
+              silenceTrackerRef.current.onVoiceActivity();
+              syncStatus('listening');
+            }
+          };
+
+          processor.onaudioprocess = (event) => {
+            if (
+              !isActiveRef.current ||
+              voiceSessionSeqRef.current !== sessionSeq ||
+              balanceRef.current.totalSecondsRemaining <= 0
+            ) {
+              return;
+            }
+            if (ctx.state === 'suspended') {
+              void ctx.resume().catch(() => {});
+            }
+            if (statusRef.current !== 'listening' || inFlightFallbackTurnRef.current) {
+              isRecordingSpeech = false;
+              silenceStartedAt = 0;
+              capturedFrames = [];
+              preRollFrames.length = 0;
+              return;
+            }
+
+            const raw = event.inputBuffer.getChannelData(0);
+            const frameCopy = new Float32Array(raw);
+            const rms = computeRmsLevel(frameCopy);
+            setAudioLevel(rms);
+
+            const now = Date.now();
+            const silenceEval = silenceTrackerRef.current.evaluateSample({
+              status: statusRef.current,
+              rms,
+              nowMs: now,
+              timeoutMs: SILENCE_AUTO_STOP_MS,
+            });
+            if (silenceEval.shouldStop) {
+              capturedFrames = [];
+              stopAllAudioPipeline();
+              return;
+            }
+
+            if (rms > 0.015) {
+              if (!isRecordingSpeech) {
+                isRecordingSpeech = true;
+                speechStartedAt = now;
+                capturedFrames = [...preRollFrames, frameCopy];
+                preRollFrames.length = 0;
+              } else {
+                capturedFrames.push(frameCopy);
+              }
+              silenceStartedAt = 0;
+              if (now - speechStartedAt > 14000) {
+                const batch = capturedFrames;
+                capturedFrames = [];
+                isRecordingSpeech = false;
+                silenceStartedAt = 0;
+                void submitCapturedSpeech(batch);
+              }
+            } else if (isRecordingSpeech) {
+              capturedFrames.push(frameCopy);
+              if (silenceStartedAt === 0) {
+                silenceStartedAt = now;
+              } else if (now - silenceStartedAt > 850) {
+                const batch = capturedFrames;
+                capturedFrames = [];
+                isRecordingSpeech = false;
+                silenceStartedAt = 0;
+                void submitCapturedSpeech(batch);
+              }
+            } else {
+              preRollFrames.push(frameCopy);
+              if (preRollFrames.length > 2) {
+                preRollFrames.shift();
+              }
+            }
+          };
+        } catch {
+          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
+        }
+      };
+
       const startMediaRecorderLoop = () => {
         if (
           !isActiveRef.current ||
@@ -1678,7 +1880,7 @@ export default function App() {
           return;
         }
         if (typeof MediaRecorder === 'undefined') {
-          openManualTextChatFallback();
+          startPcmWavFallbackLoop();
           return;
         }
 
@@ -1714,7 +1916,7 @@ export default function App() {
             try {
               recorder = new MediaRecorder(stream);
             } catch {
-              openManualTextChatFallback();
+              startPcmWavFallbackLoop();
               return;
             }
           }
@@ -1812,7 +2014,7 @@ export default function App() {
             try {
               recorder.start();
             } catch {
-              openManualTextChatFallback();
+              startPcmWavFallbackLoop();
               return;
             }
           }
@@ -1897,7 +2099,6 @@ export default function App() {
     [
       applyEmotionState,
       dispatchVoiceEvent,
-      openManualTextChatFallback,
       releaseAudioNodes,
       runTurnRequest,
       setMicTracksEnabled,
@@ -1907,8 +2108,9 @@ export default function App() {
   );
 
   const startVoiceConversation = useCallback(async () => {
+    dismissMicToast();
     if (!canActivateMicrophone(balanceRef.current)) {
-      stopAllAudioPipeline();
+      stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
       setStarsModalOpen(true);
@@ -1921,7 +2123,8 @@ export default function App() {
       typeof navigator.mediaDevices.getUserMedia === 'function';
 
     if (!hasGetUserMedia && !hasLiveMicStream(micStreamRef.current)) {
-      openManualTextChatFallback();
+      stopAllAudioPipeline({ skipServerStop: true });
+      syncStatus('idle');
       return;
     }
 
@@ -2002,13 +2205,23 @@ export default function App() {
     }
 
     // Acquire singleton MediaStream ONCE per session (or reuse live micStreamRef)
-    const stream = await acquireOrReuseMicStream(mySeq);
-    if (!stream) {
+    const micResult = await acquireOrReuseMicStream(mySeq);
+    if (!micResult.stream) {
       if (voiceSessionSeqRef.current === mySeq) {
-        openManualTextChatFallback();
+        stopAllAudioPipeline({ skipServerStop: true });
+        if (micResult.permissionDenied) {
+          showMicPermissionToast(
+            'Microphone access denied. Tap ⋮ at the top right to allow microphone access, then try again.'
+          );
+        }
       }
       return;
     }
+    const stream = micResult.stream;
+
+    // Immediately enter active call & tick countdown timer once mic access is granted
+    silenceTrackerRef.current.onVoiceActivity();
+    syncStatus('listening');
 
     // Ensure initial /api/session handshake completed if user tapped Mic immediately on load
     if (!identityRef.current.sessionToken && !identityRef.current.tgInitData && sessionReadyPromiseRef.current) {
@@ -2712,9 +2925,10 @@ export default function App() {
   }, [
     acquireOrReuseMicStream,
     applyEmotionState,
-    openManualTextChatFallback,
+    dismissMicToast,
     persistDirectLiveTurn,
     releaseAudioNodes,
+    showMicPermissionToast,
     startFallbackVoiceLoop,
     stopAllAudioPipeline,
     syncStatus,
@@ -3157,6 +3371,27 @@ export default function App() {
           void refreshHistoryFromServer();
         }}
       />
+
+      {/* Compact top notification shown strictly when user denied microphone permission */}
+      {micPermissionToast && !historyDrawerOpen && !starsModalOpen && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          data-testid="mic-permission-toast"
+          className="fixed top-[max(4.75rem,calc(env(safe-area-inset-top)+4.1rem))] inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
+        >
+          <span className="leading-snug">{micPermissionToast}</span>
+          <button
+            type="button"
+            onClick={dismissMicToast}
+            aria-label="Dismiss microphone notice"
+            data-testid="dismiss-mic-toast-button"
+            className="shrink-0 w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* Voice Mode: Bottom center large glowing microphone button (only while minutes remain) */}
       {!timeExhausted && (

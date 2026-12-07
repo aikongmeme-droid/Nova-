@@ -76,11 +76,32 @@ import {
 } from './groqFallback';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
+import {
+  buildSendPhotoPayload,
+  deriveLastTopicFromHistory,
+  evaluateDailyPushEligibility,
+  generateDailyNotificationCaption,
+  isTelegramBotBlockedError,
+  resolveEffectiveFirstName,
+  resolveEffectiveUserLanguage,
+  resolveInactiveThresholdMs,
+  resolveMiniAppUrl,
+  resolveNovaPhotoSource,
+} from './dailyNotifications';
 
 export interface EdgeKvNamespace {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
   delete(key: string): Promise<void>;
+  list?: (options?: {
+    prefix?: string;
+    limit?: number;
+    cursor?: string;
+  }) => Promise<{
+    keys: Array<{ name: string }>;
+    list_complete: boolean;
+    cursor?: string;
+  }>;
 }
 
 export interface EdgeApiEnv {
@@ -100,6 +121,11 @@ export interface EdgeApiEnv {
   BOT_TOKEN?: string;
   TELEGRAM_BOT_USERNAME?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
+  NOVA_PHOTO_FILE_ID?: string;
+  NOVA_PHOTO_URL?: string;
+  NOVA_MINI_APP_URL?: string;
+  DAILY_INACTIVE_HOURS?: string | number;
+  CRON_SECRET?: string;
   APP_URL?: string;
   WEBAPP_URL?: string;
   NOVA_KV?: EdgeKvNamespace;
@@ -124,6 +150,7 @@ interface KvStore {
   getJson<T>(key: string): Promise<T | null>;
   putJson(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
+  listKeys(prefix: string): Promise<string[]>;
 }
 
 function createKvStore(env: EdgeApiEnv): KvStore {
@@ -168,6 +195,33 @@ function createKvStore(env: EdgeApiEnv): KvStore {
         await binding.delete(key);
       }
     },
+    async listKeys(prefix: string): Promise<string[]> {
+      if (binding && typeof binding.list === 'function') {
+        const keys: string[] = [];
+        let cursor: string | undefined;
+        let safetyPages = 0;
+        do {
+          const page = await binding.list({
+            prefix,
+            limit: 1000,
+            ...(cursor ? { cursor } : {}),
+          });
+          for (const k of page.keys || []) {
+            if (k?.name) keys.push(k.name);
+          }
+          cursor = page.list_complete ? undefined : page.cursor;
+          safetyPages += 1;
+        } while (cursor && safetyPages < 50);
+        return keys;
+      }
+      const memKeys: string[] = [];
+      for (const k of fallbackMemoryKv.keys()) {
+        if (k.startsWith(prefix)) {
+          memKeys.push(k);
+        }
+      }
+      return memKeys;
+    },
   };
 }
 
@@ -206,6 +260,17 @@ interface EdgePurchaseEntry {
 interface EdgeUserRecord {
   userId: string;
   telegramUserId: string | null;
+  first_name?: string | null;
+  firstName?: string | null;
+  language?: string | null;
+  last_topic?: string | null;
+  lastTopic?: string | null;
+  lastActiveAt?: number;
+  botBlocked?: boolean;
+  bot_blocked?: boolean;
+  inactive?: boolean;
+  lastDailyPushDate?: string | null;
+  last_daily_push_date?: string | null;
   firstSeenTimestamp?: number;
   freeSecondsLeft?: number;
   freeWindowStartTimestamp?: number;
@@ -345,6 +410,66 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
     record.minuteLedger = [];
   }
   record.balanceHistory = record.minuteLedger;
+}
+
+function syncNotificationProfileFields(
+  record: EdgeUserRecord,
+  opts?: {
+    firstName?: string | null;
+    markActive?: boolean;
+    nowMs?: number;
+  }
+): boolean {
+  let changed = false;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const cleanIncomingName =
+    typeof opts?.firstName === 'string' ? opts.firstName.trim().slice(0, 64) : '';
+  const memoryName = extractKnownUserName(record.memories || []);
+  const resolvedName =
+    cleanIncomingName ||
+    memoryName ||
+    (record.first_name ?? record.firstName ?? '').trim() ||
+    null;
+
+  if (resolvedName && (record.first_name !== resolvedName || record.firstName !== resolvedName)) {
+    record.first_name = resolvedName;
+    record.firstName = resolvedName;
+    changed = true;
+  }
+
+  const resolvedLanguage =
+    record.settings?.lockedLanguage || record.language || null;
+  if (resolvedLanguage && record.language !== resolvedLanguage) {
+    record.language = resolvedLanguage;
+    changed = true;
+  }
+
+  const derivedTopic = deriveLastTopicFromHistory(record.history);
+  if (
+    derivedTopic &&
+    (record.last_topic !== derivedTopic || record.lastTopic !== derivedTopic)
+  ) {
+    record.last_topic = derivedTopic;
+    record.lastTopic = derivedTopic;
+    changed = true;
+  }
+
+  if (opts?.markActive) {
+    if (record.botBlocked || record.bot_blocked || record.inactive) {
+      record.botBlocked = false;
+      record.bot_blocked = false;
+      record.inactive = false;
+      changed = true;
+    }
+    if (!record.lastActiveAt || nowMs - record.lastActiveAt >= 6 * 60 * 60 * 1000) {
+      record.lastActiveAt = nowMs;
+      changed = true;
+    } else {
+      record.lastActiveAt = nowMs;
+    }
+  }
+
+  return changed;
 }
 
 /**
@@ -497,7 +622,11 @@ function appendMinuteUsageToLedger(
 async function getOrCreateUserRecord(
   kv: KvStore,
   rawUserId: string,
-  tzOffsetMinutes = 0
+  tzOffsetMinutes = 0,
+  profileHint?: {
+    firstName?: string | null;
+    markActiveOnWrite?: boolean;
+  }
 ): Promise<{
   record: EdgeUserRecord;
   isNewUser: boolean;
@@ -568,6 +697,17 @@ async function getOrCreateUserRecord(
         personalityArchetype: 'adaptive',
         personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
       },
+      first_name: profileHint?.firstName?.trim() || null,
+      firstName: profileHint?.firstName?.trim() || null,
+      language: null,
+      last_topic: null,
+      lastTopic: null,
+      lastActiveAt: now,
+      botBlocked: false,
+      bot_blocked: false,
+      inactive: false,
+      lastDailyPushDate: null,
+      last_daily_push_date: null,
       history: [],
       memories: [],
       purchases: [],
@@ -773,7 +913,12 @@ async function getOrCreateUserRecord(
     dirty = true;
   }
   syncRecordMirrorFields(existing, refreshNow);
-  if (dirty) {
+  const profileDirty = syncNotificationProfileFields(existing, {
+    firstName: profileHint?.firstName,
+    markActive: Boolean(profileHint?.markActiveOnWrite) || Boolean(existing.botBlocked || existing.inactive),
+    nowMs: refreshNow,
+  });
+  if (dirty || profileDirty) {
     await kv.putJson(primaryKey, existing);
   }
   return {
@@ -1010,18 +1155,65 @@ async function verifyTelegramInitDataEdge(
   }
 }
 
-function extractTelegramUserIdFromInitDataUnsafe(initData: string): string | null {
-  if (!initData) return null;
+function extractTelegramUserProfileFromInitDataUnsafe(initData: string): {
+  telegramUserId: string | null;
+  firstName: string | null;
+  languageCode: string | null;
+} {
+  if (!initData) {
+    return { telegramUserId: null, firstName: null, languageCode: null };
+  }
   try {
     const params = new URLSearchParams(initData);
     const userJson = params.get('user');
-    if (!userJson) return null;
-    const parsed = JSON.parse(userJson) as { id?: number | string };
+    if (!userJson) {
+      return { telegramUserId: null, firstName: null, languageCode: null };
+    }
+    const parsed = JSON.parse(userJson) as {
+      id?: number | string;
+      first_name?: string;
+      language_code?: string;
+    };
     const numeric = extractNumericTelegramUserId(parsed?.id ?? null);
-    return numeric ? `tg_${numeric}` : null;
+    return {
+      telegramUserId: numeric ? `tg_${numeric}` : null,
+      firstName:
+        typeof parsed?.first_name === 'string' && parsed.first_name.trim()
+          ? parsed.first_name.trim().slice(0, 64)
+          : null,
+      languageCode:
+        typeof parsed?.language_code === 'string' && parsed.language_code.trim()
+          ? parsed.language_code.trim()
+          : null,
+    };
   } catch {
-    return null;
+    return { telegramUserId: null, firstName: null, languageCode: null };
   }
+}
+
+function extractTelegramUserIdFromInitDataUnsafe(initData: string): string | null {
+  return extractTelegramUserProfileFromInitDataUnsafe(initData).telegramUserId;
+}
+
+function extractFirstNameFromRequest(
+  url: URL,
+  body: Record<string, unknown> | null
+): string | null {
+  const tgInitData =
+    typeof body?.tgInitData === 'string'
+      ? body.tgInitData
+      : url.searchParams.get('tgInitData') || '';
+  const fromInit = extractTelegramUserProfileFromInitDataUnsafe(tgInitData).firstName;
+  if (fromInit) return fromInit;
+
+  const rawBodyName =
+    typeof body?.first_name === 'string'
+      ? body.first_name
+      : typeof body?.firstName === 'string'
+        ? body.firstName
+        : url.searchParams.get('first_name') || url.searchParams.get('firstName') || '';
+  const trimmed = rawBodyName.trim();
+  return trimmed ? trimmed.slice(0, 64) : null;
 }
 
 async function authenticateEdgeRequestWithMeta(
@@ -1766,10 +1958,12 @@ export async function handleEdgeApiRequest(
       );
     }
 
+    const incomingFirstName = extractFirstNameFromRequest(url, body as Record<string, unknown>);
     const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
       kv,
       userId,
-      Number(body.tzOffsetMinutes) || 0
+      Number(body.tzOffsetMinutes) || 0,
+      { firstName: incomingFirstName, markActiveOnWrite: true }
     );
     const sessionToken = await signSessionTokenEdge(record.userId, sessionSecret);
 
@@ -1795,10 +1989,12 @@ export async function handleEdgeApiRequest(
         return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
       }
       const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
+      const incomingFirstName = extractFirstNameFromRequest(url, null);
       const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
         kv,
         auth.userId,
-        tz
+        tz,
+        { firstName: incomingFirstName }
       );
       const sessionToken = auth.viaTelegram
         ? await signSessionTokenEdge(record.userId, sessionSecret)
@@ -1825,10 +2021,12 @@ export async function handleEdgeApiRequest(
         return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
       }
       const tz = Number(body.tzOffsetMinutes) || 0;
+      const incomingFirstName = extractFirstNameFromRequest(url, body);
       const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
         kv,
         auth.userId,
-        tz
+        tz,
+        { firstName: incomingFirstName, markActiveOnWrite: true }
       );
       const now = Date.now();
       const sessionAction =
@@ -1838,6 +2036,11 @@ export async function handleEdgeApiRequest(
 
       if (sessionAction === 'start') {
         const started = startVoiceSessionEdge(record, now);
+        syncNotificationProfileFields(record, {
+          firstName: incomingFirstName,
+          markActive: true,
+          nowMs: now,
+        });
         await kv.putJson(userKvKey(record.userId), record);
         if (started.exhausted) {
           const exhaustedBal = formatBalanceWithTotal(record.balance, now);
@@ -2076,6 +2279,11 @@ export async function handleEdgeApiRequest(
       }
 
       record.updatedAt = Date.now();
+      syncNotificationProfileFields(record, {
+        firstName: incomingFirstName,
+        markActive: true,
+        nowMs: record.updatedAt,
+      });
       await kv.putJson(userKvKey(record.userId), record);
       return edgeJsonResponse(
         buildUnifiedStateResponse(record, kv, botToken, botUsername, {
@@ -2608,7 +2816,7 @@ export async function handleEdgeApiRequest(
         invoice_payload: string;
       };
       message?: {
-        from?: { id?: number };
+        from?: { id?: number; first_name?: string };
         chat?: { id?: number | string };
         text?: string;
         successful_payment?: {
@@ -2753,8 +2961,21 @@ export async function handleEdgeApiRequest(
     const msgText = update.message?.text?.trim() || '';
     if (msgText.startsWith('/start') && update.message?.chat?.id) {
       const fromId = update.message.from?.id;
+      const fromFirstName = update.message.from?.first_name?.trim() || null;
       if (fromId) {
-        await getOrCreateUserRecord(kv, `tg_${fromId}`, 0);
+        const { record } = await getOrCreateUserRecord(kv, `tg_${fromId}`, 0, {
+          firstName: fromFirstName,
+          markActiveOnWrite: true,
+        });
+        if (fromFirstName && record.first_name !== fromFirstName) {
+          record.first_name = fromFirstName;
+          record.firstName = fromFirstName;
+          record.botBlocked = false;
+          record.bot_blocked = false;
+          record.inactive = false;
+          record.lastActiveAt = Date.now();
+          await kv.putJson(userKvKey(record.userId), record);
+        }
       }
 
       const envUrl = env.WEBAPP_URL?.trim() || env.APP_URL?.trim() || '';
@@ -3161,6 +3382,11 @@ export async function handleEdgeApiRequest(
       }
       record.updatedAt = now;
       syncRecordMirrorFields(record, now);
+      syncNotificationProfileFields(record, {
+        firstName: extractFirstNameFromRequest(url, body as Record<string, unknown>),
+        markActive: true,
+        nowMs: now,
+      });
       await kv.putJson(userKvKey(record.userId), record);
 
       const nextBal = formatBalanceWithTotal(record.balance);
@@ -3218,5 +3444,261 @@ export async function handleEdgeApiRequest(
     }
   }
 
+  if (pathname === '/api/cron/daily-notifications' && request.method === 'POST') {
+    const cronSecret = env.CRON_SECRET?.trim() || env.TELEGRAM_WEBHOOK_SECRET?.trim() || '';
+    const isLocalHost =
+      url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (cronSecret) {
+      const authHeader = request.headers.get('authorization') || '';
+      const bearerToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+      const headerSecret = request.headers.get('x-nova-cron-secret') || bearerToken;
+      if (!timingSafeEqualStringsEdge(headerSecret, cronSecret)) {
+        return edgeJsonResponse({ ok: false, error: 'Unauthorized cron trigger' }, 401);
+      }
+    } else if (!isLocalHost) {
+      return edgeJsonResponse(
+        { ok: false, error: 'CRON_SECRET is required on public deployments.' },
+        403
+      );
+    }
+
+    const body = (await request.json().catch(() => ({}))) as {
+      nowMs?: number;
+      dryRun?: boolean;
+    };
+    const summary = await runDailyNotificationsEdge(env, {
+      nowMs: typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? body.nowMs : undefined,
+      dryRun: Boolean(body.dryRun),
+    });
+    return edgeJsonResponse(summary);
+  }
+
   return edgeJsonResponse({ error: `Unknown API route: ${pathname}` }, 404);
+}
+
+export interface DailyCronRunSummary {
+  ok: boolean;
+  reason?: string;
+  scanned: number;
+  eligible: number;
+  sent: number;
+  blocked403: number;
+  skipped: number;
+  errors: number;
+  results: Array<{
+    userId: string;
+    chatId: string | null;
+    status: 'sent' | 'blocked_403' | 'skipped' | 'error' | 'dry_run';
+    skipReason?: string;
+    language?: string;
+    firstName?: string | null;
+    lastTopic?: string | null;
+    caption?: string;
+    error?: string;
+  }>;
+}
+
+/**
+ * Daily Cloudflare Cron job (`scheduled`):
+ * Sends a personalized NOVA AI photo + continuation message strictly in the user's saved `language`,
+ * addressing `first_name` and continuing `last_topic`, with a Mini App WebApp button, once per UTC day.
+ * Marks users with `botBlocked = true` / `inactive = true` on Telegram HTTP 403.
+ */
+export async function runDailyNotificationsEdge(
+  env: EdgeApiEnv,
+  options?: { nowMs?: number; dryRun?: boolean }
+): Promise<DailyCronRunSummary> {
+  const botToken = resolveTelegramBotToken(env);
+  if (!botToken && !options?.dryRun) {
+    return {
+      ok: false,
+      reason: 'TELEGRAM_BOT_TOKEN_NOT_CONFIGURED',
+      scanned: 0,
+      eligible: 0,
+      sent: 0,
+      blocked403: 0,
+      skipped: 0,
+      errors: 0,
+      results: [],
+    };
+  }
+
+  const kv = createKvStore(env);
+  const nowMs = options?.nowMs ?? Date.now();
+  const thresholdMs = resolveInactiveThresholdMs(env);
+  const photo = resolveNovaPhotoSource(env);
+  const miniAppUrl = resolveMiniAppUrl(env);
+
+  const rawKeys = await kv.listKeys('user:');
+  // Prefer canonical `user:<tgId>` over legacy `user:tg_<tgId>` and deduplicate per Telegram user
+  const sortedKeys = [...rawKeys].sort((a, b) => {
+    const aLegacy = a.startsWith('user:tg_') ? 1 : 0;
+    const bLegacy = b.startsWith('user:tg_') ? 1 : 0;
+    return aLegacy - bLegacy;
+  });
+
+  const seenChatIds = new Set<string>();
+  const summary: DailyCronRunSummary = {
+    ok: true,
+    scanned: 0,
+    eligible: 0,
+    sent: 0,
+    blocked403: 0,
+    skipped: 0,
+    errors: 0,
+    results: [],
+  };
+
+  for (const key of sortedKeys) {
+    const record = await kv.getJson<EdgeUserRecord>(key);
+    if (!record) continue;
+    summary.scanned += 1;
+
+    const eligibility = evaluateDailyPushEligibility(record, nowMs, thresholdMs);
+    if (!eligibility.chatId) {
+      summary.skipped += 1;
+      summary.results.push({
+        userId: record.userId,
+        chatId: null,
+        status: 'skipped',
+        skipReason: eligibility.skipReason || 'no_telegram_id',
+      });
+      continue;
+    }
+
+    if (seenChatIds.has(eligibility.chatId)) {
+      continue;
+    }
+    seenChatIds.add(eligibility.chatId);
+
+    if (!eligibility.eligible) {
+      summary.skipped += 1;
+      summary.results.push({
+        userId: record.userId,
+        chatId: eligibility.chatId,
+        status: 'skipped',
+        skipReason: eligibility.skipReason,
+      });
+      continue;
+    }
+
+    summary.eligible += 1;
+    const firstName = resolveEffectiveFirstName(record);
+    const language = resolveEffectiveUserLanguage(record);
+    const lastTopic = eligibility.lastTopic;
+
+    const aiCaption = await generateDailyNotificationCaption(env, {
+      firstName,
+      language,
+      lastTopic,
+    });
+
+    const payload = buildSendPhotoPayload({
+      chatId: eligibility.chatId,
+      photo,
+      caption: aiCaption.caption,
+      miniAppUrl,
+    });
+
+    if (options?.dryRun) {
+      summary.results.push({
+        userId: record.userId,
+        chatId: eligibility.chatId,
+        status: 'dry_run',
+        language,
+        firstName,
+        lastTopic,
+        caption: payload.caption,
+      });
+      continue;
+    }
+
+    try {
+      const tgResp = await fetchWithTimeout(
+        `https://api.telegram.org/bot${botToken}/sendPhoto`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        6000
+      );
+      const tgData = (await tgResp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error_code?: number;
+        description?: string;
+      };
+
+      if (isTelegramBotBlockedError(tgResp.status, tgData)) {
+        record.botBlocked = true;
+        record.bot_blocked = true;
+        record.inactive = true;
+        record.updatedAt = nowMs;
+        await kv.putJson(userKvKey(record.userId), record);
+        summary.blocked403 += 1;
+        summary.results.push({
+          userId: record.userId,
+          chatId: eligibility.chatId,
+          status: 'blocked_403',
+          language,
+          firstName,
+          lastTopic,
+          error: tgData.description || `HTTP ${tgResp.status}`,
+        });
+        continue;
+      }
+
+      if (!tgResp.ok || !tgData.ok) {
+        summary.errors += 1;
+        summary.results.push({
+          userId: record.userId,
+          chatId: eligibility.chatId,
+          status: 'error',
+          language,
+          firstName,
+          lastTopic,
+          error: tgData.description || `HTTP ${tgResp.status}`,
+        });
+        continue;
+      }
+
+      record.lastDailyPushDate = eligibility.todayKey;
+      record.last_daily_push_date = eligibility.todayKey;
+      if (firstName && !record.first_name) {
+        record.first_name = firstName;
+        record.firstName = firstName;
+      }
+      if (lastTopic && !record.last_topic) {
+        record.last_topic = lastTopic;
+        record.lastTopic = lastTopic;
+      }
+      record.language = language;
+      await kv.putJson(userKvKey(record.userId), record);
+      summary.sent += 1;
+      summary.results.push({
+        userId: record.userId,
+        chatId: eligibility.chatId,
+        status: 'sent',
+        language,
+        firstName,
+        lastTopic,
+        caption: payload.caption,
+      });
+    } catch (err) {
+      summary.errors += 1;
+      summary.results.push({
+        userId: record.userId,
+        chatId: eligibility.chatId,
+        status: 'error',
+        language,
+        firstName,
+        lastTopic,
+        error: err instanceof Error ? err.message : 'sendPhoto request failed',
+      });
+    }
+  }
+
+  return summary;
 }
