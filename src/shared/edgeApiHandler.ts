@@ -88,6 +88,29 @@ import {
   resolveMiniAppUrl,
   resolveNovaPhotoSource,
 } from './dailyNotifications';
+import {
+  type D1PaymentOrderRow,
+  type D1UserRow,
+  type EdgeD1Database,
+  applyD1DailyRolloverIfNeeded,
+  deductD1UsageSeconds,
+  extractConciseLastTopic,
+  getD1PaymentOrder,
+  getD1PaymentOrderByPayload,
+  getD1UserByChatId,
+  hasD1Charge,
+  insertD1Charge,
+  listD1Users,
+  markD1UserBlocked,
+  markD1UserReminded,
+  parseRegisteredAtMs,
+  parseTodayMessagesJson,
+  resolveD1DailyFreeAllowance,
+  resolveUtcYyyyMmDd,
+  updateD1UserAfterRollover,
+  upsertD1PaymentOrder,
+  upsertD1User,
+} from './d1Store';
 
 export interface EdgeKvNamespace {
   get(key: string): Promise<string | null>;
@@ -128,6 +151,8 @@ export interface EdgeApiEnv {
   CRON_SECRET?: string;
   APP_URL?: string;
   WEBAPP_URL?: string;
+  DB?: EdgeD1Database;
+  NOVA_DB?: EdgeD1Database;
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   runtimeName?: string;
@@ -147,13 +172,26 @@ const fallbackMemoryKv = new Map<string, string>();
 
 interface KvStore {
   isCloudflareKv: boolean;
+  isD1: boolean;
+  d1: EdgeD1Database | null;
   getJson<T>(key: string): Promise<T | null>;
   putJson(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
   listKeys(prefix: string): Promise<string[]>;
 }
 
+function resolveD1Binding(env: EdgeApiEnv): EdgeD1Database | null {
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    return env.DB;
+  }
+  if (env.NOVA_DB && typeof env.NOVA_DB.prepare === 'function') {
+    return env.NOVA_DB;
+  }
+  return null;
+}
+
 function createKvStore(env: EdgeApiEnv): KvStore {
+  const d1 = resolveD1Binding(env);
   const binding =
     env.NOVA_KV &&
     typeof env.NOVA_KV.get === 'function' &&
@@ -167,6 +205,8 @@ function createKvStore(env: EdgeApiEnv): KvStore {
 
   return {
     isCloudflareKv: Boolean(binding),
+    isD1: Boolean(d1),
+    d1,
     async getJson<T>(key: string): Promise<T | null> {
       try {
         const raw = binding ? await binding.get(key) : (fallbackMemoryKv.get(key) ?? null);
@@ -263,6 +303,8 @@ interface EdgeUserRecord {
   first_name?: string | null;
   firstName?: string | null;
   language?: string | null;
+  registeredAt?: string;
+  dailyUsedSeconds?: number;
   last_topic?: string | null;
   lastTopic?: string | null;
   lastActiveAt?: number;
@@ -369,6 +411,24 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
     },
     nowMs
   );
+
+  if (record.registeredAt) {
+    const usageDate = record.balance.lastResetDate || resolveUtcYyyyMmDd(nowMs);
+    const d1Allowance = resolveD1DailyFreeAllowance(record.registeredAt, usageDate, nowMs);
+    enriched.firstSeenTimestamp = d1Allowance.registeredAtMs;
+    enriched.dayNumber = d1Allowance.dayNumber;
+    enriched.dailyFreeMinutes = d1Allowance.dailyFreeMinutes;
+    enriched.dailyFreeSeconds = d1Allowance.dailyFreeSeconds;
+    const clampedFree = Math.min(
+      d1Allowance.dailyFreeSeconds,
+      Math.max(0, enriched.freeSecondsRemaining)
+    );
+    enriched.freeSecondsRemaining = clampedFree;
+    enriched.freeSeconds = clampedFree;
+    enriched.freeSecondsLeft = clampedFree;
+    record.dailyUsedSeconds = Math.max(0, d1Allowance.dailyFreeSeconds - clampedFree);
+  }
+
   record.balance = {
     userId: record.userId,
     lastResetDate: enriched.lastResetDate,
@@ -412,6 +472,179 @@ function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): voi
   record.balanceHistory = record.minuteLedger;
 }
 
+function toD1ChatId(rawUserId: string): string {
+  const tgId = extractNumericTelegramUserId(rawUserId);
+  return tgId || rawUserId;
+}
+
+function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function utcDayBoundsMs(dateKey: string, nowMs: number): { startMs: number; nextMs: number } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!m) {
+    return { startMs: nowMs, nextMs: nowMs + DAILY_FREE_RESET_INTERVAL_MS };
+  }
+  const startMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return { startMs, nextMs: startMs + DAILY_FREE_RESET_INTERVAL_MS };
+}
+
+function d1RowToUserRecord(
+  row: D1UserRow,
+  nowMs = Date.now()
+): EdgeUserRecord {
+  const canonicalUserId = /^\d+$/.test(row.chat_id) ? `tg_${row.chat_id}` : row.chat_id;
+  const telegramUserId = /^\d+$/.test(row.chat_id) ? row.chat_id : extractNumericTelegramUserId(row.chat_id);
+  const allowance = resolveD1DailyFreeAllowance(row.registered_at, row.last_usage_date, nowMs);
+  const dailyUsed = Math.max(0, Math.min(allowance.dailyFreeSeconds, Math.floor(row.daily_used_seconds)));
+  const freeLeft = Math.max(0, allowance.dailyFreeSeconds - dailyUsed);
+  const paidLeft = Math.max(0, Math.floor(row.purchased_seconds));
+  const { startMs, nextMs } = utcDayBoundsMs(row.last_usage_date, nowMs);
+
+  const parsedSettings = parseJsonSafe<Partial<EdgeUserRecord['settings']>>(row.settings_json, {});
+  const settings: EdgeUserRecord['settings'] = {
+    memoryEnabled: typeof parsedSettings.memoryEnabled === 'boolean' ? parsedSettings.memoryEnabled : true,
+    subtitlesEnabled: typeof parsedSettings.subtitlesEnabled === 'boolean' ? parsedSettings.subtitlesEnabled : true,
+    lockedLanguage:
+      parsedSettings.lockedLanguage === null || typeof parsedSettings.lockedLanguage === 'string'
+        ? parsedSettings.lockedLanguage
+        : row.language,
+    personalityArchetype: normalizePersonalityArchetype(parsedSettings.personalityArchetype),
+    personalityTraits: {
+      ...DEFAULT_PERSONALITY_TRAITS,
+      ...(parsedSettings.personalityTraits && typeof parsedSettings.personalityTraits === 'object'
+        ? parsedSettings.personalityTraits
+        : {}),
+    },
+  };
+
+  const todayMessages = parseTodayMessagesJson(row.today_messages);
+  const memories = parseJsonSafe<EdgeMemoryEntry[]>(row.memories_json, []);
+  const payments = parseJsonSafe<PaymentHistoryItem[]>(row.payments_json, []);
+  const minuteLedger = parseJsonSafe<MinuteLedgerItem[]>(row.minute_ledger_json, []);
+  const paidItems = Array.isArray(payments) ? payments.filter((p) => p.status === 'paid') : [];
+  const operations: EdgeOperationEntry[] = paidItems.map((p) => ({
+    id: p.telegramChargeId || p.orderId,
+    type: 'stars_purchase',
+    minutes: p.minutes,
+    starsAmount: p.starsAmount,
+    orderId: p.orderId,
+    telegramChargeId: p.telegramChargeId || p.orderId,
+    createdAt: p.paidAt || p.createdAt,
+  }));
+  const purchases: EdgePurchaseEntry[] = paidItems.map((p) => ({
+    chargeId: p.telegramChargeId || p.orderId,
+    stars: p.starsAmount,
+    minutesAdded: p.minutes,
+    date: p.paidAt || p.createdAt,
+  }));
+
+  return {
+    userId: canonicalUserId,
+    telegramUserId,
+    first_name: row.first_name,
+    firstName: row.first_name,
+    language: row.language || settings.lockedLanguage,
+    registeredAt: row.registered_at,
+    dailyUsedSeconds: dailyUsed,
+    last_topic: row.last_topic,
+    lastTopic: row.last_topic,
+    lastActiveAt: row.last_active_at || row.updated_at || nowMs,
+    botBlocked: Boolean(row.blocked),
+    bot_blocked: Boolean(row.blocked),
+    inactive: Boolean(row.blocked),
+    lastDailyPushDate: row.last_reminded_date,
+    last_daily_push_date: row.last_reminded_date,
+    firstSeenTimestamp: allowance.registeredAtMs,
+    freeSecondsLeft: freeLeft,
+    freeWindowStartTimestamp: startMs,
+    paidSecondsLeft: paidLeft,
+    activeSessionStartTimestamp: row.active_session_start ?? null,
+    freeSeconds: freeLeft,
+    paidSeconds: paidLeft,
+    lastFreeResetAt: startMs,
+    balance: {
+      userId: canonicalUserId,
+      lastResetDate: row.last_usage_date,
+      freeSecondsRemaining: freeLeft,
+      paidSecondsRemaining: paidLeft,
+      freeSeconds: freeLeft,
+      paidSeconds: paidLeft,
+      freeSecondsLeft: freeLeft,
+      paidSecondsLeft: paidLeft,
+      firstSeenTimestamp: allowance.registeredAtMs,
+      freeWindowStartTimestamp: startMs,
+      lastFreeResetAt: startMs,
+      nextFreeResetAt: nextMs,
+      dayNumber: allowance.dayNumber,
+      dailyFreeMinutes: allowance.dailyFreeMinutes,
+      dailyFreeSeconds: allowance.dailyFreeSeconds,
+    },
+    settings,
+    history: todayMessages,
+    memories: Array.isArray(memories) ? memories : [],
+    purchases,
+    operations,
+    payments: Array.isArray(payments) ? payments : [],
+    minuteLedger: Array.isArray(minuteLedger) ? minuteLedger : [],
+    balanceHistory: Array.isArray(minuteLedger) ? minuteLedger : [],
+    updatedAt: row.updated_at || nowMs,
+  };
+}
+
+function userRecordToD1Row(record: EdgeUserRecord, nowMs = Date.now()): D1UserRow {
+  const effectiveToday = record.balance.lastResetDate || resolveUtcYyyyMmDd(nowMs);
+  const registeredAt =
+    record.registeredAt ||
+    new Date(
+      typeof record.firstSeenTimestamp === 'number' && record.firstSeenTimestamp > 0
+        ? record.firstSeenTimestamp
+        : nowMs
+    ).toISOString();
+  const allowance = resolveD1DailyFreeAllowance(registeredAt, effectiveToday, nowMs);
+  const freeLeft = Math.max(
+    0,
+    Math.min(allowance.dailyFreeSeconds, Math.floor(record.balance.freeSecondsRemaining))
+  );
+  const dailyUsed = Math.max(0, allowance.dailyFreeSeconds - freeLeft);
+  const conciseTopic = extractConciseLastTopic(record.history || [], record.last_topic);
+
+  return {
+    chat_id: toD1ChatId(record.userId),
+    first_name: (record.first_name ?? record.firstName ?? null) || null,
+    language: record.language || record.settings?.lockedLanguage || null,
+    registered_at: registeredAt,
+    purchased_seconds: Math.max(0, Math.floor(record.balance.paidSecondsRemaining)),
+    daily_used_seconds: dailyUsed,
+    last_usage_date: effectiveToday,
+    last_topic: conciseTopic,
+    last_reminded_date: record.lastDailyPushDate ?? record.last_daily_push_date ?? null,
+    blocked: record.botBlocked || record.bot_blocked ? 1 : 0,
+    today_messages: JSON.stringify(record.history || []),
+    last_active_at: Math.max(0, Math.floor(record.lastActiveAt || record.updatedAt || nowMs)),
+    active_session_start: record.activeSessionStartTimestamp ?? null,
+    settings_json: JSON.stringify(record.settings || {}),
+    memories_json: JSON.stringify(record.memories || []),
+    payments_json: JSON.stringify(record.payments || []),
+    minute_ledger_json: JSON.stringify(record.minuteLedger || []),
+    updated_at: Math.max(0, Math.floor(record.updatedAt || nowMs)),
+  };
+}
+
+async function persistUserRecord(store: KvStore, record: EdgeUserRecord): Promise<void> {
+  if (store.d1) {
+    await upsertD1User(store.d1, userRecordToD1Row(record));
+    return;
+  }
+  await store.putJson(userKvKey(record.userId), record);
+}
+
 function syncNotificationProfileFields(
   record: EdgeUserRecord,
   opts?: {
@@ -444,7 +677,7 @@ function syncNotificationProfileFields(
     changed = true;
   }
 
-  const derivedTopic = deriveLastTopicFromHistory(record.history);
+  const derivedTopic = extractConciseLastTopic(record.history || [], record.last_topic);
   if (
     derivedTopic &&
     (record.last_topic !== derivedTopic || record.lastTopic !== derivedTopic)
@@ -634,6 +867,173 @@ async function getOrCreateUserRecord(
 }> {
   const userId = toCanonicalUserId(rawUserId) || rawUserId;
   const dateKey = getLocalDateKey(tzOffsetMinutes);
+
+  if (kv.d1) {
+    const d1 = kv.d1;
+    const chatId = toD1ChatId(userId);
+    const now = Date.now();
+    const existingRow = await getD1UserByChatId(d1, chatId);
+
+    if (!existingRow) {
+      // Optional one-time migration from legacy NOVA_KV if bound
+      let migratedRecord: EdgeUserRecord | null = null;
+      if (kv.isCloudflareKv) {
+        migratedRecord =
+          (await kv.getJson<EdgeUserRecord>(userKvKey(userId))) ||
+          (legacyUserKvKey(userId)
+            ? await kv.getJson<EdgeUserRecord>(legacyUserKvKey(userId)!)
+            : null);
+      }
+
+      if (migratedRecord) {
+        const regIso =
+          migratedRecord.registeredAt ||
+          new Date(
+            typeof migratedRecord.firstSeenTimestamp === 'number' &&
+              migratedRecord.firstSeenTimestamp > 0
+              ? migratedRecord.firstSeenTimestamp
+              : now
+          ).toISOString();
+        const prevDate = migratedRecord.balance?.lastResetDate || dateKey;
+        const allowance = resolveD1DailyFreeAllowance(regIso, prevDate, now);
+        const migratedFreeLeft = Math.max(
+          0,
+          migratedRecord.balance?.freeSecondsRemaining ?? migratedRecord.freeSecondsLeft ?? 0
+        );
+        const migratedRow: D1UserRow = {
+          chat_id: chatId,
+          first_name:
+            profileHint?.firstName?.trim() ||
+            migratedRecord.first_name ||
+            migratedRecord.firstName ||
+            null,
+          language:
+            migratedRecord.language || migratedRecord.settings?.lockedLanguage || null,
+          registered_at: regIso,
+          purchased_seconds: Math.max(
+            0,
+            migratedRecord.balance?.paidSecondsRemaining ?? migratedRecord.paidSecondsLeft ?? 0
+          ),
+          daily_used_seconds: Math.max(0, allowance.dailyFreeSeconds - migratedFreeLeft),
+          last_usage_date: prevDate,
+          last_topic: extractConciseLastTopic(
+            migratedRecord.history || [],
+            migratedRecord.last_topic
+          ),
+          last_reminded_date:
+            migratedRecord.lastDailyPushDate ?? migratedRecord.last_daily_push_date ?? null,
+          blocked: migratedRecord.botBlocked || migratedRecord.bot_blocked ? 1 : 0,
+          today_messages: JSON.stringify(migratedRecord.history || []),
+          last_active_at: migratedRecord.lastActiveAt || now,
+          active_session_start: migratedRecord.activeSessionStartTimestamp ?? null,
+          settings_json: JSON.stringify(migratedRecord.settings || {}),
+          memories_json: JSON.stringify(migratedRecord.memories || []),
+          payments_json: JSON.stringify(migratedRecord.payments || []),
+          minute_ledger_json: JSON.stringify(migratedRecord.minuteLedger || []),
+          updated_at: now,
+        };
+        const { row: rolledMigrated, didRollover } = applyD1DailyRolloverIfNeeded(
+          migratedRow,
+          dateKey,
+          now
+        );
+        await upsertD1User(d1, rolledMigrated);
+        return {
+          record: d1RowToUserRecord(rolledMigrated, now),
+          isNewUser: false,
+          didDailyReset: didRollover,
+        };
+      }
+
+      const registeredAtIso = new Date(now).toISOString();
+      const allowance = resolveD1DailyFreeAllowance(registeredAtIso, dateKey, now);
+      const ledgerEntry: MinuteLedgerItem = {
+        id: `grant_${now}`,
+        type: 'daily_free_grant',
+        deltaSeconds: allowance.dailyFreeSeconds,
+        source: 'free',
+        balanceAfterSeconds: allowance.dailyFreeSeconds,
+        freeSecondsAfter: allowance.dailyFreeSeconds,
+        paidSecondsAfter: 0,
+        note: `Free ${allowance.dailyFreeMinutes}-minute daily balance (Day ${allowance.dayNumber})`,
+        createdAt: now,
+      };
+      const cleanName = profileHint?.firstName?.trim() ? profileHint.firstName.trim().slice(0, 64) : null;
+      const newRow: D1UserRow = {
+        chat_id: chatId,
+        first_name: cleanName,
+        language: null,
+        registered_at: registeredAtIso,
+        purchased_seconds: 0,
+        daily_used_seconds: 0,
+        last_usage_date: dateKey,
+        last_topic: null,
+        last_reminded_date: null,
+        blocked: 0,
+        today_messages: '[]',
+        last_active_at: now,
+        active_session_start: null,
+        settings_json: JSON.stringify({
+          memoryEnabled: true,
+          subtitlesEnabled: true,
+          lockedLanguage: null,
+          personalityArchetype: 'adaptive',
+          personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
+        }),
+        memories_json: '[]',
+        payments_json: '[]',
+        minute_ledger_json: JSON.stringify([ledgerEntry]),
+        updated_at: now,
+      };
+      await upsertD1User(d1, newRow);
+      return {
+        record: d1RowToUserRecord(newRow, now),
+        isNewUser: true,
+        didDailyReset: false,
+      };
+    }
+
+    const { row: rolledRow, didRollover } = applyD1DailyRolloverIfNeeded(
+      existingRow,
+      dateKey,
+      now
+    );
+    const record = d1RowToUserRecord(rolledRow, now);
+    if (didRollover) {
+      const allowance = resolveD1DailyFreeAllowance(rolledRow.registered_at, dateKey, now);
+      record.minuteLedger.unshift({
+        id: `grant_${now}`,
+        type: 'daily_free_grant',
+        deltaSeconds: allowance.dailyFreeSeconds,
+        source: 'free',
+        balanceAfterSeconds:
+          allowance.dailyFreeSeconds + Math.max(0, record.balance.paidSecondsRemaining),
+        freeSecondsAfter: allowance.dailyFreeSeconds,
+        paidSecondsAfter: Math.max(0, record.balance.paidSecondsRemaining),
+        note: `Daily reset (${allowance.dailyFreeMinutes}m · ${dateKey})`,
+        createdAt: now,
+      });
+      if (record.minuteLedger.length > MAX_MINUTE_LEDGER_ITEMS) {
+        record.minuteLedger = record.minuteLedger.slice(0, MAX_MINUTE_LEDGER_ITEMS);
+      }
+      record.balanceHistory = record.minuteLedger;
+    }
+
+    const profileDirty = syncNotificationProfileFields(record, {
+      firstName: profileHint?.firstName,
+      markActive: Boolean(profileHint?.markActiveOnWrite) || Boolean(record.botBlocked),
+      nowMs: now,
+    });
+    if (didRollover || profileDirty) {
+      await upsertD1User(d1, userRecordToD1Row(record, now));
+    }
+    return {
+      record,
+      isNewUser: false,
+      didDailyReset: didRollover,
+    };
+  }
+
   const primaryKey = userKvKey(userId);
   let migratedLegacy = false;
   let existing = await kv.getJson<EdgeUserRecord>(primaryKey);
@@ -928,6 +1328,30 @@ async function getOrCreateUserRecord(
   };
 }
 
+function formatRecordBalance(record: EdgeUserRecord, nowMs = Date.now()) {
+  const enriched = formatBalanceWithTotal(record.balance, nowMs);
+  if (record.registeredAt) {
+    const usageDate = record.balance.lastResetDate || resolveUtcYyyyMmDd(nowMs);
+    const d1Allowance = resolveD1DailyFreeAllowance(record.registeredAt, usageDate, nowMs);
+    const freeClamped = Math.min(
+      d1Allowance.dailyFreeSeconds,
+      Math.max(0, enriched.freeSecondsRemaining)
+    );
+    return {
+      ...enriched,
+      firstSeenTimestamp: d1Allowance.registeredAtMs,
+      dayNumber: d1Allowance.dayNumber,
+      dailyFreeMinutes: d1Allowance.dailyFreeMinutes,
+      dailyFreeSeconds: d1Allowance.dailyFreeSeconds,
+      freeSecondsRemaining: freeClamped,
+      freeSeconds: freeClamped,
+      freeSecondsLeft: freeClamped,
+      totalSecondsRemaining: freeClamped + Math.max(0, enriched.paidSecondsRemaining),
+    };
+  }
+  return enriched;
+}
+
 function buildUnifiedStateResponse(
   record: EdgeUserRecord,
   kv: KvStore,
@@ -939,20 +1363,29 @@ function buildUnifiedStateResponse(
     sessionToken?: string;
   }
 ) {
-  const balance = formatBalanceWithTotal(record.balance);
+  const balance = formatRecordBalance(record);
   return {
     ok: true,
     userId: record.userId,
     telegram_user_id: record.telegramUserId,
+    d1Bound: kv.isD1,
     kvBound: kv.isCloudflareKv,
     liveWsSupported: false,
     kvKey: userKvKey(record.userId),
     mode: resolveNovaMode(balance),
     balance,
     firstSeenTimestamp: balance.firstSeenTimestamp,
+    registeredAt: record.registeredAt || new Date(balance.firstSeenTimestamp).toISOString(),
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
     paidSecondsLeft: balance.paidSecondsLeft,
+    dailyUsedSeconds:
+      record.dailyUsedSeconds ??
+      Math.max(0, balance.dailyFreeSeconds - balance.freeSecondsLeft),
+    lastUsageDate: balance.lastResetDate,
+    lastTopic: record.last_topic ?? null,
+    lastRemindedDate: record.lastDailyPushDate ?? null,
+    blocked: Boolean(record.botBlocked || record.bot_blocked),
     activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
     dayNumber: balance.dayNumber,
     dailyFreeMinutes: balance.dailyFreeMinutes,
@@ -1339,11 +1772,15 @@ async function creditEdgeOrderAtomic(params: {
     fallbackOrder,
   } = params;
 
-  const existingCharge = await kv.getJson<{ orderId: string; userId: string }>(
-    chargeKvKey(telegramChargeId)
-  );
+  const existingCharge = kv.d1
+    ? await hasD1Charge(kv.d1, telegramChargeId)
+    : await kv.getJson<{ orderId: string; userId: string }>(
+        chargeKvKey(telegramChargeId)
+      );
   if (existingCharge) {
-    const existingOrder = await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
+    const existingOrder = kv.d1
+      ? d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, orderId))
+      : await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
     const userRecord = existingOrder
       ? (await getOrCreateUserRecord(kv, existingOrder.userId, tzOffsetMinutes)).record
       : undefined;
@@ -1355,7 +1792,9 @@ async function creditEdgeOrderAtomic(params: {
     };
   }
 
-  let order = await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
+  let order = kv.d1
+    ? d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, orderId))
+    : await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
   const now = Date.now();
   if (!order && fallbackOrder) {
     order = {
@@ -1504,19 +1943,67 @@ async function creditEdgeOrderAtomic(params: {
   order.telegramChargeId = telegramChargeId;
   order.paidAt = now;
 
-  await kv.putJson(chargeKvKey(telegramChargeId), {
-    orderId,
-    userId: order.userId,
-    processedAt: now,
-  });
-  await kv.putJson(orderKvKey(orderId), order);
-  await kv.putJson(userKvKey(userRecord.userId), userRecord);
+  if (kv.d1) {
+    await insertD1Charge(
+      kv.d1,
+      telegramChargeId,
+      orderId,
+      toD1ChatId(order.userId),
+      now
+    );
+    await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
+    await persistUserRecord(kv, userRecord);
+  } else {
+    await kv.putJson(chargeKvKey(telegramChargeId), {
+      orderId,
+      userId: order.userId,
+      processedAt: now,
+    });
+    await kv.putJson(orderKvKey(orderId), order);
+    await kv.putJson(userKvKey(userRecord.userId), userRecord);
+  }
 
   return {
     credited: true,
     alreadyProcessed: false,
     order,
     userRecord,
+  };
+}
+
+function d1OrderRowToEdgeOrder(row: D1PaymentOrderRow | null): EdgePaymentOrder | null {
+  if (!row) return null;
+  return {
+    orderId: row.order_id,
+    userId: row.user_id,
+    telegramUserId: row.telegram_user_id,
+    minutes: row.minutes,
+    seconds: row.seconds,
+    starsAmount: row.stars_amount,
+    status: row.status,
+    invoicePayload: row.invoice_payload,
+    invoiceUrl: row.invoice_url,
+    telegramChargeId: row.telegram_charge_id,
+    createdAt: row.created_at,
+    paidAt: row.paid_at,
+  };
+}
+
+function edgeOrderToD1Row(order: EdgePaymentOrder): D1PaymentOrderRow {
+  return {
+    order_id: order.orderId,
+    chat_id: toD1ChatId(order.userId),
+    user_id: order.userId,
+    telegram_user_id: order.telegramUserId,
+    minutes: order.minutes,
+    seconds: order.seconds,
+    stars_amount: order.starsAmount,
+    status: order.status,
+    invoice_payload: order.invoicePayload ?? null,
+    invoice_url: order.invoiceUrl,
+    telegram_charge_id: order.telegramChargeId,
+    created_at: order.createdAt,
+    paid_at: order.paidAt,
   };
 }
 
@@ -1725,9 +2212,12 @@ async function callAiChatWithFallbackEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
+  includeFullRecentContext?: boolean;
 }): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq'; usedKey: 'key1' | 'key2' }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
+  const recentList = params.includeFullRecentContext
+    ? (params.recentMessages || []).slice(-400)
+    : (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
@@ -1737,6 +2227,7 @@ async function callAiChatWithFallbackEdge(params: {
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
     isLiveVoice: false,
+    includeFullRecentContext: params.includeFullRecentContext,
   })}
 
 Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
@@ -1857,6 +2348,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         moodProfile: params.moodProfile,
         archetypeId: params.archetypeId,
         recentMessages: params.recentMessages,
+        includeFullRecentContext: params.includeFullRecentContext,
       });
       return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
     } catch (err) {
@@ -1901,6 +2393,8 @@ export async function handleEdgeApiRequest(
       fallbackConfigured: Boolean(env.GEMINI_FALLBACK_API_KEY || env.GROQ_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(env),
       telegramConfigured: Boolean(botToken),
+      d1Bound: kv.isD1,
+      d1BindingName: 'DB',
       kvBound: kv.isCloudflareKv,
       kvBindingName: 'NOVA_KV',
     });
@@ -1941,7 +2435,9 @@ export async function handleEdgeApiRequest(
         candidate &&
         /^(?:web_[a-zA-Z0-9_-]{8,60}|usr_[a-zA-Z0-9_-]{6,60})$/.test(candidate)
       ) {
-        const existingRecord = await kv.getJson<EdgeUserRecord>(userKvKey(candidate));
+        const existingRecord = kv.d1
+          ? await getD1UserByChatId(kv.d1, toD1ChatId(candidate))
+          : await kv.getJson<EdgeUserRecord>(userKvKey(candidate));
         if (!existingRecord) {
           userId = candidate;
         }
@@ -2041,9 +2537,9 @@ export async function handleEdgeApiRequest(
           markActive: true,
           nowMs: now,
         });
-        await kv.putJson(userKvKey(record.userId), record);
+        await persistUserRecord(kv, record);
         if (started.exhausted) {
-          const exhaustedBal = formatBalanceWithTotal(record.balance, now);
+          const exhaustedBal = formatRecordBalance(record, now);
           return edgeJsonResponse(
             {
               ok: false,
@@ -2284,7 +2780,7 @@ export async function handleEdgeApiRequest(
         markActive: true,
         nowMs: record.updatedAt,
       });
-      await kv.putJson(userKvKey(record.userId), record);
+      await persistUserRecord(kv, record);
       return edgeJsonResponse(
         buildUnifiedStateResponse(record, kv, botToken, botUsername, {
           isNewUser,
@@ -2307,9 +2803,9 @@ export async function handleEdgeApiRequest(
 
     if (shouldStartSession) {
       const started = startVoiceSessionEdge(record, now);
-      await kv.putJson(userKvKey(record.userId), record);
+      await persistUserRecord(kv, record);
       if (started.exhausted) {
-        const exhaustedBal = formatBalanceWithTotal(record.balance, now);
+        const exhaustedBal = formatRecordBalance(record, now);
         return edgeJsonResponse(
           {
             ok: false,
@@ -2323,7 +2819,7 @@ export async function handleEdgeApiRequest(
       }
     }
 
-    const balance = formatBalanceWithTotal(record.balance, now);
+    const balance = formatRecordBalance(record, now);
     if (balance.totalSecondsRemaining <= 0) {
       return edgeJsonResponse(
         {
@@ -2339,7 +2835,9 @@ export async function handleEdgeApiRequest(
 
     try {
       const memories = record.settings.memoryEnabled ? record.memories : [];
-      const recentMessages = record.history.slice(-HISTORY_CONTEXT_LIMIT);
+      const recentMessages = kv.isD1
+        ? record.history
+        : record.history.slice(-HISTORY_CONTEXT_LIMIT);
       const hintLang = normalizeToBcp47(
         typeof body.hintLanguage === 'string' ? body.hintLanguage : undefined
       );
@@ -2356,6 +2854,7 @@ export async function handleEdgeApiRequest(
         hintLanguage: record.settings.lockedLanguage ? hintLang : undefined,
         moodProfile,
         isLiveVoice: true,
+        includeFullRecentContext: kv.isD1,
       });
       const minted = await mintGeminiLiveEphemeralToken(env, 4500);
       return edgeJsonResponse({
@@ -2412,7 +2911,7 @@ export async function handleEdgeApiRequest(
       record.memories = [];
       record.settings.lockedLanguage = null;
       record.updatedAt = Date.now();
-      await kv.putJson(userKvKey(record.userId), record);
+      await persistUserRecord(kv, record);
       return edgeJsonResponse({
         ok: true,
         history: [],
@@ -2430,6 +2929,7 @@ export async function handleEdgeApiRequest(
       payments: record.payments,
       minuteLedger: record.minuteLedger,
       settings: record.settings,
+      d1Bound: kv.isD1,
       kvBound: kv.isCloudflareKv,
     });
   }
@@ -2460,7 +2960,7 @@ export async function handleEdgeApiRequest(
       record.settings.personalityTraits = { ...DEFAULT_PERSONALITY_TRAITS };
     }
     record.updatedAt = Date.now();
-    await kv.putJson(userKvKey(record.userId), record);
+    await persistUserRecord(kv, record);
     return edgeJsonResponse({ settings: record.settings });
   }
 
@@ -2488,12 +2988,12 @@ export async function handleEdgeApiRequest(
       );
       syncRecordMirrorFields(record);
       record.updatedAt = Date.now();
-      await kv.putJson(userKvKey(record.userId), record);
+      await persistUserRecord(kv, record);
     } else {
-      exhausted = formatBalanceWithTotal(record.balance).totalSecondsRemaining <= 0;
+      exhausted = formatRecordBalance(record).totalSecondsRemaining <= 0;
     }
 
-    const balance = formatBalanceWithTotal(record.balance);
+    const balance = formatRecordBalance(record);
     return edgeJsonResponse({
       balance,
       freeSeconds: balance.freeSeconds,
@@ -2572,8 +3072,12 @@ export async function handleEdgeApiRequest(
       createdAt: now,
       paidAt: null,
     };
-    await kv.putJson(orderKvKey(orderId), order);
-    await kv.putJson(payloadKvKey(payload), { orderId });
+    if (kv.d1) {
+      await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
+    } else {
+      await kv.putJson(orderKvKey(orderId), order);
+      await kv.putJson(payloadKvKey(payload), { orderId });
+    }
 
     const { record: userRecordForInvoice } = await getOrCreateUserRecord(kv, canonicalUserId);
     userRecordForInvoice.payments.unshift({
@@ -2590,7 +3094,7 @@ export async function handleEdgeApiRequest(
       userRecordForInvoice.payments = userRecordForInvoice.payments.slice(0, MAX_PAYMENT_ITEMS);
     }
     userRecordForInvoice.updatedAt = now;
-    await kv.putJson(userKvKey(userRecordForInvoice.userId), userRecordForInvoice);
+    await persistUserRecord(kv, userRecordForInvoice);
 
     const tgResp = await fetch(
       `https://api.telegram.org/bot${botToken}/createInvoiceLink`,
@@ -2628,7 +3132,11 @@ export async function handleEdgeApiRequest(
     }
 
     order.invoiceUrl = tgData.result;
-    await kv.putJson(orderKvKey(orderId), order);
+    if (kv.d1) {
+      await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
+    } else {
+      await kv.putJson(orderKvKey(orderId), order);
+    }
 
     return edgeJsonResponse({
       ok: true,
@@ -2650,7 +3158,11 @@ export async function handleEdgeApiRequest(
     const orderId = decodeURIComponent(
       pathname.slice('/api/payments/status/'.length)
     ).trim();
-    const order = orderId ? await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId)) : null;
+    const order = orderId
+      ? kv.d1
+        ? d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, orderId))
+        : await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId))
+      : null;
     if (!order) {
       return edgeJsonResponse({ error: 'Order not found' }, 404);
     }
@@ -2659,7 +3171,7 @@ export async function handleEdgeApiRequest(
     }
     const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
     const { record } = await getOrCreateUserRecord(kv, order.userId, tz);
-    const bal = formatBalanceWithTotal(record.balance);
+    const bal = formatRecordBalance(record);
     return edgeJsonResponse({
       order,
       balance: bal,
@@ -2684,7 +3196,9 @@ export async function handleEdgeApiRequest(
     if (!orderId) {
       return edgeJsonResponse({ error: 'orderId is required' }, 400);
     }
-    const existingOrder = await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
+    const existingOrder = kv.d1
+      ? d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, orderId))
+      : await kv.getJson<EdgePaymentOrder>(orderKvKey(orderId));
     if (!existingOrder) {
       return edgeJsonResponse({ paid: false, error: 'Order not found' }, 404);
     }
@@ -2695,7 +3209,7 @@ export async function handleEdgeApiRequest(
     const tz = Number(body.tzOffsetMinutes) || 0;
     if (existingOrder.status === 'paid') {
       const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
-      const bal = formatBalanceWithTotal(record.balance);
+      const bal = formatRecordBalance(record);
       return edgeJsonResponse({
         paid: true,
         alreadyProcessed: true,
@@ -2753,7 +3267,7 @@ export async function handleEdgeApiRequest(
         const record =
           credited.userRecord ||
           (await getOrCreateUserRecord(kv, existingOrder.userId, tz)).record;
-        const bal = formatBalanceWithTotal(record.balance);
+        const bal = formatRecordBalance(record);
         return edgeJsonResponse({
           paid: credited.credited || credited.alreadyProcessed,
           alreadyProcessed: credited.alreadyProcessed,
@@ -2779,7 +3293,7 @@ export async function handleEdgeApiRequest(
     }
 
     const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
-    const bal = formatBalanceWithTotal(record.balance);
+    const bal = formatRecordBalance(record);
     return edgeJsonResponse({
       paid: false,
       order: existingOrder,
@@ -2831,13 +3345,25 @@ export async function handleEdgeApiRequest(
     if (update.pre_checkout_query) {
       const q = update.pre_checkout_query;
       const parsed = parseInvoicePayload(q.invoice_payload);
-      const indexedOrder = await kv.getJson<{ orderId?: string }>(
-        payloadKvKey(q.invoice_payload)
-      );
-      const lookupOrderId = indexedOrder?.orderId || parsed.orderId;
-      const storedOrder = lookupOrderId
-        ? await kv.getJson<EdgePaymentOrder>(orderKvKey(lookupOrderId))
-        : null;
+      let storedOrder: EdgePaymentOrder | null = null;
+      if (kv.d1) {
+        const byPayload = d1OrderRowToEdgeOrder(
+          await getD1PaymentOrderByPayload(kv.d1, q.invoice_payload)
+        );
+        storedOrder =
+          byPayload ||
+          (parsed.orderId
+            ? d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, parsed.orderId))
+            : null);
+      } else {
+        const indexedOrder = await kv.getJson<{ orderId?: string }>(
+          payloadKvKey(q.invoice_payload)
+        );
+        const lookupOrderId = indexedOrder?.orderId || parsed.orderId;
+        storedOrder = lookupOrderId
+          ? await kv.getJson<EdgePaymentOrder>(orderKvKey(lookupOrderId))
+          : null;
+      }
       const pkg = resolvePackageEdge(undefined, parsed.minutes);
       const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
       const sigValid = botToken
@@ -2879,16 +3405,31 @@ export async function handleEdgeApiRequest(
       }
 
       const parsed = parseInvoicePayload(payment.invoice_payload);
-      const indexedOrder = await kv.getJson<{ orderId?: string }>(
-        payloadKvKey(payment.invoice_payload)
-      );
-      const resolvedOrderId =
-        indexedOrder?.orderId ||
-        parsed.orderId ||
-        `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
-      const existingOrder = await kv.getJson<EdgePaymentOrder>(
-        orderKvKey(resolvedOrderId)
-      );
+      let resolvedOrderId: string;
+      let existingOrder: EdgePaymentOrder | null = null;
+      if (kv.d1) {
+        const byPayload = d1OrderRowToEdgeOrder(
+          await getD1PaymentOrderByPayload(kv.d1, payment.invoice_payload)
+        );
+        resolvedOrderId =
+          byPayload?.orderId ||
+          parsed.orderId ||
+          `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+        existingOrder =
+          byPayload ||
+          d1OrderRowToEdgeOrder(await getD1PaymentOrder(kv.d1, resolvedOrderId));
+      } else {
+        const indexedOrder = await kv.getJson<{ orderId?: string }>(
+          payloadKvKey(payment.invoice_payload)
+        );
+        resolvedOrderId =
+          indexedOrder?.orderId ||
+          parsed.orderId ||
+          `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
+        existingOrder = await kv.getJson<EdgePaymentOrder>(
+          orderKvKey(resolvedOrderId)
+        );
+      }
 
       let fallbackOrder:
         | { userId: string; minutes: number; seconds: number; starsAmount: number }
@@ -2929,7 +3470,7 @@ export async function handleEdgeApiRequest(
       });
 
       const creditedBalance = result.userRecord
-        ? formatBalanceWithTotal(result.userRecord.balance)
+        ? formatRecordBalance(result.userRecord)
         : undefined;
 
       return edgeJsonResponse({
@@ -2974,7 +3515,7 @@ export async function handleEdgeApiRequest(
           record.bot_blocked = false;
           record.inactive = false;
           record.lastActiveAt = Date.now();
-          await kv.putJson(userKvKey(record.userId), record);
+          await persistUserRecord(kv, record);
         }
       }
 
@@ -3135,7 +3676,7 @@ export async function handleEdgeApiRequest(
 
       const isTextOnlyTurn = Boolean(rawText) && !body.audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
-      const balanceNow = formatBalanceWithTotal(record.balance);
+      const balanceNow = formatRecordBalance(record);
       if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
         return edgeJsonResponse(
           {
@@ -3165,9 +3706,13 @@ export async function handleEdgeApiRequest(
 
       const priorHistory =
         record.history.length > 0
-          ? record.history.slice(-HISTORY_CONTEXT_LIMIT)
+          ? kv.isD1
+            ? record.history
+            : record.history.slice(-HISTORY_CONTEXT_LIMIT)
           : Array.isArray(body.clientHistory)
-            ? body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
+            ? kv.isD1
+              ? body.clientHistory
+              : body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
             : [];
       const archetypeId = normalizePersonalityArchetype(
         body.personalityArchetype ?? record.settings?.personalityArchetype
@@ -3212,6 +3757,7 @@ export async function handleEdgeApiRequest(
         moodProfile: preMoodProfile,
         archetypeId,
         recentMessages: priorHistory,
+        includeFullRecentContext: kv.isD1,
       });
       const ai = chatTurnResult.output;
 
@@ -3223,7 +3769,7 @@ export async function handleEdgeApiRequest(
           ignored: true,
           reason: 'SHORT_OR_SILENT_AUDIO_IGNORED',
           mode: resolveNovaMode(record.balance),
-          balance: formatBalanceWithTotal(record.balance),
+          balance: formatRecordBalance(record),
           lockedLanguage: record.settings.lockedLanguage,
           history: record.history,
           memories: record.memories,
@@ -3253,7 +3799,7 @@ export async function handleEdgeApiRequest(
           ignored: true,
           reason: 'FOREIGN_SPEECH_WITHOUT_COMMAND_IGNORED',
           mode: resolveNovaMode(record.balance),
-          balance: formatBalanceWithTotal(record.balance),
+          balance: formatRecordBalance(record),
           lockedLanguage: record.settings.lockedLanguage,
           history: record.history,
           memories: record.memories,
@@ -3320,7 +3866,7 @@ export async function handleEdgeApiRequest(
 
       const canSpeakVoice =
         Boolean(body.generateVoice) &&
-        formatBalanceWithTotal(record.balance).totalSecondsRemaining > 0;
+        formatRecordBalance(record).totalSecondsRemaining > 0;
       const shouldAttemptGeminiTts =
         canSpeakVoice &&
         Boolean(ai.reply) &&
@@ -3387,9 +3933,9 @@ export async function handleEdgeApiRequest(
         markActive: true,
         nowMs: now,
       });
-      await kv.putJson(userKvKey(record.userId), record);
+      await persistUserRecord(kv, record);
 
-      const nextBal = formatBalanceWithTotal(record.balance);
+      const nextBal = formatRecordBalance(record);
       return edgeJsonResponse(
         {
           ok: true,
@@ -3425,7 +3971,7 @@ export async function handleEdgeApiRequest(
         200
       );
     } catch (err) {
-      const currentBal = recordForError ? formatBalanceWithTotal(recordForError.balance) : undefined;
+      const currentBal = recordForError ? formatRecordBalance(recordForError) : undefined;
       return edgeJsonResponse(
         {
           ok: false,
@@ -3530,14 +4076,38 @@ export async function runDailyNotificationsEdge(
   const thresholdMs = resolveInactiveThresholdMs(env);
   const photo = resolveNovaPhotoSource(env);
   const miniAppUrl = resolveMiniAppUrl(env);
+  const todayKey = resolveUtcYyyyMmDd(nowMs);
 
-  const rawKeys = await kv.listKeys('user:');
-  // Prefer canonical `user:<tgId>` over legacy `user:tg_<tgId>` and deduplicate per Telegram user
-  const sortedKeys = [...rawKeys].sort((a, b) => {
-    const aLegacy = a.startsWith('user:tg_') ? 1 : 0;
-    const bLegacy = b.startsWith('user:tg_') ? 1 : 0;
-    return aLegacy - bLegacy;
-  });
+  const recordsToScan: Array<{ record: EdgeUserRecord; d1ChatId?: string }> = [];
+  if (kv.d1) {
+    const d1Rows = await listD1Users(kv.d1);
+    for (const rawRow of d1Rows) {
+      const { row: rolledRow, didRollover } = applyD1DailyRolloverIfNeeded(
+        rawRow,
+        todayKey,
+        nowMs
+      );
+      if (didRollover) {
+        await updateD1UserAfterRollover(kv.d1, rolledRow);
+      }
+      recordsToScan.push({
+        record: d1RowToUserRecord(rolledRow, nowMs),
+        d1ChatId: rolledRow.chat_id,
+      });
+    }
+  } else {
+    const rawKeys = await kv.listKeys('user:');
+    // Prefer canonical `user:<tgId>` over legacy `user:tg_<tgId>` and deduplicate per Telegram user
+    const sortedKeys = [...rawKeys].sort((a, b) => {
+      const aLegacy = a.startsWith('user:tg_') ? 1 : 0;
+      const bLegacy = b.startsWith('user:tg_') ? 1 : 0;
+      return aLegacy - bLegacy;
+    });
+    for (const key of sortedKeys) {
+      const rec = await kv.getJson<EdgeUserRecord>(key);
+      if (rec) recordsToScan.push({ record: rec });
+    }
+  }
 
   const seenChatIds = new Set<string>();
   const summary: DailyCronRunSummary = {
@@ -3551,9 +4121,7 @@ export async function runDailyNotificationsEdge(
     results: [],
   };
 
-  for (const key of sortedKeys) {
-    const record = await kv.getJson<EdgeUserRecord>(key);
-    if (!record) continue;
+  for (const { record, d1ChatId } of recordsToScan) {
     summary.scanned += 1;
 
     const eligibility = evaluateDailyPushEligibility(record, nowMs, thresholdMs);
@@ -3632,11 +4200,15 @@ export async function runDailyNotificationsEdge(
       };
 
       if (isTelegramBotBlockedError(tgResp.status, tgData)) {
-        record.botBlocked = true;
-        record.bot_blocked = true;
-        record.inactive = true;
-        record.updatedAt = nowMs;
-        await kv.putJson(userKvKey(record.userId), record);
+        if (kv.d1 && d1ChatId) {
+          await markD1UserBlocked(kv.d1, d1ChatId, nowMs);
+        } else {
+          record.botBlocked = true;
+          record.bot_blocked = true;
+          record.inactive = true;
+          record.updatedAt = nowMs;
+          await kv.putJson(userKvKey(record.userId), record);
+        }
         summary.blocked403 += 1;
         summary.results.push({
           userId: record.userId,
@@ -3664,18 +4236,29 @@ export async function runDailyNotificationsEdge(
         continue;
       }
 
-      record.lastDailyPushDate = eligibility.todayKey;
-      record.last_daily_push_date = eligibility.todayKey;
-      if (firstName && !record.first_name) {
-        record.first_name = firstName;
-        record.firstName = firstName;
+      if (kv.d1 && d1ChatId) {
+        await markD1UserReminded(
+          kv.d1,
+          d1ChatId,
+          eligibility.todayKey,
+          firstName,
+          language,
+          lastTopic
+        );
+      } else {
+        record.lastDailyPushDate = eligibility.todayKey;
+        record.last_daily_push_date = eligibility.todayKey;
+        if (firstName && !record.first_name) {
+          record.first_name = firstName;
+          record.firstName = firstName;
+        }
+        if (lastTopic && !record.last_topic) {
+          record.last_topic = lastTopic;
+          record.lastTopic = lastTopic;
+        }
+        record.language = language;
+        await kv.putJson(userKvKey(record.userId), record);
       }
-      if (lastTopic && !record.last_topic) {
-        record.last_topic = lastTopic;
-        record.lastTopic = lastTopic;
-      }
-      record.language = language;
-      await kv.putJson(userKvKey(record.userId), record);
       summary.sent += 1;
       summary.results.push({
         userId: record.userId,

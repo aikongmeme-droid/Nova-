@@ -13,6 +13,12 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/ws/*", "/download/*"]
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "nova-ai-db"
+    }
+  ],
   "kv_namespaces": [
     {
       "binding": "NOVA_KV"

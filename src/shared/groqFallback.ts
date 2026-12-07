@@ -101,9 +101,12 @@ export async function callGroqChatFallback(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
+  includeFullRecentContext?: boolean;
 }): Promise<EdgeChatTurnOutput> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
+  const recentList = params.includeFullRecentContext
+    ? (params.recentMessages || []).slice(-400)
+    : (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
 
   let userText = (params.textInput || '').trim();
@@ -137,6 +140,7 @@ export async function callGroqChatFallback(params: {
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
     isLiveVoice: false,
+    includeFullRecentContext: params.includeFullRecentContext,
   })}
 
 Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-2 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;

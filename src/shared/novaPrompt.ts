@@ -15,6 +15,7 @@ export function buildNovaSystemInstruction(params: {
   nativeCheckTargetLanguage?: string | null;
   moodProfile?: ConversationalStyleProfile;
   isLiveVoice?: boolean;
+  includeFullRecentContext?: boolean;
 }): string {
   const memoryBlock =
     params.memories.length > 0
@@ -23,10 +24,13 @@ export function buildNovaSystemInstruction(params: {
           .join('\n')}`
       : '\nNo saved long-term memories about this user yet. Learn naturally as you talk.';
 
+  const contextMessages = params.includeFullRecentContext
+    ? params.recentMessages.slice(-400)
+    : params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
+
   const historyBlock =
-    params.recentMessages.length > 0
-      ? `\nRECENT CONVERSATION CONTEXT:\n${params.recentMessages
-          .slice(-HISTORY_CONTEXT_LIMIT)
+    contextMessages.length > 0
+      ? `\n${params.includeFullRecentContext ? "TODAY'S FULL CONVERSATION" : 'RECENT CONVERSATION CONTEXT'}:\n${contextMessages
           .map((m) => `${m.role === 'user' ? 'User' : 'NOVA'}: ${m.content}`)
           .join('\n')}`
       : '';

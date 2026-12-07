@@ -3,6 +3,7 @@ import {
   handleEdgeApiRequest,
   runDailyNotificationsEdge,
 } from './src/shared/edgeApiHandler';
+import type { EdgeD1Database } from './src/shared/d1Store';
 
 interface CfAssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -20,6 +21,8 @@ interface CfExecutionContext {
 
 export interface Env {
   ASSETS: CfAssetFetcher;
+  DB?: EdgeD1Database;
+  NOVA_DB?: EdgeD1Database;
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   GEMINI_API_KEY?: string;

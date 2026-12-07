@@ -37,12 +37,16 @@ export interface DailyNotifUserSnapshot {
   last_topic?: string | null;
   lastTopic?: string | null;
   lastActiveAt?: number | null;
+  last_active_at?: number | null;
   updatedAt?: number | null;
+  updated_at?: number | null;
   botBlocked?: boolean;
   bot_blocked?: boolean;
+  blocked?: boolean | number;
   inactive?: boolean;
   lastDailyPushDate?: string | null;
   last_daily_push_date?: string | null;
+  last_reminded_date?: string | null;
   settings?: {
     lockedLanguage?: string | null;
     memoryEnabled?: boolean;
@@ -196,7 +200,13 @@ export function evaluateDailyPushEligibility(
     };
   }
 
-  if (user.botBlocked === true || user.bot_blocked === true || user.inactive === true) {
+  if (
+    user.botBlocked === true ||
+    user.bot_blocked === true ||
+    user.blocked === true ||
+    user.blocked === 1 ||
+    user.inactive === true
+  ) {
     return {
       eligible: false,
       skipReason: 'bot_blocked',
@@ -208,7 +218,12 @@ export function evaluateDailyPushEligibility(
     };
   }
 
-  const sentDate = (user.lastDailyPushDate ?? user.last_daily_push_date ?? '').trim();
+  const sentDate = (
+    user.last_reminded_date ??
+    user.lastDailyPushDate ??
+    user.last_daily_push_date ??
+    ''
+  ).trim();
   if (sentDate === todayKey) {
     return {
       eligible: false,
@@ -225,8 +240,14 @@ export function evaluateDailyPushEligibility(
     typeof user.lastActiveAt === 'number' && Number.isFinite(user.lastActiveAt)
       ? user.lastActiveAt
       : 0,
+    typeof user.last_active_at === 'number' && Number.isFinite(user.last_active_at)
+      ? user.last_active_at
+      : 0,
     typeof user.updatedAt === 'number' && Number.isFinite(user.updatedAt)
       ? user.updatedAt
+      : 0,
+    typeof user.updated_at === 'number' && Number.isFinite(user.updated_at)
+      ? user.updated_at
       : 0
   );
 
