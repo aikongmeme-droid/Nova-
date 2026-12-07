@@ -70,7 +70,24 @@ export function MicController({
         </div>
       )}
 
-      {/* Neat waiting animation & Thinking... status while NOVA processes the user's speech */}
+      {/* Explicit English status badge for active Web Speech states */}
+      {!initMeta.isInitializing && status === 'listening' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-listening-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/70 backdrop-blur-xl border border-emerald-400/35 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-emerald-100"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2.5 h-2.5 rounded-full bg-[#24ff82] animate-pulse shrink-0"
+          />
+          <span className="font-semibold tracking-wide text-[#24ff82]">
+            Listening...
+          </span>
+        </div>
+      )}
+
       {!initMeta.isInitializing && status === 'thinking' && (
         <div
           role="status"
@@ -89,6 +106,23 @@ export function MicController({
             <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:0ms]" />
             <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:140ms]" />
             <span className="w-1 h-1 rounded-full bg-amber-300 animate-bounce [animation-delay:280ms]" />
+          </span>
+        </div>
+      )}
+
+      {!initMeta.isInitializing && status === 'speaking' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-speaking-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/70 backdrop-blur-xl border border-emerald-300/40 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-emerald-100"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2.5 h-2.5 rounded-full bg-emerald-300 animate-ping shrink-0"
+          />
+          <span className="font-semibold tracking-wide text-emerald-200">
+            Speaking...
           </span>
         </div>
       )}

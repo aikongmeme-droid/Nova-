@@ -24,6 +24,7 @@ export interface LocalUserStateSnapshot {
     personalityArchetype: PersonalityArchetypeId;
     personalityTraits: PersonalityTraits;
   };
+  lastTopic?: string | null;
   updatedAt: number;
 }
 
@@ -81,6 +82,7 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
           interactionsCount: 0,
         },
       },
+      lastTopic: typeof parsed.lastTopic === 'string' ? parsed.lastTopic : null,
       updatedAt: Number(parsed.updatedAt) || Date.now(),
     };
   } catch {
@@ -107,6 +109,7 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
       payments: snapshot.payments.slice(0, 300),
       minuteLedger: snapshot.minuteLedger.slice(0, 500),
       settings: snapshot.settings,
+      lastTopic: snapshot.lastTopic ?? null,
       updatedAt: snapshot.updatedAt || Date.now(),
     };
     window.localStorage.setItem(getStorageKey(snapshot.userId), JSON.stringify(trimmed));

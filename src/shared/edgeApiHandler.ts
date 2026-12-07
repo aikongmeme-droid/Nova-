@@ -54,6 +54,7 @@ import {
   verifyInvoicePayloadSignature,
 } from './telegramStars';
 import {
+  AI_MAX_OUTPUT_TOKENS,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
   GEMINI_LIVE_MODEL,
@@ -129,7 +130,6 @@ export interface EdgeKvNamespace {
 
 export interface EdgeApiEnv {
   GEMINI_API_KEY?: string;
-  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
@@ -2113,16 +2113,27 @@ async function callSingleGeminiChatEdge(params: {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     params.model
   )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const isGemma = params.model.toLowerCase().startsWith('gemma-');
 
-  const res = await fetchWithTimeout(
-    endpoint,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
+  const requestPayload = isGemma
+    ? {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `${params.sysPrompt}\n\nRespond ONLY with a single valid JSON object (no markdown fences) containing keys: transcript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.\n\n`,
+              },
+              ...params.parts,
+            ],
+          },
+        ],
+        generationConfig: {
+          maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+          temperature: 0.65,
+        },
+      }
+    : {
         systemInstruction: { parts: [{ text: params.sysPrompt }] },
         contents: [{ role: 'user', parts: params.parts }],
         generationConfig: {
@@ -2142,7 +2153,7 @@ async function callSingleGeminiChatEdge(params: {
             },
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
-          maxOutputTokens: 420,
+          maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
           ...(params.model.startsWith('gemini-3.1-')
             ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
             : params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
@@ -2151,7 +2162,17 @@ async function callSingleGeminiChatEdge(params: {
                 ? { thinkingConfig: { thinkingBudget: 0 } }
                 : {}),
         },
-      }),
+      };
+
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify(requestPayload),
     },
     params.timeoutMs
   );
@@ -2212,22 +2233,21 @@ async function callAiChatWithFallbackEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
+  lastTopic?: string | null;
   includeFullRecentContext?: boolean;
 }): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq'; usedKey: 'key1' | 'key2' }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = params.includeFullRecentContext
-    ? (params.recentMessages || []).slice(-400)
-    : (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
+  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
     recentMessages: recentList,
+    lastTopic: params.lastTopic,
     lockedLanguage: params.lockedLanguage,
     hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
     isLiveVoice: false,
-    includeFullRecentContext: params.includeFullRecentContext,
   })}
 
 Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
@@ -2348,7 +2368,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         moodProfile: params.moodProfile,
         archetypeId: params.archetypeId,
         recentMessages: params.recentMessages,
-        includeFullRecentContext: params.includeFullRecentContext,
+        lastTopic: params.lastTopic,
       });
       return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
     } catch (err) {
@@ -2389,8 +2409,8 @@ export async function handleEdgeApiRequest(
     return edgeJsonResponse({
       ok: true,
       runtime: env.runtimeName || 'edge-worker',
-      geminiConfigured: Boolean(env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY),
-      fallbackConfigured: Boolean(env.GEMINI_FALLBACK_API_KEY || env.GROQ_API_KEY),
+      geminiConfigured: Boolean(env.GEMINI_API_KEY),
+      fallbackConfigured: Boolean(env.GROQ_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(env),
       telegramConfigured: Boolean(botToken),
       d1Bound: kv.isD1,
@@ -2597,18 +2617,18 @@ export async function handleEdgeApiRequest(
         Number.isFinite(body.remainingSeconds)
       ) {
         const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
-        // Never allow stale client state (e.g. 1800) to overwrite KV upward
+        // Never allow stale client state (e.g. 900) to overwrite KV/D1 upward
         if (targetRemaining < currentTotal) {
           const gap = currentTotal - targetRemaining;
           if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-            const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
+            const reqElapsed = Math.max(0, Math.min(360, Math.floor(body.elapsedSeconds)));
             secondsToDeduct = Math.min(gap, reqElapsed);
           } else {
-            secondsToDeduct = Math.min(120, gap);
+            secondsToDeduct = Math.min(360, gap);
           }
         }
       } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-        secondsToDeduct = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
+        secondsToDeduct = Math.max(0, Math.min(360, Math.floor(body.elapsedSeconds)));
       }
 
       if (secondsToDeduct > 0) {
@@ -2774,6 +2794,17 @@ export async function handleEdgeApiRequest(
         }
       }
 
+      const incomingLastTopic =
+        typeof body.lastTopic === 'string'
+          ? body.lastTopic.trim().slice(0, 240)
+          : typeof body.last_topic === 'string'
+            ? body.last_topic.trim().slice(0, 240)
+            : '';
+      if (incomingLastTopic) {
+        record.last_topic = incomingLastTopic;
+        record.lastTopic = incomingLastTopic;
+      }
+
       record.updatedAt = Date.now();
       syncNotificationProfileFields(record, {
         firstName: incomingFirstName,
@@ -2835,9 +2866,7 @@ export async function handleEdgeApiRequest(
 
     try {
       const memories = record.settings.memoryEnabled ? record.memories : [];
-      const recentMessages = kv.isD1
-        ? record.history
-        : record.history.slice(-HISTORY_CONTEXT_LIMIT);
+      const recentMessages = record.history.slice(-HISTORY_CONTEXT_LIMIT);
       const hintLang = normalizeToBcp47(
         typeof body.hintLanguage === 'string' ? body.hintLanguage : undefined
       );
@@ -2850,11 +2879,11 @@ export async function handleEdgeApiRequest(
       const systemInstruction = buildNovaSystemInstruction({
         memories,
         recentMessages,
+        lastTopic: record.last_topic,
         lockedLanguage: record.settings.lockedLanguage,
         hintLanguage: record.settings.lockedLanguage ? hintLang : undefined,
         moodProfile,
         isLiveVoice: true,
-        includeFullRecentContext: kv.isD1,
       });
       const minted = await mintGeminiLiveEphemeralToken(env, 4500);
       return edgeJsonResponse({
@@ -3597,7 +3626,7 @@ export async function handleEdgeApiRequest(
     });
 
     let audioBase64 = '';
-    if (env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY) {
+    if (env.GEMINI_API_KEY) {
       try {
         const ttsArchSpec = getPersonalityArchetypeSpec(archetypeId);
         audioBase64 = await callGeminiTtsEdge({
@@ -3648,6 +3677,8 @@ export async function handleEdgeApiRequest(
           createdAt: number | string;
         }>;
         generateVoice?: boolean;
+        deferPersistence?: boolean;
+        lastTopic?: string | null;
       };
 
       const rawText =
@@ -3704,16 +3735,16 @@ export async function handleEdgeApiRequest(
         });
       }
 
+      const clientHist = Array.isArray(body.clientHistory) ? body.clientHistory : [];
       const priorHistory =
-        record.history.length > 0
-          ? kv.isD1
-            ? record.history
-            : record.history.slice(-HISTORY_CONTEXT_LIMIT)
-          : Array.isArray(body.clientHistory)
-            ? kv.isD1
-              ? body.clientHistory
-              : body.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
-            : [];
+        clientHist.length >= record.history.length
+          ? clientHist.slice(-HISTORY_CONTEXT_LIMIT)
+          : record.history.slice(-HISTORY_CONTEXT_LIMIT);
+      const incomingLastTopic =
+        typeof body.lastTopic === 'string' && body.lastTopic.trim()
+          ? body.lastTopic.trim().slice(0, 240)
+          : record.last_topic ?? null;
+      const deferPersistence = Boolean(body.deferPersistence);
       const archetypeId = normalizePersonalityArchetype(
         body.personalityArchetype ?? record.settings?.personalityArchetype
       );
@@ -3757,7 +3788,7 @@ export async function handleEdgeApiRequest(
         moodProfile: preMoodProfile,
         archetypeId,
         recentMessages: priorHistory,
-        includeFullRecentContext: kv.isD1,
+        lastTopic: incomingLastTopic,
       });
       const ai = chatTurnResult.output;
 
@@ -3808,8 +3839,13 @@ export async function handleEdgeApiRequest(
         });
       }
 
-      // Deduct voice elapsedSeconds ONLY after the AI turn succeeded and was not ignored
-      if (isVoiceTurn && Number(body.elapsedSeconds) > 0 && balanceNow.totalSecondsRemaining > 0) {
+      // Deduct voice elapsedSeconds ONLY when persisting immediately and AI turn succeeded
+      if (
+        !deferPersistence &&
+        isVoiceTurn &&
+        Number(body.elapsedSeconds) > 0 &&
+        balanceNow.totalSecondsRemaining > 0
+      ) {
         const safeElapsed = Math.max(0, Math.min(120, Math.floor(Number(body.elapsedSeconds) || 0)));
         if (safeElapsed > 0) {
           const deducted = deductUsageSeconds(record.balance, safeElapsed);
@@ -3870,8 +3906,8 @@ export async function handleEdgeApiRequest(
       const shouldAttemptGeminiTts =
         canSpeakVoice &&
         Boolean(ai.reply) &&
-        (chatTurnResult.usedProvider === 'gemini' || Boolean(env.GEMINI_FALLBACK_API_KEY?.trim())) &&
-        Boolean(env.GEMINI_API_KEY || env.GEMINI_FALLBACK_API_KEY);
+        chatTurnResult.usedProvider === 'gemini' &&
+        Boolean(env.GEMINI_API_KEY);
       let audioBase64: string | undefined;
       if (shouldAttemptGeminiTts) {
         audioBase64 =
@@ -3926,6 +3962,9 @@ export async function handleEdgeApiRequest(
       if (record.history.length > MAX_HISTORY_ITEMS) {
         record.history = record.history.slice(-MAX_HISTORY_ITEMS);
       }
+      const nextLastTopic = extractConciseLastTopic(record.history, incomingLastTopic);
+      record.last_topic = nextLastTopic;
+      record.lastTopic = nextLastTopic;
       record.updatedAt = now;
       syncRecordMirrorFields(record, now);
       syncNotificationProfileFields(record, {
@@ -3933,7 +3972,9 @@ export async function handleEdgeApiRequest(
         markActive: true,
         nowMs: now,
       });
-      await persistUserRecord(kv, record);
+      if (!deferPersistence) {
+        await persistUserRecord(kv, record);
+      }
 
       const nextBal = formatRecordBalance(record);
       return edgeJsonResponse(
@@ -3962,6 +4003,8 @@ export async function handleEdgeApiRequest(
           freeSeconds: nextBal.freeSeconds,
           paidSeconds: nextBal.paidSeconds,
           lastFreeResetAt: nextBal.lastFreeResetAt,
+          lastTopic: nextLastTopic,
+          persistenceDeferred: deferPersistence,
           history: record.history,
           memories: record.memories,
           payments: record.payments,

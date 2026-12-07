@@ -19,7 +19,7 @@ interface TextFallbackDockProps {
 export function TextFallbackDock({
   visible,
   nextFreeResetAt,
-  dailyFreeMinutes = 30,
+  dailyFreeMinutes = 15,
   packages,
   onSelectPackage,
   onUnlockMic,

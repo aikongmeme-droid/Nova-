@@ -26,7 +26,6 @@ export interface Env {
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   GEMINI_API_KEY?: string;
-  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;

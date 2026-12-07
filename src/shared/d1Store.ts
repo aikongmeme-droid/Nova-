@@ -1,5 +1,7 @@
 import {
+  AFTER_3_DAYS_FREE_MINUTES,
   AFTER_3_DAYS_FREE_SECONDS,
+  FIRST_3_DAYS_FREE_MINUTES,
   FIRST_3_DAYS_FREE_SECONDS,
 } from './billing';
 import { deriveLastTopicFromHistory } from './dailyNotifications';
@@ -174,7 +176,7 @@ export function parseRegisteredAtMs(registeredAt: string | number | null | undef
 
 /**
  * Calculates 1-based day number from `registered_at` to `todayDateKey` (YYYY-MM-DD):
- * - Days 1..3: 1800 seconds (30 minutes) per day
+ * - Days 1..3: 900 seconds (15 minutes) per day
  * - Day 4+:    300 seconds (5 minutes) per day
  */
 export function resolveD1DailyFreeAllowance(
@@ -204,7 +206,7 @@ export function resolveD1DailyFreeAllowance(
   return {
     registeredAtMs: regMs,
     dayNumber,
-    dailyFreeMinutes: isFirstThreeDays ? 30 : 5,
+    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
     dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS,
   };
 }

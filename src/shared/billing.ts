@@ -1,7 +1,7 @@
-export const DAILY_FREE_MINUTES = 30;
-export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 1800 seconds (Days 1-3)
-export const FIRST_3_DAYS_FREE_MINUTES = 30;
-export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 1800 seconds
+export const DAILY_FREE_MINUTES = 15;
+export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 900 seconds (Days 1-3)
+export const FIRST_3_DAYS_FREE_MINUTES = 15;
+export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 900 seconds
 export const AFTER_3_DAYS_FREE_MINUTES = 5;
 export const AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60; // 300 seconds
 export const DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -40,7 +40,7 @@ export function getStarPackage(packageId: string | null | undefined): StarPackag
 
 /**
  * Calculates the user's current day number since first entry and their 24h free minute allowance:
- * - Days 1–3 (`dayNumber <= 3`): 30 free minutes (1800s) every 24h
+ * - Days 1–3 (`dayNumber <= 3`): 15 free minutes (900s) every 24h
  * - Day 4+ (`dayNumber >= 4`): 5 free minutes (300s) every 24h
  */
 export function resolveDailyFreePlan(
@@ -123,7 +123,7 @@ export function getLocalDateKey(timezoneOffsetMinutes = 0, now = new Date()): st
 /**
  * Every 24 hours (when `nowMs >= nextFreeResetAt` or `nowMs - freeWindowStartTimestamp >= 24h`),
  * replaces expired unused free seconds with the user's current daily tier
- * (Days 1–3: 1800s / 30m, Day 4+: 300s / 5m) without ever touching purchased paid minutes.
+ * (Days 1–3: 900s / 15m, Day 4+: 300s / 5m) without ever touching purchased paid minutes.
  */
 export function refreshDailyAllowance(
   balance: UsageBalanceState,

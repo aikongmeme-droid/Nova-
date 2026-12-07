@@ -5,6 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
+import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
 import { sanitizeUserMessage } from './src/shared/inputFilter';
 import {
@@ -258,8 +259,8 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY),
-      fallbackConfigured: Boolean(process.env.GEMINI_FALLBACK_API_KEY || process.env.GROQ_API_KEY),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      fallbackConfigured: Boolean(process.env.GROQ_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(process.env),
       telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length,
@@ -404,14 +405,14 @@ async function startServer() {
           if (targetRemaining < currentTotal) {
             const gap = currentTotal - targetRemaining;
             if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-              const reqElapsed = Math.max(0, Math.min(120, Math.floor(body.elapsedSeconds)));
+              const reqElapsed = Math.max(0, Math.min(360, Math.floor(body.elapsedSeconds)));
               requestedDeduct = Math.min(gap, reqElapsed);
             } else {
-              requestedDeduct = Math.min(120, gap);
+              requestedDeduct = Math.min(360, gap);
             }
           }
         } else if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
-          requestedDeduct = Number(body.elapsedSeconds) || 0;
+          requestedDeduct = Math.max(0, Math.min(360, Number(body.elapsedSeconds) || 0));
         }
 
         const safeElapsed = clampElapsedTickSeconds(userId, requestedDeduct);
@@ -635,6 +636,8 @@ async function startServer() {
         tzOffsetMinutes = 0,
         elapsedSeconds = 0,
         clientHistory,
+        lastTopic,
+        deferPersistence = false,
       } = body;
 
       const rawTextInput =
@@ -688,6 +691,7 @@ async function startServer() {
       const trimmedClientHistory = Array.isArray(clientHistory)
         ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
         : undefined;
+      const isDeferred = Boolean(deferPersistence);
 
       const result = await runNovaChatTurn({
         userId,
@@ -698,19 +702,60 @@ async function startServer() {
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
+        lastTopic: typeof lastTopic === 'string' ? lastTopic : null,
+        deferPersistence: isDeferred,
       });
 
-      if (!result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
+      if (
+        !isDeferred &&
+        !result.ignored &&
+        isVoiceTurn &&
+        Number(elapsedSeconds) > 0 &&
+        balance.totalSecondsRemaining > 0
+      ) {
         const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
         if (safeElapsed > 0) {
           balance = applyUsageTick(userId, safeElapsed, tz);
         }
       }
 
-      const history = getRecentMessages(userId, 1500);
+      const now = Date.now();
+      const history = isDeferred
+        ? [
+            ...(Array.isArray(clientHistory) ? clientHistory : getRecentMessages(userId, 1500)),
+            ...(result.userTranscript
+              ? [
+                  {
+                    id: now,
+                    role: 'user',
+                    content: result.userTranscript,
+                    language: result.lockedLanguage,
+                    emotion: inferEmotionFromText(result.userTranscript, 'user').id,
+                    createdAt: now,
+                  },
+                ]
+              : []),
+            ...(result.reply
+              ? [
+                  {
+                    id: now + 1,
+                    role: 'assistant',
+                    content: result.reply,
+                    language: result.lockedLanguage,
+                    emotion: result.emotionId,
+                    createdAt: now + 1,
+                  },
+                ]
+              : []),
+          ].slice(-1500)
+        : getRecentMessages(userId, 1500);
       const memories = getUserMemories(userId, 100);
       const payments = getAllPaymentOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
+      const nextLastTopic = extractConciseLastTopic(
+        history,
+        typeof lastTopic === 'string' ? lastTopic : null
+      );
 
       res.status(200).json({
         ok: true,
@@ -722,6 +767,8 @@ async function startServer() {
         freeSeconds: balance.freeSeconds,
         paidSeconds: balance.paidSeconds,
         lastFreeResetAt: balance.lastFreeResetAt,
+        lastTopic: nextLastTopic,
+        persistenceDeferred: isDeferred,
         history,
         memories,
         payments,

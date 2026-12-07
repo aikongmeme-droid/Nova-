@@ -1,4 +1,5 @@
 import {
+  AI_MAX_OUTPUT_TOKENS,
   buildAiChatAttempts,
   fetchWithTimeout,
 } from './aiFailover';
@@ -13,7 +14,6 @@ export const DEFAULT_INACTIVE_HOURS = 20;
 
 export interface DailyNotifEnvConfig {
   GEMINI_API_KEY?: string;
-  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
@@ -394,9 +394,26 @@ export async function generateDailyNotificationCaption(
   for (const attempt of attempts) {
     try {
       if (attempt.provider === 'gemini') {
+        const isGemma = attempt.model.toLowerCase().startsWith('gemma-');
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
           attempt.model
         )}:generateContent?key=${encodeURIComponent(attempt.apiKey)}`;
+        const geminiBody = isGemma
+          ? {
+              contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+              generationConfig: {
+                maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                temperature: 0.75,
+              },
+            }
+          : {
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+              generationConfig: {
+                maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                temperature: 0.75,
+              },
+            };
         const res = await fetchWithTimeout(
           endpoint,
           {
@@ -405,14 +422,7 @@ export async function generateDailyNotificationCaption(
               'Content-Type': 'application/json',
               'User-Agent': 'aistudio-build',
             },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-              generationConfig: {
-                maxOutputTokens: 220,
-                temperature: 0.75,
-              },
-            }),
+            body: JSON.stringify(geminiBody),
           },
           attempt.timeoutMs
         );
@@ -445,7 +455,7 @@ export async function generateDailyNotificationCaption(
                 { role: 'user', content: userPrompt },
               ],
               temperature: 0.75,
-              max_tokens: 220,
+              max_tokens: AI_MAX_OUTPUT_TOKENS,
             }),
           },
           attempt.timeoutMs

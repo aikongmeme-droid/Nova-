@@ -47,7 +47,6 @@ export default async function handler(
 
     const apiResponse = await handleEdgeApiRequest(webRequest, {
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY,
-      GEMINI_FALLBACK_API_KEY: process.env.GEMINI_FALLBACK_API_KEY,
       GEMINI_MODEL: process.env.GEMINI_MODEL,
       GEMINI_FALLBACK_MODEL: process.env.GEMINI_FALLBACK_MODEL,
       GEMINI_TTS_MODEL: process.env.GEMINI_TTS_MODEL,

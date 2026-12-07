@@ -60,6 +60,7 @@ import {
   updateUserSettings,
 } from './db';
 import {
+  AI_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
   HISTORY_CONTEXT_LIMIT,
@@ -80,12 +81,7 @@ const aiClientsByKey = new Map<string, GoogleGenAI>();
 const ttsAiClientsByKey = new Map<string, GoogleGenAI>();
 
 function resolvePrimaryOrFallbackGeminiKey(explicitKey?: string): string {
-  const key = (
-    explicitKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GEMINI_FALLBACK_API_KEY ||
-    ''
-  ).trim();
+  const key = (explicitKey || process.env.GEMINI_API_KEY || '').trim();
   if (!key) {
     throw new Error('GEMINI_API_KEY is not set on the server.');
   }
@@ -179,6 +175,8 @@ export async function runNovaChatTurn(params: {
   generateVoice?: boolean;
   tzOffsetMinutes?: number;
   clientHistory?: Array<{ role: string; content: string }>;
+  lastTopic?: string | null;
+  deferPersistence?: boolean;
 }): Promise<{
   ignored?: boolean;
   reason?: string;
@@ -202,16 +200,16 @@ export async function runNovaChatTurn(params: {
   emotionTimeline?: EmotionTimelineCue[];
   audioBase64?: string;
   audioMimeType?: string;
+  memoryFact?: string | null;
 }> {
   const settings = getUserSettings(params.userId);
   const memories = settings.memoryEnabled ? getUserMemories(params.userId, 30) : [];
   const dbRecent = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
+  const clientHist = Array.isArray(params.clientHistory) ? params.clientHistory : [];
   const recentMessages =
-    dbRecent.length > 0
-      ? dbRecent.slice(-HISTORY_CONTEXT_LIMIT)
-      : Array.isArray(params.clientHistory)
-        ? params.clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
-        : [];
+    clientHist.length >= dbRecent.length
+      ? clientHist.slice(-HISTORY_CONTEXT_LIMIT)
+      : dbRecent.slice(-HISTORY_CONTEXT_LIMIT);
 
   const preResolvedLang = params.textInput?.trim()
     ? resolveNextConversationLanguage({
@@ -235,6 +233,7 @@ export async function runNovaChatTurn(params: {
   const systemInstruction = buildNovaSystemInstruction({
     memories,
     recentMessages,
+    lastTopic: params.lastTopic,
     lockedLanguage: preResolvedLang,
     hintLanguage: preResolvedLang ? hintLang : undefined,
     nativeCheckTargetLanguage,
@@ -415,28 +414,48 @@ export async function runNovaChatTurn(params: {
       run: async () => {
         if (attempt.provider === 'gemini') {
           const client = getAiClient(attempt.apiKey);
+          const isGemma = attempt.model.toLowerCase().startsWith('gemma-');
           const isGemini31 = attempt.model.startsWith('gemini-3.1-');
           const needsThinking =
             attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.');
           const isGemini25 = attempt.model.startsWith('gemini-2.5-');
           const response = await withTimeout(
             (abortSignal) =>
-              client.models.generateContent({
-                model: attempt.model,
-                contents: { parts },
-                config: {
-                  ...chatConfig,
-                  abortSignal,
-                  maxOutputTokens: 420,
-                  ...(isGemini31
-                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                    : needsThinking
-                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                      : isGemini25
-                        ? { thinkingConfig: { thinkingBudget: 0 } }
-                        : {}),
-                },
-              }),
+              client.models.generateContent(
+                isGemma
+                  ? {
+                      model: attempt.model,
+                      contents: {
+                        parts: [
+                          {
+                            text: `${systemInstruction}\n\nRespond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.\n\n`,
+                          },
+                          ...parts,
+                        ],
+                      },
+                      config: {
+                        abortSignal,
+                        maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                        temperature: 0.65,
+                      },
+                    }
+                  : {
+                      model: attempt.model,
+                      contents: { parts },
+                      config: {
+                        ...chatConfig,
+                        abortSignal,
+                        maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                        ...(isGemini31
+                          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                          : needsThinking
+                            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                            : isGemini25
+                              ? { thinkingConfig: { thinkingBudget: 0 } }
+                              : {}),
+                      },
+                    }
+              ),
             attempt.timeoutMs,
             attempt.label
           );
@@ -476,6 +495,7 @@ export async function runNovaChatTurn(params: {
           moodProfile: preTurnMoodProfile,
           archetypeId: settings.personalityArchetype,
           recentMessages,
+          lastTopic: params.lastTopic,
         });
 
         usedChatProvider = 'groq';
@@ -565,16 +585,19 @@ export async function runNovaChatTurn(params: {
       turnSignal,
       transcriptCheck.cleanText
     );
-    updateUserSettings(params.userId, {
-      ...(effectiveLang !== settings.lockedLanguage ? { lockedLanguage: effectiveLang } : {}),
-      ...(effectiveArchetype !== settings.personalityArchetype
-        ? { personalityArchetype: effectiveArchetype }
-        : {}),
-      personalityTraits: updatedTraits,
-    });
+    if (!params.deferPersistence) {
+      updateUserSettings(params.userId, {
+        ...(effectiveLang !== settings.lockedLanguage ? { lockedLanguage: effectiveLang } : {}),
+        ...(effectiveArchetype !== settings.personalityArchetype
+          ? { personalityArchetype: effectiveArchetype }
+          : {}),
+        personalityTraits: updatedTraits,
+      });
+    }
   } else if (
-    effectiveLang !== settings.lockedLanguage ||
-    effectiveArchetype !== settings.personalityArchetype
+    !params.deferPersistence &&
+    (effectiveLang !== settings.lockedLanguage ||
+      effectiveArchetype !== settings.personalityArchetype)
   ) {
     updateUserSettings(params.userId, {
       ...(effectiveLang !== settings.lockedLanguage ? { lockedLanguage: effectiveLang } : {}),
@@ -619,34 +642,36 @@ export async function runNovaChatTurn(params: {
           )
         : null;
 
-  if (userTranscript) {
-    appendMessage(
-      params.userId,
-      'user',
-      userTranscript,
-      effectiveLang,
-      inferEmotionFromText(userTranscript, 'user').id
-    );
-  }
-
-  if (reply) {
-    appendMessage(params.userId, 'assistant', reply, effectiveLang, emotionSpec.id);
-  }
-
-  if (settings.memoryEnabled) {
-    if (parsed.memoryFact?.trim()) {
-      addUserMemoryFact(params.userId, parsed.memoryFact.trim());
-    }
+  if (!params.deferPersistence) {
     if (userTranscript) {
-      const lastAssistantMsg =
-        [...recentMessages].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-      const deterministicNameFact = extractUserNameFact(userTranscript, lastAssistantMsg);
-      if (deterministicNameFact) {
-        addUserMemoryFact(params.userId, deterministicNameFact);
+      appendMessage(
+        params.userId,
+        'user',
+        userTranscript,
+        effectiveLang,
+        inferEmotionFromText(userTranscript, 'user').id
+      );
+    }
+
+    if (reply) {
+      appendMessage(params.userId, 'assistant', reply, effectiveLang, emotionSpec.id);
+    }
+
+    if (settings.memoryEnabled) {
+      if (parsed.memoryFact?.trim()) {
+        addUserMemoryFact(params.userId, parsed.memoryFact.trim());
       }
-      const explicitRemember = extractExplicitRememberFact(userTranscript);
-      if (explicitRemember) {
-        addUserMemoryFact(params.userId, explicitRemember);
+      if (userTranscript) {
+        const lastAssistantMsg =
+          [...recentMessages].reverse().find((m) => m.role === 'assistant')?.content ?? null;
+        const deterministicNameFact = extractUserNameFact(userTranscript, lastAssistantMsg);
+        if (deterministicNameFact) {
+          addUserMemoryFact(params.userId, deterministicNameFact);
+        }
+        const explicitRemember = extractExplicitRememberFact(userTranscript);
+        if (explicitRemember) {
+          addUserMemoryFact(params.userId, explicitRemember);
+        }
       }
     }
   }
@@ -672,8 +697,8 @@ export async function runNovaChatTurn(params: {
   const shouldAttemptGeminiTts =
     params.generateVoice !== false &&
     Boolean(reply) &&
-    (usedChatProvider === 'gemini' || Boolean(process.env.GEMINI_FALLBACK_API_KEY?.trim())) &&
-    Boolean(process.env.GEMINI_API_KEY || process.env.GEMINI_FALLBACK_API_KEY);
+    usedChatProvider === 'gemini' &&
+    Boolean(process.env.GEMINI_API_KEY);
   if (shouldAttemptGeminiTts) {
     try {
       const langSpec = getLanguageSpec(effectiveLang);
@@ -755,6 +780,7 @@ export async function runNovaChatTurn(params: {
     emotionTimeline,
     audioBase64,
     audioMimeType,
+    memoryFact: parsed.memoryFact?.trim() || null,
   };
 }
 

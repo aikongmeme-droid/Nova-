@@ -120,7 +120,7 @@ test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY
   assert.equal(fallbackData.fallbackRequired, true);
 });
 
-test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
+test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
   const env: EdgeApiEnv = {
     NOVA_KV: createMemoryKv(),
     SESSION_SECRET: 'test-secret-123',
@@ -138,7 +138,7 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
       messages?: Array<{ role: string; content: string }>;
     };
     calledModels.push(parsed.model || '');
-    if (calledModels.length <= 3) {
+    if (calledModels.length <= 4) {
       return new Response('rate limit / overloaded', {
         status: calledModels.length === 1 ? 429 : 503,
       });
@@ -190,12 +190,13 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     assert.equal(data.provider, 'groq');
     assert.equal(data.reply, 'Привет! Я на связи.');
     assert.deepEqual(calledModels, [
-      'openai/gpt-oss-120b',
-      'openai/gpt-oss-20b',
-      'qwen/qwen3.8-27b',
       'llama-3.1-8b-instant',
+      'llama-3.3-70b-versatile',
+      'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
+      'qwen/qwen3.8-27b',
     ]);
-    assert.ok(seenMessagesCount <= 7);
+    assert.ok(seenMessagesCount <= 10);
 
     calledModels.length = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -228,13 +229,109 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     };
     assert.equal(failData.ok, false);
     assert.equal(failData.minutesDeducted, false);
-    assert.equal(failData.balance?.totalSecondsRemaining, 1800);
+    assert.equal(failData.balance?.totalSecondsRemaining, 900);
     assert.deepEqual(calledModels, [
-      'openai/gpt-oss-120b',
-      'openai/gpt-oss-20b',
-      'qwen/qwen3.8-27b',
       'llama-3.1-8b-instant',
+      'llama-3.3-70b-versatile',
+      'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
+      'qwen/qwen3.8-27b',
     ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27b-it payload omission', async () => {
+  const baseKv = createMemoryKv();
+  let putCount = 0;
+  const spiedKv: EdgeKvNamespace = {
+    get: (k) => baseKv.get(k),
+    delete: (k) => baseKv.delete(k),
+    async put(k, v) {
+      putCount += 1;
+      return baseKv.put(k, v);
+    },
+  };
+  const env: EdgeApiEnv = {
+    NOVA_KV: spiedKv,
+    SESSION_SECRET: 'test-secret-123',
+    GEMINI_API_KEY: 'single-gemini-key',
+  };
+  const sess = await createAuthedSession(env);
+  putCount = 0;
+
+  const originalFetch = globalThis.fetch;
+  let gemmaPayload: Record<string, unknown> | null = null;
+  let callNum = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = String(input);
+    callNum += 1;
+    if (urlStr.includes('gemma-3-27b-it')) {
+      gemmaPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      transcript: 'Hello Nova',
+                      reply: 'Hey! Good to hear from you.',
+                      emotionId: 'friendlysmile',
+                      detectedLanguage: 'en-US',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: { code: 503 } }), { status: 503 });
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          textInput: 'Hello Nova',
+          deferPersistence: true,
+          lastTopic: 'Morning coffee',
+        }),
+      }),
+      env
+    );
+    assert.equal(res?.status, 200);
+    const json = (await res!.json()) as {
+      ok: boolean;
+      persistenceDeferred?: boolean;
+      lastTopic?: string;
+      history: Array<{ content: string }>;
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.persistenceDeferred, true);
+    assert.equal(putCount, 0);
+    assert.equal(callNum, 5);
+    assert.ok(json.history.some((m) => m.content === 'Hey! Good to hear from you.'));
+    const capturedPayload = gemmaPayload as Record<string, unknown> | null;
+    if (!capturedPayload) {
+      assert.fail('Expected gemma-3-27b-it payload to be captured');
+    }
+    assert.equal(capturedPayload.systemInstruction, undefined);
+    const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
+    assert.equal(genCfg.responseMimeType, undefined);
+    assert.equal(genCfg.thinkingConfig, undefined);
+    assert.equal(genCfg.maxOutputTokens, 150);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -256,7 +353,7 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
       },
       body: JSON.stringify({
         userId: sess.userId,
-        remainingSeconds: 1795,
+        remainingSeconds: 895,
         elapsedSeconds: 5,
         liveTurn: {
           userText: 'Меня зовут Амир, запомни что я люблю чай',
@@ -278,7 +375,7 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
   assert.equal(data.history.length, 2);
   assert.equal(data.history[0].role, 'user');
   assert.equal(data.history[1].role, 'assistant');
-  assert.equal(data.balance.totalSecondsRemaining, 1795);
+  assert.equal(data.balance.totalSecondsRemaining, 895);
   assert.equal(data.settings.lockedLanguage, 'ru-RU');
   assert.ok(data.memories.some((m) => m.fact.toLowerCase().includes('амир')));
 });

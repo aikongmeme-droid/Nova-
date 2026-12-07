@@ -10,6 +10,7 @@ export interface UnloadStatePayloadParams {
   settings?: {
     lockedLanguage?: string | null;
   };
+  lastTopic?: string | null;
   history?: unknown[];
 }
 
@@ -31,6 +32,7 @@ export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): s
     elapsedSeconds: Math.max(0, Math.floor(params.elapsedSeconds)),
     ...(params.sessionAction ? { sessionAction: params.sessionAction } : {}),
     ...(params.settings ? { settings: params.settings } : {}),
+    ...(params.lastTopic !== undefined ? { lastTopic: params.lastTopic } : {}),
   };
 
   if (Array.isArray(params.history) && params.history.length > 0) {

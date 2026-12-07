@@ -135,15 +135,15 @@ test('migrations/0001_init.sql and ensureD1Schema create users table with perman
   await ensureD1Schema(d1);
 });
 
-test('D1 pure rollover & deduction rules: Days 1-3 (30m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and today_messages -> last_topic summary', () => {
+test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and today_messages -> last_topic summary', () => {
   const day1Date = '2026-12-01';
   const day1Ms = Date.UTC(2026, 11, 1, 10, 0, 0);
   const regIso = new Date(day1Ms).toISOString();
 
-  // Days 1..3 = 1800s (30m), Day 4+ = 300s (5m)
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-01').dailyFreeSeconds, 1800);
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-02').dailyFreeSeconds, 1800);
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-03').dailyFreeSeconds, 1800);
+  // Days 1..3 = 900s (15m), Day 4+ = 300s (5m)
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-01').dailyFreeSeconds, 900);
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-02').dailyFreeSeconds, 900);
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-03').dailyFreeSeconds, 900);
   assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-04').dailyFreeSeconds, 300);
   assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-10').dailyFreeSeconds, 300);
 
@@ -172,12 +172,12 @@ test('D1 pure rollover & deduction rules: Days 1-3 (30m) vs Day 4+ (5m), daily_u
     updated_at: day1Ms,
   };
 
-  // Spend 1900s on Day 1: 1800s from free daily limit + 100s from purchased_seconds
-  const deducted = deductD1UsageSeconds(row, 1900, day1Date, day1Ms + 1900_000);
+  // Spend 1000s on Day 1: 900s from free daily limit + 100s from purchased_seconds
+  const deducted = deductD1UsageSeconds(row, 1000, day1Date, day1Ms + 1000_000);
   row = deducted.nextRow;
-  assert.equal(deducted.freeDeductedSeconds, 1800);
+  assert.equal(deducted.freeDeductedSeconds, 900);
   assert.equal(deducted.paidDeductedSeconds, 100);
-  assert.equal(row.daily_used_seconds, 1800);
+  assert.equal(row.daily_used_seconds, 900);
   assert.equal(row.purchased_seconds, 2900);
   assert.equal(deducted.freeSecondsRemaining, 0);
   assert.equal(deducted.purchasedSecondsRemaining, 2900);
@@ -207,7 +207,7 @@ test('D1 pure rollover & deduction rules: Days 1-3 (30m) vs Day 4+ (5m), daily_u
   assert.equal(day4Deduct.freeSecondsRemaining, 100);
 });
 
-test('D1 end-to-end API: session, full-day today_messages context in /api/chat & /api/live-token, Stars webhook, and anti-abuse daily_used_seconds persistence', async () => {
+test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messages in D1, Stars webhook, and daily_used_seconds persistence', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const d1 = createSqliteD1(sqlite);
   await ensureD1Schema(d1);
@@ -300,11 +300,11 @@ test('D1 end-to-end API: session, full-day today_messages context in /api/chat &
       sessionToken: string;
     };
     assert.equal(sessionJson.d1Bound, true);
-    assert.equal(sessionJson.dailyFreeMinutes, 30);
-    assert.equal(sessionJson.freeSecondsLeft, 1800);
+    assert.equal(sessionJson.dailyFreeMinutes, 15);
+    assert.equal(sessionJson.freeSecondsLeft, 900);
     assert.equal(sessionJson.paidSecondsLeft, 0);
 
-    // 2. Conduct 7 chat turns today -> ALL 14 messages persisted in `today_messages` and passed in full on turn 7!
+    // 2. Conduct 7 chat turns today -> ALL 14 messages persisted in `today_messages` while prompt slices to last 8
     for (let i = 1; i <= 7; i++) {
       const chatRes = await handleEdgeApiRequest(
         new Request('https://nova.example.workers.dev/api/chat', {
@@ -325,17 +325,21 @@ test('D1 end-to-end API: session, full-day today_messages context in /api/chat &
       assert.equal(cJson.history.length, i * 2);
     }
 
-    // Turn 7 system prompt MUST still contain TODAY_MSG_1 (proving we don't truncate to last 5 in D1 mode!)
+    // Turn 7 system prompt caps context to last 8 messages (TODAY_MSG_3..TODAY_MSG_6) and keeps concise LAST TOPIC
     assert.ok(
-      capturedGeminiPromptText.includes('TODAY_MSG_1'),
-      'Expected full-day today_messages context including TODAY_MSG_1 in /api/chat'
+      !capturedGeminiPromptText.includes('TODAY_MSG_1'),
+      'Expected prompt to slice context to last 8 messages instead of sending TODAY_MSG_1'
+    );
+    assert.ok(
+      capturedGeminiPromptText.includes('TODAY_MSG_3'),
+      'Expected TODAY_MSG_3 inside 8-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_6'),
       'Expected TODAY_MSG_6 in /api/chat context'
     );
 
-    // 3. Re-enter same day & request /api/live-token -> systemInstruction contains full today_messages!
+    // 3. Re-enter same day & request /api/live-token -> systemInstruction contains last 8 messages (TODAY_MSG_4..TODAY_MSG_7)
     const liveRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/live-token', {
         method: 'POST',
@@ -350,10 +354,11 @@ test('D1 end-to-end API: session, full-day today_messages context in /api/chat &
     assert.equal(liveRes?.status, 200);
     const liveJson = (await liveRes!.json()) as { ok: boolean; systemInstruction: string };
     assert.equal(liveJson.ok, true);
-    assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_1'));
+    assert.ok(!liveJson.systemInstruction.includes('TODAY_MSG_1'));
+    assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_4'));
     assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_7'));
 
-    // 4. Deduct 210s across two ticks via /api/usage/tick (120s cap per tick) and verify daily_used_seconds persists across app re-entry
+    // 4. Deduct 210s across two ticks via /api/usage/tick and verify daily_used_seconds persists across app re-entry
     for (const chunk of [120, 90]) {
       const tickRes = await handleEdgeApiRequest(
         new Request('https://nova.example.workers.dev/api/usage/tick', {
@@ -381,7 +386,7 @@ test('D1 end-to-end API: session, full-day today_messages context in /api/chat &
       history: unknown[];
     };
     assert.equal(reenterJson.dailyUsedSeconds, 210);
-    assert.equal(reenterJson.freeSecondsLeft, 1590);
+    assert.equal(reenterJson.freeSecondsLeft, 690);
     assert.equal(reenterJson.history.length, 14);
 
     // 5. Purchase 50m via Telegram Stars -> stored in D1 payment_orders, payment_charges & users.purchased_seconds

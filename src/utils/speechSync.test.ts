@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SpeechSyncController,
+  getSpeechRecognitionConstructor,
+  isSpeechRecognitionSupported,
   selectBestCompatibleVoice,
+  type SpeechRecognitionInstanceLike,
   type VoiceLike,
 } from './speechSync';
 
@@ -50,9 +53,105 @@ test('never uses English voice for Russian and never uses Russian voice for Uzbe
 });
 
 test('SpeechSyncController tracks language changes cleanly without recognition APIs', () => {
+  assert.equal(isSpeechRecognitionSupported({}), false);
+  assert.equal(getSpeechRecognitionConstructor({}), null);
+
   const controller = new SpeechSyncController('en-US');
   assert.equal(controller.getLanguage(), 'en-US');
   controller.setLanguage('ru-RU');
   assert.equal(controller.getLanguage(), 'ru-RU');
+  assert.equal(controller.isRecognitionRunning(), false);
   controller.cancelSynthesis();
+});
+
+test('SpeechSyncController manages Web Speech API start, interim/final transcripts, pause, resume, and stop', () => {
+  const instances: Array<
+    SpeechRecognitionInstanceLike & { started: boolean; stopped: boolean; aborted: boolean }
+  > = [];
+
+  class MockSpeechRecognition implements SpeechRecognitionInstanceLike {
+    public lang = '';
+    public continuous = false;
+    public interimResults = false;
+    public maxAlternatives = 1;
+    public onresult: SpeechRecognitionInstanceLike['onresult'] = null;
+    public onerror: SpeechRecognitionInstanceLike['onerror'] = null;
+    public onend: SpeechRecognitionInstanceLike['onend'] = null;
+    public started = false;
+    public stopped = false;
+    public aborted = false;
+
+    constructor() {
+      instances.push(this);
+    }
+    start() {
+      this.started = true;
+    }
+    stop() {
+      this.stopped = true;
+    }
+    abort() {
+      this.aborted = true;
+    }
+  }
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    webkitSpeechRecognition: MockSpeechRecognition,
+    setTimeout,
+    clearTimeout,
+  };
+
+  try {
+    assert.equal(isSpeechRecognitionSupported(), true);
+    const controller = new SpeechSyncController('en-US');
+    const finals: string[] = [];
+    const interims: string[] = [];
+    const statuses: boolean[] = [];
+
+    const started = controller.startRecognition({
+      lang: 'uz-UZ',
+      onInterimTranscript: (t) => interims.push(t),
+      onFinalTranscript: (t) => finals.push(t),
+      onStatusChange: (listening) => statuses.push(listening),
+    });
+
+    assert.equal(started, true);
+    assert.equal(controller.isRecognitionRunning(), true);
+    assert.equal(instances.length, 1);
+    assert.equal(instances[0].lang, 'uz-UZ');
+    assert.equal(instances[0].continuous, true);
+    assert.equal(instances[0].interimResults, true);
+    assert.deepEqual(statuses, [true]);
+
+    instances[0].onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: false, length: 1, 0: { transcript: 'Salom' } }],
+    });
+    instances[0].onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: true, length: 1, 0: { transcript: 'Salom Nova' } }],
+    });
+    assert.deepEqual(interims, ['Salom']);
+    assert.deepEqual(finals, ['Salom Nova']);
+
+    controller.pauseRecognition();
+    assert.equal(instances[0].aborted, true);
+    assert.equal(controller.isRecognitionRunning(), true);
+
+    controller.resumeRecognition('en-US');
+    assert.equal(instances.length, 2);
+    assert.equal(instances[1].lang, 'en-US');
+
+    controller.stopRecognition();
+    assert.equal(controller.isRecognitionRunning(), false);
+    assert.equal(instances[1].aborted, true);
+    assert.equal(statuses[statuses.length - 1], false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
 });

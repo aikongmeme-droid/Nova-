@@ -12,7 +12,6 @@ import {
   resolveNovaMode,
 } from './shared/billing';
 import {
-  NOVA_EMOTION_CATALOG,
   getEmotionSpec,
   inferEmotionFromText,
   selectEditorialThinkingEmotion,
@@ -21,16 +20,9 @@ import {
 import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
 import {
-  hasExplicitLanguageSwitchIntent,
-  inferDominantLanguageWithConfidence,
-  normalizeToBcp47,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
 } from './shared/languageLock';
-import {
-  extractExplicitRememberFact,
-  extractUserNameFact,
-} from './shared/memoryHelpers';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type PersonalityArchetypeId,
@@ -56,29 +48,17 @@ import { TelegramStarsModal } from './components/TelegramStarsModal';
 import { TextFallbackDock } from './components/TextFallbackDock';
 import { TopTimerBar } from './components/TopTimerBar';
 import {
-  PcmAudioPlayer,
-  computeRmsLevel,
-  createAudioContext,
-  downsampleTo16k,
-  encodePcm16ToWavBase64,
-  float32ToPcm16Base64,
-} from './utils/audio';
-import {
   getClientIdentity,
   getTelegramWebApp,
   rotateWebIdentity,
   setStoredSessionToken,
 } from './utils/clientIdentity';
-import { SpeechSyncController } from './utils/speechSync';
 import {
-  type AudioNodesBundle,
-  type VoiceInitPhase,
-  disposeAudioNodes,
-  evaluateAudioGraphHealth,
-  formatConnectedAudioNodes,
-  isMicPermissionDeniedError,
-} from './utils/voicePipeline';
-import { getSafeViteGeminiApiKey } from './utils/clientEnv';
+  SpeechSyncController,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+} from './utils/speechSync';
+import type { VoiceInitPhase } from './utils/voicePipeline';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
 import { loadLocalUserState, saveLocalUserState } from './utils/userStateStorage';
 import { SILENCE_AUTO_STOP_MS, SilenceAutoStopTracker } from './utils/silenceTimeout';
@@ -87,12 +67,13 @@ import {
   dispatchUserStateFlush,
 } from './utils/unloadFlush';
 import {
-  VOICE_TTS_TIMEOUT_MS,
   type VoiceLoopEvent,
   type VoiceLoopState,
   mapVoiceStateToUiStatus,
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
+
+const BUFFER_SYNC_INTERVAL_MS = 240_000;
 
 interface BalanceState {
   freeSecondsRemaining: number;
@@ -121,14 +102,6 @@ function mergeMonotonicOrCreditedBalance(
     return serverBal;
   }
   return prev;
-}
-
-function hasLiveMicStream(stream: MediaStream | null): stream is MediaStream {
-  return Boolean(
-    stream &&
-      stream.active !== false &&
-      stream.getAudioTracks().some((t) => t.readyState === 'live')
-  );
 }
 
 export default function App() {
@@ -177,7 +150,6 @@ export default function App() {
   const [status, setStatus] = useState<NovaVoiceStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceLoopState>('IDLE');
   const [voiceInitPhase, setVoiceInitPhase] = useState<VoiceInitPhase>('idle');
-  const [audioNodesStatus, setAudioNodesStatus] = useState<string>('none');
   const [emotionId, setEmotionId] = useState<string>('friendlysmile');
   const [activeProsody, setActiveProsody] = useState<VoiceProsodyProfile>(() =>
     resolveVoiceProsody({ emotionId: 'friendlysmile' })
@@ -198,30 +170,12 @@ export default function App() {
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
 
-  // Singleton refs for real-time mic MediaStream, AudioContext, speech synthesis & WebSocket lifecycle
-  const wsRef = useRef<WebSocket | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const mediaSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const zeroGainRef = useRef<GainNode | null>(null);
-  const audioWatchdogTimerRef = useRef<number | null>(null);
-  const trackEndedCleanupRef = useRef<(() => void) | null>(null);
-  const playerRef = useRef<PcmAudioPlayer | null>(null);
+  // Web Speech API controller & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController(''));
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const fallbackChunksRef = useRef<Blob[]>([]);
-  const fallbackTimerRef = useRef<number | null>(null);
-  const usingFallbackRef = useRef<boolean>(false);
-  const isDirectLiveWsRef = useRef<boolean>(false);
-  const foreignTurnBlockedRef = useRef<boolean>(false);
-  const directLiveTranscriptRef = useRef<{ userText: string; assistantText: string }>({
-    userText: '',
-    assistantText: '',
-  });
-  const lastLiveUserTranscriptRef = useRef<string>('');
-  const inFlightFallbackTurnRef = useRef<boolean>(false);
+  const inFlightVoiceTurnRef = useRef<boolean>(false);
+  const hasUnsyncedStateRef = useRef<boolean>(false);
+  const lastTopicRef = useRef<string | null>(null);
+  const audioPulseTimerRef = useRef<number | null>(null);
   const voiceSessionSeqRef = useRef<number>(0);
   const statusRef = useRef<NovaVoiceStatus>('idle');
   const voiceStateRef = useRef<VoiceLoopState>('IDLE');
@@ -229,7 +183,6 @@ export default function App() {
   const hasGreetedRef = useRef<boolean>(false);
   const currentEmotionRef = useRef<string>('friendlysmile');
   const secondaryEmotionTimerRef = useRef<number | null>(null);
-  const liveReadyTimeoutRef = useRef<number | null>(null);
   const sessionReadyPromiseRef = useRef<Promise<void> | null>(null);
   const silenceTrackerRef = useRef<SilenceAutoStopTracker>(new SilenceAutoStopTracker());
   const hasFlushedUnloadRef = useRef<boolean>(false);
@@ -299,6 +252,7 @@ export default function App() {
         personalityArchetype: personalityArchetypeRef.current,
         personalityTraits: personalityTraitsRef.current,
       },
+      lastTopic: lastTopicRef.current,
       updatedAt: Date.now(),
     });
   }, []);
@@ -336,25 +290,6 @@ export default function App() {
     []
   );
 
-  const releaseAudioNodes = useCallback(() => {
-    if (audioWatchdogTimerRef.current !== null) {
-      window.clearTimeout(audioWatchdogTimerRef.current);
-      audioWatchdogTimerRef.current = null;
-    }
-    const bundle: AudioNodesBundle = {
-      source: mediaSourceRef.current,
-      analyser: analyserRef.current,
-      processor: processorRef.current,
-      zeroGain: zeroGainRef.current,
-    };
-    disposeAudioNodes(bundle);
-    mediaSourceRef.current = null;
-    analyserRef.current = null;
-    processorRef.current = null;
-    zeroGainRef.current = null;
-    setAudioNodesStatus('none');
-  }, []);
-
   const dismissMicToast = useCallback(() => {
     if (micToastTimerRef.current !== null) {
       window.clearTimeout(micToastTimerRef.current);
@@ -375,189 +310,57 @@ export default function App() {
     }, 9000);
   }, []);
 
-  const stopAllAudioPipeline = useCallback(
-    (options?: { isUnloading?: boolean; skipServerStop?: boolean }) => {
-      const isUnloading = Boolean(options?.isUnloading);
-      const skipServerStop = Boolean(options?.skipServerStop);
-    const wasActiveSession =
-      isActiveRef.current ||
-      activeServerSessionStartedRef.current ||
-      usingFallbackRef.current ||
-      isDirectLiveWsRef.current ||
-      Boolean(wsRef.current) ||
-      Boolean(micStreamRef.current) ||
-      Boolean(mediaRecorderRef.current) ||
-      Boolean(audioCtxRef.current);
-
-    if (!isUnloading) {
-      setVoiceInitPhase('stopping');
-    }
-    isActiveRef.current = false;
-    voiceStateRef.current = 'IDLE';
-    statusRef.current = 'idle';
-    voiceSessionSeqRef.current += 1;
-    silenceTrackerRef.current.reset();
-    foreignTurnBlockedRef.current = false;
-    directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-    lastLiveUserTranscriptRef.current = '';
-
-    if (liveReadyTimeoutRef.current !== null) {
-      window.clearTimeout(liveReadyTimeoutRef.current);
-      liveReadyTimeoutRef.current = null;
-    }
-
-    if (secondaryEmotionTimerRef.current !== null) {
-      window.clearTimeout(secondaryEmotionTimerRef.current);
-      secondaryEmotionTimerRef.current = null;
-    }
-
-    if (fallbackTimerRef.current !== null) {
-      window.clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
+  const flushBufferedUserState = useCallback(
+    async (options?: {
+      isUnloading?: boolean;
+      sessionAction?: 'stop';
+      force?: boolean;
+    }) => {
+      const id = identityRef.current;
+      if (
+        !stateHydratedRef.current ||
+        (!id.sessionToken && !id.tgInitData && !id.telegramUserId)
+      ) {
+        return;
       }
-    }
-    mediaRecorderRef.current = null;
-    fallbackChunksRef.current = [];
 
-    // 2) Disconnect AudioWorkletNode / ScriptProcessorNode & close AudioContext
-    releaseAudioNodes();
-
-    if (audioCtxRef.current) {
-      audioCtxRef.current.onstatechange = null;
-      if (audioCtxRef.current.state !== 'closed') {
-        void audioCtxRef.current.close().catch(() => {});
-      }
-      audioCtxRef.current = null;
-    }
-
-    // 1) Stop ALL microphone MediaStream tracks so OS/Telegram mic indicator turns off
-    if (trackEndedCleanupRef.current) {
-      trackEndedCleanupRef.current();
-      trackEndedCleanupRef.current = null;
-    }
-
-    micStreamRef.current?.getTracks().forEach((track) => {
-      try {
-        track.stop();
-      } catch {
-        // ignore
-      }
-    });
-    micStreamRef.current = null;
-
-    // 3) Close WebSocket
-    const wasFallback = usingFallbackRef.current;
-    const wasDirectLiveWs = isDirectLiveWsRef.current;
-    usingFallbackRef.current = false;
-    isDirectLiveWsRef.current = false;
-    const oldWs = wsRef.current;
-    wsRef.current = null;
-    const hadOpenLiveWs = Boolean(oldWs && oldWs.readyState === WebSocket.OPEN);
-    if (oldWs) {
-      oldWs.onopen = null;
-      oldWs.onmessage = null;
-      oldWs.onerror = null;
-      oldWs.onclose = null;
-      if (hadOpenLiveWs && !wasDirectLiveWs) {
-        try {
-          oldWs.send(JSON.stringify({ type: 'stop', micActive: false }));
-        } catch {
-          // ignore send errors on closing socket
-        }
-        if (isUnloading) {
-          try {
-            oldWs.close();
-          } catch {
-            // ignore
-          }
-        } else {
-          window.setTimeout(() => {
-            try {
-              oldWs.close();
-            } catch {
-              // ignore
-            }
-          }, 120);
-        }
-      } else {
-        try {
-          oldWs.close();
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    speechSyncRef.current.cancelSynthesis();
-    playerRef.current?.stop();
-    speakingMessageIdRef.current = null;
-    inFlightFallbackTurnRef.current = false;
-    inFlightTurnCountRef.current = 0;
-    heldTurnSecondsRef.current = 0;
-
-    if (!isUnloading) {
-      setSpeakingMessageId(null);
-      setAudioLevel(0);
-      setVoiceState('IDLE');
-      setStatus('idle');
-      setVoiceInitPhase('idle');
-      applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
-    }
-
-    const id = identityRef.current;
-    const mergeServerBalanceOnStop = (serverBalance: BalanceState) => {
-      setBalance((prev) => {
-        const next = mergeMonotonicOrCreditedBalance(prev, serverBalance);
-        balanceRef.current = next;
-        return next;
-      });
-    };
-
-    if (
-      !skipServerStop &&
-      stateHydratedRef.current &&
-      wasActiveSession &&
-      (id.sessionToken || id.tgInitData || id.telegramUserId)
-    ) {
       const pendingSec = Math.max(0, Math.floor(callElapsedSecondsRef.current));
-      const hadServerSession = activeServerSessionStartedRef.current;
+      const hadUnsynced = hasUnsyncedStateRef.current;
+      if (!options?.force && !options?.sessionAction && !hadUnsynced && pendingSec === 0) {
+        return;
+      }
+
       callElapsedSecondsRef.current = 0;
-      activeServerSessionStartedRef.current = false;
+      hasUnsyncedStateRef.current = false;
 
-      if (hadServerSession || pendingSec > 0) {
-        const flushPayload = {
-          userId: id.userId,
-          telegramUserId: id.telegramUserId,
-          tgInitData: id.tgInitData,
-          sessionToken: id.sessionToken,
-          tzOffsetMinutes: id.tzOffsetMinutes,
-          remainingSeconds: balanceRef.current.totalSecondsRemaining,
-          elapsedSeconds: pendingSec,
-          ...(hadServerSession ? { sessionAction: 'stop' as const } : {}),
-          settings: {
-            lockedLanguage: lockedLanguageRef.current,
-          },
-          history: historyRef.current,
-        };
+      const flushPayload = {
+        userId: id.userId,
+        telegramUserId: id.telegramUserId,
+        tgInitData: id.tgInitData,
+        sessionToken: id.sessionToken,
+        tzOffsetMinutes: id.tzOffsetMinutes,
+        remainingSeconds: balanceRef.current.totalSecondsRemaining,
+        elapsedSeconds: pendingSec,
+        ...(options?.sessionAction ? { sessionAction: options.sessionAction } : {}),
+        settings: {
+          lockedLanguage: lockedLanguageRef.current,
+        },
+        lastTopic: lastTopicRef.current,
+        history: historyRef.current,
+      };
 
-        if (isUnloading) {
-          hasFlushedUnloadRef.current = true;
-          persistLocalSnapshot();
-          dispatchUserStateFlush({
-            payload: flushPayload,
-            preferBeacon: true,
-          });
-          return;
-        }
+      if (options?.isUnloading) {
+        hasFlushedUnloadRef.current = true;
+        persistLocalSnapshot();
+        dispatchUserStateFlush({
+          payload: flushPayload,
+          preferBeacon: true,
+        });
+        return;
+      }
 
-        void fetch('/api/user-state', {
+      try {
+        const res = await fetch('/api/user-state', {
           method: 'POST',
           keepalive: true,
           headers: {
@@ -565,26 +368,105 @@ export default function App() {
             ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
           },
           body: buildKeepaliveUserStateBody(flushPayload),
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data?.balance) mergeServerBalanceOnStop(data.balance as BalanceState);
-            if (Array.isArray(data?.payments)) setPayments(data.payments);
-            if (Array.isArray(data?.minuteLedger)) setMinuteLedger(data.minuteLedger);
-            if (Array.isArray(data?.history)) setHistory(data.history);
-            if (Array.isArray(data?.memories)) setMemories(data.memories);
-          })
-          .catch(() => {
-            if (pendingSec > 0) {
-              callElapsedSecondsRef.current += pendingSec;
-            }
-            if (hadServerSession) {
-              activeServerSessionStartedRef.current = true;
-            }
+        });
+        if (!res.ok) throw new Error('Sync failed');
+        const data = (await res.json()) as Record<string, unknown>;
+        if (data?.balance) {
+          const serverBal = data.balance as BalanceState;
+          setBalance((prev) => {
+            const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
+            balanceRef.current = next;
+            return next;
           });
+        }
+        if (Array.isArray(data?.payments)) setPayments(data.payments as PaymentHistoryItem[]);
+        if (Array.isArray(data?.minuteLedger)) {
+          setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
+        }
+        if (
+          Array.isArray(data?.history) &&
+          data.history.length >= historyRef.current.length
+        ) {
+          historyRef.current = data.history as HistoryMessage[];
+          setHistory(data.history as HistoryMessage[]);
+        }
+        if (Array.isArray(data?.memories)) {
+          memoriesRef.current = data.memories as MemoryFact[];
+          setMemories(data.memories as MemoryFact[]);
+        }
+        if (typeof data?.lastTopic === 'string' && data.lastTopic) {
+          lastTopicRef.current = data.lastTopic;
+        }
+      } catch {
+        if (pendingSec > 0) {
+          callElapsedSecondsRef.current += pendingSec;
+        }
+        if (hadUnsynced) {
+          hasUnsyncedStateRef.current = true;
+        }
       }
-    }
-  }, [applyEmotionState, persistLocalSnapshot, releaseAudioNodes]);
+    },
+    [persistLocalSnapshot]
+  );
+
+  const stopAllAudioPipeline = useCallback(
+    (options?: { isUnloading?: boolean; skipServerStop?: boolean }) => {
+      const isUnloading = Boolean(options?.isUnloading);
+      const skipServerStop = Boolean(options?.skipServerStop);
+      const wasActiveSession =
+        isActiveRef.current ||
+        activeServerSessionStartedRef.current ||
+        speechSyncRef.current.isRecognitionRunning() ||
+        hasUnsyncedStateRef.current ||
+        callElapsedSecondsRef.current > 0;
+
+      if (!isUnloading) {
+        setVoiceInitPhase('stopping');
+      }
+      isActiveRef.current = false;
+      voiceStateRef.current = 'IDLE';
+      statusRef.current = 'idle';
+      voiceSessionSeqRef.current += 1;
+      silenceTrackerRef.current.reset();
+
+      if (secondaryEmotionTimerRef.current !== null) {
+        window.clearTimeout(secondaryEmotionTimerRef.current);
+        secondaryEmotionTimerRef.current = null;
+      }
+
+      if (audioPulseTimerRef.current !== null) {
+        window.clearTimeout(audioPulseTimerRef.current);
+        audioPulseTimerRef.current = null;
+      }
+
+      speechSyncRef.current.stopRecognition();
+      speechSyncRef.current.cancelSynthesis();
+      speakingMessageIdRef.current = null;
+      inFlightVoiceTurnRef.current = false;
+      inFlightTurnCountRef.current = 0;
+      heldTurnSecondsRef.current = 0;
+
+      if (!isUnloading) {
+        setSpeakingMessageId(null);
+        setAudioLevel(0);
+        setVoiceState('IDLE');
+        setStatus('idle');
+        setVoiceInitPhase('idle');
+        applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+      }
+
+      if (!skipServerStop && wasActiveSession) {
+        const hadServerSession = activeServerSessionStartedRef.current;
+        activeServerSessionStartedRef.current = false;
+        void flushBufferedUserState({
+          isUnloading,
+          ...(hadServerSession ? { sessionAction: 'stop' as const } : {}),
+          force: hadServerSession,
+        });
+      }
+    },
+    [applyEmotionState, flushBufferedUserState]
+  );
 
   const syncStatus = useCallback(
     (next: NovaVoiceStatus | ((prev: NovaVoiceStatus) => NovaVoiceStatus)) => {
@@ -653,27 +535,6 @@ export default function App() {
     }
     identityRef.current = getClientIdentity();
 
-    const player = new PcmAudioPlayer({
-      onLevelChange: (lvl) => {
-        if (statusRef.current === 'speaking') {
-          setAudioLevel(lvl);
-        }
-      },
-      onPlaybackStateChange: (playing) => {
-        if (playing) {
-          syncStatus('speaking');
-        } else if (statusRef.current === 'speaking') {
-          if (isActiveRef.current) {
-            syncStatus('listening');
-            applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
-          } else {
-            syncStatus('idle');
-          }
-        }
-      },
-    });
-    playerRef.current = player;
-
     const applyServerStatePayload = (data: Record<string, unknown>) => {
       if (typeof data.kvBound === 'boolean') {
         kvBoundRef.current = data.kvBound;
@@ -711,8 +572,17 @@ export default function App() {
       if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
         setTelegramBotUsername(data.telegramBotUsername);
       }
-      if (Array.isArray(data.history)) setHistory(data.history as HistoryMessage[]);
-      if (Array.isArray(data.memories)) setMemories(data.memories as MemoryFact[]);
+      if (typeof data.lastTopic === 'string' && data.lastTopic) {
+        lastTopicRef.current = data.lastTopic;
+      }
+      if (Array.isArray(data.history)) {
+        historyRef.current = data.history as HistoryMessage[];
+        setHistory(data.history as HistoryMessage[]);
+      }
+      if (Array.isArray(data.memories)) {
+        memoriesRef.current = data.memories as MemoryFact[];
+        setMemories(data.memories as MemoryFact[]);
+      }
       if (Array.isArray(data.payments)) setPayments(data.payments as PaymentHistoryItem[]);
       if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
         setMinuteLedger((data.minuteLedger ?? data.balanceHistory) as MinuteLedgerItem[]);
@@ -801,19 +671,14 @@ export default function App() {
         }
         const sessCt = sessRes.headers.get('content-type') || '';
         if (!sessRes.ok || !sessCt.includes('application/json')) {
-          const hasPublicKey = Boolean(getSafeViteGeminiApiKey());
-          throw new Error(
-            hasPublicKey
-              ? 'Backend /api/session is unavailable on this static host.'
-              : 'Failed to initialize NOVA session.'
-          );
+          throw new Error('Failed to initialize NOVA session.');
         }
         stateData = (await sessRes.json()) as Record<string, unknown>;
       }
 
       applyServerStatePayload(stateData);
 
-      // Push offline local history ONLY if non-empty local cache has messages server lacks (never push balance/1800)
+      // Push offline local history ONLY if non-empty local cache has messages server lacks
       const resolvedUid = identityRef.current.userId;
       const localAfterId = loadLocalUserState(resolvedUid);
       const serverHistLen = Array.isArray(stateData.history) ? stateData.history.length : 0;
@@ -833,6 +698,7 @@ export default function App() {
               tgInitData: identityRef.current.tgInitData,
               tzOffsetMinutes: identityRef.current.tzOffsetMinutes,
               history: localAfterId.history,
+              lastTopic: localAfterId.lastTopic ?? null,
             }),
           });
           if (syncRes.ok) {
@@ -867,10 +733,17 @@ export default function App() {
         );
         balanceRef.current = refreshedLocal;
         setBalance(refreshedLocal);
-        if (cachedLocal.history.length > 0) setHistory(cachedLocal.history);
-        if (cachedLocal.memories.length > 0) setMemories(cachedLocal.memories);
+        if (cachedLocal.history.length > 0) {
+          historyRef.current = cachedLocal.history;
+          setHistory(cachedLocal.history);
+        }
+        if (cachedLocal.memories.length > 0) {
+          memoriesRef.current = cachedLocal.memories;
+          setMemories(cachedLocal.memories);
+        }
         if (cachedLocal.payments.length > 0) setPayments(cachedLocal.payments);
         if (cachedLocal.minuteLedger.length > 0) setMinuteLedger(cachedLocal.minuteLedger);
+        lastTopicRef.current = cachedLocal.lastTopic ?? null;
         setMemoryEnabled(Boolean(cachedLocal.settings.memoryEnabled));
         setSubtitlesEnabled(Boolean(cachedLocal.settings.subtitlesEnabled));
       }
@@ -885,26 +758,36 @@ export default function App() {
         micToastTimerRef.current = null;
       }
       stopAllAudioPipeline({ isUnloading: true });
-      player.dispose();
     };
-  }, [applyEmotionState, stopAllAudioPipeline, syncStatus]);
+  }, [applyEmotionState, stopAllAudioPipeline]);
 
-  // Automatically disconnect microphone and persist remainingSeconds if user refreshes, closes, hides, or reloads page without tapping Stop Mic
+  // Periodic 4-minute buffered D1/KV sync to keep Cloudflare writes minimal
+  useEffect(() => {
+    const syncTimer = window.setInterval(() => {
+      if (!stateHydratedRef.current) return;
+      if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+        void flushBufferedUserState();
+      }
+    }, BUFFER_SYNC_INTERVAL_MS);
+
+    return () => window.clearInterval(syncTimer);
+  }, [flushBufferedUserState]);
+
+  // Automatically disconnect Web Speech recognition and flush buffered state if user refreshes, closes, hides, or reloads
   useEffect(() => {
     const hasOpenMicHardware = () =>
-      isActiveRef.current ||
-      usingFallbackRef.current ||
-      isDirectLiveWsRef.current ||
-      Boolean(wsRef.current) ||
-      Boolean(micStreamRef.current) ||
-      Boolean(mediaRecorderRef.current) ||
-      Boolean(audioCtxRef.current);
+      isActiveRef.current || speechSyncRef.current.isRecognitionRunning();
 
     const flushAndStopMic = (isUnloading: boolean) => {
       if (isUnloading && hasFlushedUnloadRef.current) {
         return;
       }
-      if (hasOpenMicHardware() || activeServerSessionStartedRef.current || callElapsedSecondsRef.current > 0) {
+      if (
+        hasOpenMicHardware() ||
+        activeServerSessionStartedRef.current ||
+        callElapsedSecondsRef.current > 0 ||
+        hasUnsyncedStateRef.current
+      ) {
         stopAllAudioPipeline({ isUnloading });
         return;
       }
@@ -1049,7 +932,16 @@ export default function App() {
           return next;
         });
       }
-      if (Array.isArray(data.history)) setHistory(data.history);
+      if (Array.isArray(data.history)) {
+        const serverHistory = data.history as HistoryMessage[];
+        if (
+          data.didDailyReset ||
+          serverHistory.length >= historyRef.current.length
+        ) {
+          historyRef.current = serverHistory;
+          setHistory(serverHistory);
+        }
+      }
       if (Array.isArray(data.memories)) setMemories(data.memories);
       if (Array.isArray(data.payments)) setPayments(data.payments);
       if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
@@ -1060,23 +952,9 @@ export default function App() {
     }
   }, []);
 
-  const blobToBase64 = (blob: Blob): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const result = String(reader.result || '');
-        const idx = result.indexOf(',');
-        resolve(idx >= 0 ? result.slice(idx + 1) : result);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-
   const runTurnRequest = useCallback(
     async (payload: {
       textInput?: string;
-      audioBase64?: string;
-      audioMimeType?: string;
       elapsedSeconds?: number;
       fromVoiceSession?: boolean;
       awaitPlayback?: boolean;
@@ -1086,7 +964,6 @@ export default function App() {
         secondaryEmotionTimerRef.current = null;
       }
 
-      playerRef.current?.stop();
       speechSyncRef.current.cancelSynthesis();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
@@ -1144,17 +1021,20 @@ export default function App() {
               personalityArchetype: personalityArchetypeRef.current,
               personalityTraits: personalityTraitsRef.current,
               clientHistory: historyRef.current.slice(-HISTORY_CONTEXT_LIMIT),
-              // Keep /api/chat sub-second JSON response; voice playback fetches /api/tts or falls back to speechSynthesis cleanly with 5s timeout
+              lastTopic: lastTopicRef.current,
+              deferPersistence: true,
               generateVoice: false,
               textInput: payload.textInput,
-              audioBase64: payload.audioBase64,
-              audioMimeType: payload.audioMimeType,
               elapsedSeconds: payload.fromVoiceSession ? 0 : payload.elapsedSeconds,
             }),
           });
         } catch {
           refundFailedHeldTurnSeconds();
-          if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
+          if (
+            payload.fromVoiceSession &&
+            isActiveRef.current &&
+            balanceRef.current.totalSecondsRemaining > 0
+          ) {
             dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
@@ -1181,7 +1061,11 @@ export default function App() {
 
         if (!res.ok || data.ok === false) {
           refundFailedHeldTurnSeconds();
-          if (payload.fromVoiceSession && isActiveRef.current && balanceRef.current.totalSecondsRemaining > 0) {
+          if (
+            payload.fromVoiceSession &&
+            isActiveRef.current &&
+            balanceRef.current.totalSecondsRemaining > 0
+          ) {
             dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
@@ -1221,9 +1105,14 @@ export default function App() {
           return next;
         });
       }
+      if (typeof data.lastTopic === 'string') {
+        lastTopicRef.current = data.lastTopic;
+        hasUnsyncedStateRef.current = true;
+      }
       if (Array.isArray(data.history)) {
         historyRef.current = data.history as HistoryMessage[];
         setHistory(data.history as HistoryMessage[]);
+        hasUnsyncedStateRef.current = true;
       }
       if (Array.isArray(data.memories)) {
         memoriesRef.current = data.memories as MemoryFact[];
@@ -1242,6 +1131,7 @@ export default function App() {
         setLockedLanguage(data.lockedLanguage);
         speechSyncRef.current.setLanguage(data.lockedLanguage);
         hasGreetedRef.current = true;
+        hasUnsyncedStateRef.current = true;
       }
       if (data.userMood) setUserMood(data.userMood);
       if (data.adaptedStyle) setAdaptedStyle(data.adaptedStyle);
@@ -1303,76 +1193,28 @@ export default function App() {
       }
 
       const shouldAwaitPlayback = payload.awaitPlayback !== false;
-      const shouldSpeakOutLoud = Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
+      const shouldSpeakOutLoud =
+        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
 
-      if (data.reply && shouldSpeakOutLoud && isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq) {
+      if (
+        data.reply &&
+        shouldSpeakOutLoud &&
+        isActiveRef.current &&
+        voiceSessionSeqRef.current === turnSessionSeq
+      ) {
         dispatchVoiceEvent({ type: 'AI_REPLY_RECEIVED', shouldSpeak: true });
 
-        const playReplyWith5sTimeout = async () => {
-          const replyLang = data.lockedLanguage || data.detectedLanguage;
-          const startedAt = Date.now();
-          let audioToPlay = typeof data.audioBase64 === 'string' ? data.audioBase64 : '';
-
-          if (!audioToPlay) {
-            try {
-              const ttsRes = await fetch('/api/tts', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-                },
-                signal: AbortSignal.timeout(VOICE_TTS_TIMEOUT_MS),
-                body: JSON.stringify({
-                  userId,
-                  telegram_user_id: telegramUserId,
-                  tgInitData,
-                  text: data.reply,
-                  language: replyLang,
-                  emotion: resolvedPrimaryId,
-                }),
-              });
-              if (ttsRes.ok) {
-                const ttsJson = (await ttsRes.json().catch(() => ({}))) as { audioBase64?: string };
-                if (typeof ttsJson.audioBase64 === 'string' && ttsJson.audioBase64) {
-                  audioToPlay = ttsJson.audioBase64;
-                }
-              }
-            } catch {
-              // /api/tts failed or hit 5s timeout -> fall through cleanly
-            }
-          }
-
-          if (!isActiveRef.current || voiceSessionSeqRef.current !== turnSessionSeq) {
-            return;
-          }
-
-          if (audioToPlay && playerRef.current) {
-            try {
-              await playerRef.current.playWavBase64(audioToPlay, {
-                playbackRate: turnProsody.wavPlaybackRate,
+        const replyLang = data.lockedLanguage || data.detectedLanguage || 'en-US';
+        const playbackPromise = (
+          isSpeechSynthesisSupported()
+            ? speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
+                rate: turnProsody.speakingRate,
+                pitch: turnProsody.pitchShift,
+                maxDurationMs: 25000,
                 onProgress: (progress) => onPlaybackProgress(progress),
-              });
-              return;
-            } catch {
-              // AudioContext playback failed -> fall back to browser speechSynthesis
-            }
-          }
-
-          const remainingBudgetMs = VOICE_TTS_TIMEOUT_MS - (Date.now() - startedAt);
-          if (remainingBudgetMs <= 500) {
-            // 5s TTS timeout budget already reached; return immediately to LISTENING
-            return;
-          }
-
-          await speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
-            rate: turnProsody.speakingRate,
-            pitch: turnProsody.pitchShift,
-            maxDurationMs: remainingBudgetMs,
-            onProgress: (progress) => onPlaybackProgress(progress),
-          });
-        };
-
-        const playbackPromise = playReplyWith5sTimeout().finally(() => {
+              })
+            : Promise.resolve()
+        ).finally(() => {
           if (isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq) {
             dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
             applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
@@ -1402,711 +1244,6 @@ export default function App() {
     [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline]
   );
 
-  const setMicTracksEnabled = useCallback((enabled: boolean) => {
-    const stream = micStreamRef.current;
-    if (!stream) return;
-    for (const track of stream.getAudioTracks()) {
-      if (track.readyState === 'live') {
-        track.enabled = enabled;
-      }
-    }
-  }, []);
-
-  // Singleton MediaStream acquisition: calls getUserMedia ONLY ONCE per session while tracks remain live
-  const acquireOrReuseMicStream = useCallback(
-    async (
-      sessionSeq: number
-    ): Promise<{ stream: MediaStream | null; permissionDenied: boolean }> => {
-      if (hasLiveMicStream(micStreamRef.current)) {
-        for (const track of micStreamRef.current.getAudioTracks()) {
-          if (track.readyState === 'live') {
-            track.enabled = true;
-          }
-        }
-        return { stream: micStreamRef.current, permissionDenied: false };
-      }
-
-      if (
-        typeof navigator === 'undefined' ||
-        !navigator.mediaDevices ||
-        typeof navigator.mediaDevices.getUserMedia !== 'function'
-      ) {
-        return { stream: null, permissionDenied: false };
-      }
-
-      let stream: MediaStream;
-      try {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-        } catch (constraintErr) {
-          if (isMicPermissionDeniedError(constraintErr)) {
-            throw constraintErr;
-          }
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        }
-      } catch (err) {
-        return {
-          stream: null,
-          permissionDenied: isMicPermissionDeniedError(err),
-        };
-      }
-
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
-        return { stream: null, permissionDenied: false };
-      }
-
-      const audioTracks = stream.getAudioTracks();
-      if (audioTracks.length === 0) {
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
-        return { stream: null, permissionDenied: false };
-      }
-
-      if (trackEndedCleanupRef.current) {
-        trackEndedCleanupRef.current();
-        trackEndedCleanupRef.current = null;
-      }
-
-      micStreamRef.current = stream;
-      const handleTrackEnded = () => {
-        if (micStreamRef.current !== stream) return;
-        if (!isActiveRef.current) return;
-        stopAllAudioPipeline();
-        syncStatus('idle');
-      };
-      for (const track of audioTracks) {
-        track.addEventListener('ended', handleTrackEnded);
-      }
-      trackEndedCleanupRef.current = () => {
-        for (const track of audioTracks) {
-          track.removeEventListener('ended', handleTrackEnded);
-        }
-      };
-
-      return { stream, permissionDenied: false };
-    },
-    [stopAllAudioPipeline, syncStatus]
-  );
-
-  const persistDirectLiveTurn = useCallback(
-    async (userText: string, assistantText: string, emotionOverride?: string) => {
-      const cleanUser = sanitizeUserMessage(userText);
-      const cleanAssistant = assistantText.trim().slice(0, 4000);
-      if (!cleanUser.valid && !cleanAssistant) return;
-
-      const nowTurn = Date.now();
-      let activeLang = lockedLanguageRef.current;
-
-      if (cleanUser.valid) {
-        lastLiveUserTranscriptRef.current = cleanUser.cleanText;
-        const heuristic = inferDominantLanguageWithConfidence(cleanUser.cleanText);
-        const resolvedLang = resolveNextConversationLanguage({
-          currentLanguage: activeLang,
-          userText: cleanUser.cleanText,
-          modelDetectedLanguage: heuristic.language,
-        });
-        if (activeLang && resolvedLang.shouldIgnoreForeignSpeech && !cleanAssistant) {
-          return;
-        }
-        if (resolvedLang.language && resolvedLang.didSwitch) {
-          activeLang = resolvedLang.language;
-          lockedLanguageRef.current = activeLang;
-          setLockedLanguage(activeLang);
-          speechSyncRef.current.setLanguage(activeLang);
-          hasGreetedRef.current = true;
-          if (
-            isDirectLiveWsRef.current &&
-            wsRef.current &&
-            wsRef.current.readyState === WebSocket.OPEN
-          ) {
-            try {
-              wsRef.current.send(
-                JSON.stringify({
-                  clientContent: {
-                    turns: [
-                      {
-                        role: 'user',
-                        parts: [
-                          {
-                            text: `[SYSTEM LANGUAGE LOCK: The active conversation language is strictly ${activeLang}. Always respond natively in ${activeLang}. Ignore any background or other-language speech unless the user explicitly commands changing languages.]`,
-                          },
-                        ],
-                      },
-                    ],
-                    turnComplete: false,
-                  },
-                })
-              );
-            } catch {
-              // ignore silent context sync failures
-            }
-          }
-        }
-        if (memoryEnabledRef.current) {
-          const lastAssistantMsg =
-            [...historyRef.current].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-          const extractedFacts = [
-            extractUserNameFact(cleanUser.cleanText, lastAssistantMsg),
-            extractExplicitRememberFact(cleanUser.cleanText),
-          ].filter((f): f is string => Boolean(f));
-          if (extractedFacts.length > 0) {
-            setMemories((prev) => {
-              const existingLower = new Set(prev.map((m) => m.fact.trim().toLowerCase()));
-              const additions: MemoryFact[] = [];
-              extractedFacts.forEach((fact, idx) => {
-                if (!existingLower.has(fact.toLowerCase())) {
-                  existingLower.add(fact.toLowerCase());
-                  additions.push({ id: nowTurn + 10 + idx, fact, createdAt: nowTurn });
-                }
-              });
-              if (additions.length === 0) return prev;
-              const next = [...additions, ...prev].slice(0, 100);
-              memoriesRef.current = next;
-              return next;
-            });
-          }
-        }
-      }
-
-      const appended: HistoryMessage[] = [];
-      if (cleanUser.valid) {
-        appended.push({
-          id: nowTurn,
-          role: 'user',
-          content: cleanUser.cleanText,
-          language: activeLang,
-          emotion: inferEmotionFromText(cleanUser.cleanText, 'user').id,
-          createdAt: nowTurn,
-        });
-      }
-      if (cleanAssistant) {
-        const resolvedEmotion = emotionOverride
-          ? getEmotionSpec(emotionOverride).id
-          : inferEmotionFromText(cleanAssistant, 'assistant').id;
-        appended.push({
-          id: nowTurn + 1,
-          role: 'assistant',
-          content: cleanAssistant,
-          language: activeLang,
-          emotion: resolvedEmotion,
-          createdAt: nowTurn + 1,
-        });
-      }
-
-      if (appended.length > 0) {
-        setHistory((prev) => {
-          const next = [...prev, ...appended].slice(-500);
-          historyRef.current = next;
-          return next;
-        });
-      }
-    },
-    []
-  );
-
-  // Continuous single-stream MediaRecorder + VAD fallback loop (uses already-open micStreamRef; zero SpeechRecognition)
-  const startFallbackVoiceLoop = useCallback(
-    async (initialStream: MediaStream | null, sessionSeq: number) => {
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-      isDirectLiveWsRef.current = false;
-      usingFallbackRef.current = true;
-      setVoiceInitPhase('fallback_active');
-      dispatchVoiceEvent({
-        type: 'START_SESSION',
-        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
-      });
-
-      const stream = hasLiveMicStream(initialStream)
-        ? initialStream
-        : hasLiveMicStream(micStreamRef.current)
-          ? micStreamRef.current
-          : null;
-      if (!stream) {
-        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-        return;
-      }
-      setMicTracksEnabled(true);
-
-      if (!hasGreetedRef.current && Boolean(lockedLanguageRef.current)) {
-        applyEmotionState('warmwelcome');
-        hasGreetedRef.current = true;
-        try {
-          await runTurnRequest({ fromVoiceSession: true });
-        } catch {
-          // Keep microphone listening continuously even if initial greeting request fails
-        }
-      } else {
-        applyEmotionState('activelistening');
-      }
-
-      if (
-        !isActiveRef.current ||
-        voiceSessionSeqRef.current !== sessionSeq ||
-        balanceRef.current.totalSecondsRemaining <= 0
-      ) {
-        return;
-      }
-      syncStatus('listening');
-      silenceTrackerRef.current.onVoiceActivity();
-      setMicTracksEnabled(true);
-
-      let ctx: AudioContext;
-      try {
-        ctx =
-          audioCtxRef.current && audioCtxRef.current.state !== 'closed'
-            ? audioCtxRef.current
-            : createAudioContext();
-        audioCtxRef.current = ctx;
-        if (ctx.state === 'suspended') {
-          try {
-            await ctx.resume();
-          } catch {
-            // ignore resume errors
-          }
-        }
-      } catch {
-        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-        return;
-      }
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-
-      releaseAudioNodes();
-
-      let source: MediaStreamAudioSourceNode;
-      let analyser: AnalyserNode;
-      let zeroGain: GainNode;
-      try {
-        source = ctx.createMediaStreamSource(stream);
-        analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;
-        zeroGain = ctx.createGain();
-        zeroGain.gain.value = 0;
-
-        source.connect(analyser);
-        analyser.connect(zeroGain);
-        zeroGain.connect(ctx.destination);
-      } catch {
-        stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-        return;
-      }
-
-      mediaSourceRef.current = source;
-      analyserRef.current = analyser;
-      zeroGainRef.current = zeroGain;
-      setAudioNodesStatus(
-        formatConnectedAudioNodes({
-          source,
-          analyser,
-          processor: null,
-          zeroGain,
-        })
-      );
-
-      const dataArr = new Float32Array(analyser.fftSize);
-
-      const startPcmWavFallbackLoop = () => {
-        if (
-          !isActiveRef.current ||
-          voiceSessionSeqRef.current !== sessionSeq ||
-          balanceRef.current.totalSecondsRemaining <= 0
-        ) {
-          return;
-        }
-        try {
-          const processor = ctx.createScriptProcessor(4096, 1, 1);
-          processorRef.current = processor;
-          analyser.connect(processor);
-          processor.connect(zeroGain);
-          setAudioNodesStatus(
-            formatConnectedAudioNodes({
-              source,
-              analyser,
-              processor,
-              zeroGain,
-            })
-          );
-
-          const preRollFrames: Float32Array[] = [];
-          let capturedFrames: Float32Array[] = [];
-          let isRecordingSpeech = false;
-          let speechStartedAt = 0;
-          let silenceStartedAt = 0;
-
-          const submitCapturedSpeech = async (frames: Float32Array[]) => {
-            if (
-              frames.length === 0 ||
-              inFlightFallbackTurnRef.current ||
-              !isActiveRef.current ||
-              voiceSessionSeqRef.current !== sessionSeq
-            ) {
-              return;
-            }
-            const totalSamples = frames.reduce((acc, f) => acc + f.length, 0);
-            if (totalSamples < Math.floor((ctx.sampleRate || 16000) * 0.25)) {
-              if (statusRef.current === 'thinking') {
-                syncStatus('listening');
-              }
-              return;
-            }
-            const merged = new Float32Array(totalSamples);
-            let offset = 0;
-            for (const f of frames) {
-              merged.set(f, offset);
-              offset += f.length;
-            }
-            const pcm16k = downsampleTo16k(merged, ctx.sampleRate || 16000);
-            const wavBase64 = encodePcm16ToWavBase64(pcm16k, 16000);
-
-            syncStatus('thinking');
-            inFlightFallbackTurnRef.current = true;
-            setMicTracksEnabled(false);
-            try {
-              await runTurnRequest({
-                audioBase64: wavBase64,
-                audioMimeType: 'audio/wav',
-                fromVoiceSession: true,
-              });
-            } catch {
-              // Keep microphone listening cleanly even if a turn fails
-            } finally {
-              inFlightFallbackTurnRef.current = false;
-              if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-                setMicTracksEnabled(true);
-              }
-            }
-            if (
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === sessionSeq &&
-              balanceRef.current.totalSecondsRemaining > 0
-            ) {
-              silenceTrackerRef.current.onVoiceActivity();
-              syncStatus('listening');
-            }
-          };
-
-          processor.onaudioprocess = (event) => {
-            if (
-              !isActiveRef.current ||
-              voiceSessionSeqRef.current !== sessionSeq ||
-              balanceRef.current.totalSecondsRemaining <= 0
-            ) {
-              return;
-            }
-            if (ctx.state === 'suspended') {
-              void ctx.resume().catch(() => {});
-            }
-            if (statusRef.current !== 'listening' || inFlightFallbackTurnRef.current) {
-              isRecordingSpeech = false;
-              silenceStartedAt = 0;
-              capturedFrames = [];
-              preRollFrames.length = 0;
-              return;
-            }
-
-            const raw = event.inputBuffer.getChannelData(0);
-            const frameCopy = new Float32Array(raw);
-            const rms = computeRmsLevel(frameCopy);
-            setAudioLevel(rms);
-
-            const now = Date.now();
-            const silenceEval = silenceTrackerRef.current.evaluateSample({
-              status: statusRef.current,
-              rms,
-              nowMs: now,
-              timeoutMs: SILENCE_AUTO_STOP_MS,
-            });
-            if (silenceEval.shouldStop) {
-              capturedFrames = [];
-              stopAllAudioPipeline();
-              return;
-            }
-
-            if (rms > 0.015) {
-              if (!isRecordingSpeech) {
-                isRecordingSpeech = true;
-                speechStartedAt = now;
-                capturedFrames = [...preRollFrames, frameCopy];
-                preRollFrames.length = 0;
-              } else {
-                capturedFrames.push(frameCopy);
-              }
-              silenceStartedAt = 0;
-              if (now - speechStartedAt > 14000) {
-                const batch = capturedFrames;
-                capturedFrames = [];
-                isRecordingSpeech = false;
-                silenceStartedAt = 0;
-                void submitCapturedSpeech(batch);
-              }
-            } else if (isRecordingSpeech) {
-              capturedFrames.push(frameCopy);
-              if (silenceStartedAt === 0) {
-                silenceStartedAt = now;
-              } else if (now - silenceStartedAt > 850) {
-                const batch = capturedFrames;
-                capturedFrames = [];
-                isRecordingSpeech = false;
-                silenceStartedAt = 0;
-                void submitCapturedSpeech(batch);
-              }
-            } else {
-              preRollFrames.push(frameCopy);
-              if (preRollFrames.length > 2) {
-                preRollFrames.shift();
-              }
-            }
-          };
-        } catch {
-          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-        }
-      };
-
-      const startMediaRecorderLoop = () => {
-        if (
-          !isActiveRef.current ||
-          voiceSessionSeqRef.current !== sessionSeq ||
-          balanceRef.current.totalSecondsRemaining <= 0
-        ) {
-          return;
-        }
-        if (typeof MediaRecorder === 'undefined') {
-          startPcmWavFallbackLoop();
-          return;
-        }
-
-        const preferredMimeType =
-          MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-            ? 'audio/webm;codecs=opus'
-            : MediaRecorder.isTypeSupported('audio/mp4')
-              ? 'audio/mp4'
-              : MediaRecorder.isTypeSupported('audio/webm')
-                ? 'audio/webm'
-                : '';
-
-        let isRecordingSpeech = false;
-        let speechStartedAt = 0;
-        let silenceStartedAt = 0;
-
-        const recordNextUtterance = () => {
-          if (
-            !isActiveRef.current ||
-            voiceSessionSeqRef.current !== sessionSeq ||
-            balanceRef.current.totalSecondsRemaining <= 0 ||
-            !hasLiveMicStream(stream)
-          ) {
-            return;
-          }
-          setMicTracksEnabled(true);
-          let recorder: MediaRecorder;
-          try {
-            recorder = preferredMimeType
-              ? new MediaRecorder(stream, { mimeType: preferredMimeType })
-              : new MediaRecorder(stream);
-          } catch {
-            try {
-              recorder = new MediaRecorder(stream);
-            } catch {
-              startPcmWavFallbackLoop();
-              return;
-            }
-          }
-          const effectiveMimeType = (recorder.mimeType || preferredMimeType || 'audio/webm').split(
-            ';'
-          )[0];
-
-          mediaRecorderRef.current = recorder;
-          fallbackChunksRef.current = [];
-          isRecordingSpeech = false;
-          speechStartedAt = 0;
-          silenceStartedAt = 0;
-          let discardSilentRoll = false;
-          let listeningStartedAt = Date.now();
-
-          recorder.ondataavailable = (ev) => {
-            if (ev.data.size > 0) fallbackChunksRef.current.push(ev.data);
-          };
-
-          recorder.onstop = async () => {
-            if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) {
-              fallbackChunksRef.current = [];
-              return;
-            }
-            if (fallbackChunksRef.current.length === 0) {
-              fallbackTimerRef.current = window.setTimeout(() => {
-                fallbackTimerRef.current = null;
-                recordNextUtterance();
-              }, 160);
-              return;
-            }
-            if (discardSilentRoll) {
-              fallbackChunksRef.current = [];
-              recordNextUtterance();
-              return;
-            }
-            const resolvedMimeType = (recorder.mimeType || effectiveMimeType || 'audio/webm').split(
-              ';'
-            )[0];
-            const blob = new Blob(fallbackChunksRef.current, { type: resolvedMimeType });
-            fallbackChunksRef.current = [];
-            if (blob.size < 900 || inFlightFallbackTurnRef.current) {
-              if (statusRef.current === 'thinking') {
-                syncStatus('listening');
-              }
-              recordNextUtterance();
-              return;
-            }
-            syncStatus('thinking');
-            inFlightFallbackTurnRef.current = true;
-            // Mute capture track while AI thinks/speaks WITHOUT closing or recreating MediaStream
-            setMicTracksEnabled(false);
-            try {
-              const b64 = await blobToBase64(blob);
-              await runTurnRequest({
-                audioBase64: b64,
-                audioMimeType: resolvedMimeType,
-                fromVoiceSession: true,
-              });
-            } catch {
-              // Never stop microphone on transient AI/request failures; continue continuous dialogue
-            } finally {
-              inFlightFallbackTurnRef.current = false;
-              if (isActiveRef.current && voiceSessionSeqRef.current === sessionSeq) {
-                setMicTracksEnabled(true);
-              }
-            }
-            if (
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === sessionSeq &&
-              balanceRef.current.totalSecondsRemaining > 0
-            ) {
-              silenceTrackerRef.current.onVoiceActivity();
-              syncStatus('listening');
-              recordNextUtterance();
-            }
-          };
-
-          recorder.onerror = () => {
-            if (!isActiveRef.current || voiceSessionSeqRef.current !== sessionSeq) return;
-            fallbackChunksRef.current = [];
-            if (fallbackTimerRef.current !== null) {
-              window.clearTimeout(fallbackTimerRef.current);
-              fallbackTimerRef.current = null;
-            }
-            fallbackTimerRef.current = window.setTimeout(() => {
-              fallbackTimerRef.current = null;
-              recordNextUtterance();
-            }, 250);
-          };
-
-          try {
-            recorder.start(250);
-          } catch {
-            try {
-              recorder.start();
-            } catch {
-              startPcmWavFallbackLoop();
-              return;
-            }
-          }
-
-          const pollVad = () => {
-            if (
-              !isActiveRef.current ||
-              voiceSessionSeqRef.current !== sessionSeq ||
-              recorder.state !== 'recording'
-            ) {
-              return;
-            }
-
-            if (ctx.state === 'suspended') {
-              void ctx.resume().catch(() => {});
-            }
-
-            // Pause capture evaluation while NOVA is thinking or speaking
-            if (statusRef.current !== 'listening') {
-              isRecordingSpeech = false;
-              silenceStartedAt = 0;
-              listeningStartedAt = Date.now();
-              fallbackTimerRef.current = window.setTimeout(pollVad, 120);
-              return;
-            }
-
-            analyser.getFloatTimeDomainData(dataArr);
-            const rms = computeRmsLevel(dataArr);
-            setAudioLevel(rms);
-
-            const now = Date.now();
-            const silenceEval = silenceTrackerRef.current.evaluateSample({
-              status: statusRef.current,
-              rms,
-              nowMs: now,
-              timeoutMs: SILENCE_AUTO_STOP_MS,
-            });
-            if (silenceEval.shouldStop) {
-              discardSilentRoll = true;
-              stopAllAudioPipeline();
-              return;
-            }
-
-            if (rms > 0.015) {
-              if (!isRecordingSpeech) {
-                isRecordingSpeech = true;
-                speechStartedAt = now;
-              }
-              silenceStartedAt = 0;
-              if (now - speechStartedAt > 14000) {
-                isRecordingSpeech = false;
-                silenceStartedAt = 0;
-                recorder.stop();
-                return;
-              }
-            } else if (isRecordingSpeech) {
-              if (silenceStartedAt === 0) {
-                silenceStartedAt = now;
-              } else if (now - silenceStartedAt > 850) {
-                isRecordingSpeech = false;
-                silenceStartedAt = 0;
-                syncStatus('thinking');
-                recorder.stop();
-                return;
-              }
-            } else if (now - listeningStartedAt > 12000) {
-              discardSilentRoll = true;
-              recorder.stop();
-              return;
-            }
-            fallbackTimerRef.current = window.setTimeout(pollVad, 120);
-          };
-
-          pollVad();
-        };
-
-        recordNextUtterance();
-      };
-
-      startMediaRecorderLoop();
-    },
-    [
-      applyEmotionState,
-      dispatchVoiceEvent,
-      releaseAudioNodes,
-      runTurnRequest,
-      setMicTracksEnabled,
-      stopAllAudioPipeline,
-      syncStatus,
-    ]
-  );
-
   const startVoiceConversation = useCallback(async () => {
     dismissMicToast();
     if (!canActivateMicrophone(balanceRef.current)) {
@@ -2117,186 +1254,162 @@ export default function App() {
       return;
     }
 
-    const hasGetUserMedia =
-      typeof navigator !== 'undefined' &&
-      Boolean(navigator.mediaDevices) &&
-      typeof navigator.mediaDevices.getUserMedia === 'function';
-
-    if (!hasGetUserMedia && !hasLiveMicStream(micStreamRef.current)) {
+    if (!isSpeechRecognitionSupported()) {
       stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
+      showMicPermissionToast(
+        'Voice recognition is not supported in this browser — type in Chat below.'
+      );
       return;
     }
-
-    // Tear down any lingering WS / AudioNodes / MediaRecorder WITHOUT closing live micStreamRef
-    if (liveReadyTimeoutRef.current !== null) {
-      window.clearTimeout(liveReadyTimeoutRef.current);
-      liveReadyTimeoutRef.current = null;
-    }
-    if (fallbackTimerRef.current !== null) {
-      window.clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
-      }
-    }
-    mediaRecorderRef.current = null;
-    fallbackChunksRef.current = [];
-    if (wsRef.current) {
-      const staleWs = wsRef.current;
-      wsRef.current = null;
-      staleWs.onopen = null;
-      staleWs.onmessage = null;
-      staleWs.onerror = null;
-      staleWs.onclose = null;
-      try {
-        staleWs.close();
-      } catch {
-        // ignore
-      }
-    }
-    releaseAudioNodes();
 
     const mySeq = ++voiceSessionSeqRef.current;
     hasFlushedUnloadRef.current = false;
     callElapsedSecondsRef.current = 0;
     activeServerSessionStartedRef.current = false;
+    inFlightVoiceTurnRef.current = false;
     isActiveRef.current = true;
-    usingFallbackRef.current = false;
-    isDirectLiveWsRef.current = false;
-    foreignTurnBlockedRef.current = false;
-    directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-    lastLiveUserTranscriptRef.current = '';
     silenceTrackerRef.current.reset();
-    syncStatus('connecting');
-    setVoiceInitPhase('requesting_mic');
+    silenceTrackerRef.current.onVoiceActivity();
+    setVoiceInitPhase('streaming');
+    syncStatus('listening');
     applyEmotionState('warmwelcome');
 
-    // Unlock audio contexts synchronously within user gesture tap (does NOT prompt mic)
-    playerRef.current?.unlock();
-    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+    // Warm speechSynthesis voices synchronously on user tap
+    if (isSpeechSynthesisSupported()) {
       try {
-        audioCtxRef.current = createAudioContext();
+        window.speechSynthesis.getVoices();
       } catch {
-        audioCtxRef.current = null;
-      }
-    }
-    if (audioCtxRef.current) {
-      try {
-        if (audioCtxRef.current.state !== 'running') {
-          void audioCtxRef.current.resume();
-        }
-        const silentBuf = audioCtxRef.current.createBuffer(
-          1,
-          1,
-          audioCtxRef.current.sampleRate || 16000
-        );
-        const silentSrc = audioCtxRef.current.createBufferSource();
-        silentSrc.buffer = silentBuf;
-        silentSrc.connect(audioCtxRef.current.destination);
-        silentSrc.start(0);
-      } catch {
-        // ignore audio unlock edge cases
+        // ignore synthesis warmup errors
       }
     }
 
-    // Acquire singleton MediaStream ONCE per session (or reuse live micStreamRef)
-    const micResult = await acquireOrReuseMicStream(mySeq);
-    if (!micResult.stream) {
-      if (voiceSessionSeqRef.current === mySeq) {
-        stopAllAudioPipeline({ skipServerStop: true });
-        if (micResult.permissionDenied) {
+    const pulseAudioActivity = () => {
+      silenceTrackerRef.current.onVoiceActivity();
+      setAudioLevel(0.62);
+      if (audioPulseTimerRef.current !== null) {
+        window.clearTimeout(audioPulseTimerRef.current);
+      }
+      audioPulseTimerRef.current = window.setTimeout(() => {
+        audioPulseTimerRef.current = null;
+        if (statusRef.current === 'listening') {
+          setAudioLevel(0);
+        }
+      }, 420);
+    };
+
+    const startedRecognition = speechSyncRef.current.startRecognition({
+      lang: lockedLanguageRef.current || '',
+      onAudioActivity: pulseAudioActivity,
+      onInterimTranscript: (interim) => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (subtitlesEnabledRef.current && !inFlightVoiceTurnRef.current) {
+          setSubtitleText(interim);
+        }
+      },
+      onFinalTranscript: (rawTranscript) => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (inFlightVoiceTurnRef.current) return;
+        const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
+        if (!valid) return;
+
+        if (lockedLanguageRef.current) {
+          const langCheck = resolveNextConversationLanguage({
+            currentLanguage: lockedLanguageRef.current,
+            userText: cleanText,
+          });
+          if (langCheck.shouldIgnoreForeignSpeech) {
+            return;
+          }
+        }
+
+        speechSyncRef.current.pauseRecognition();
+        inFlightVoiceTurnRef.current = true;
+        setAudioLevel(0);
+        syncStatus('thinking');
+
+        void (async () => {
+          try {
+            if (
+              !identityRef.current.sessionToken &&
+              !identityRef.current.tgInitData &&
+              sessionReadyPromiseRef.current
+            ) {
+              await sessionReadyPromiseRef.current;
+            }
+            if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+            await runTurnRequest({
+              textInput: cleanText,
+              fromVoiceSession: true,
+              awaitPlayback: true,
+            });
+          } catch {
+            // Keep voice session listening seamlessly even after transient errors
+          } finally {
+            inFlightVoiceTurnRef.current = false;
+            if (
+              isActiveRef.current &&
+              voiceSessionSeqRef.current === mySeq &&
+              balanceRef.current.totalSecondsRemaining > 0
+            ) {
+              silenceTrackerRef.current.onVoiceActivity();
+              syncStatus('listening');
+              applyEmotionState('activelistening');
+              speechSyncRef.current.resumeRecognition(lockedLanguageRef.current);
+            }
+          }
+        })();
+      },
+      onError: (code) => {
+        if (voiceSessionSeqRef.current !== mySeq) return;
+        if (code === 'not-allowed') {
+          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
           showMicPermissionToast(
-            'Microphone access denied. Tap ⋮ at the top right to allow microphone access, then try again.'
+            'Microphone access denied. Allow microphone permission in your browser settings and try again.'
+          );
+          return;
+        }
+        if (code === 'audio-capture') {
+          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
+          showMicPermissionToast(
+            'No microphone detected. You can continue chatting in Chat below.'
+          );
+          return;
+        }
+        if (code === 'unsupported') {
+          stopAllAudioPipeline({ skipServerStop: true });
+          showMicPermissionToast(
+            'Voice recognition is not supported in this browser — type in Chat below.'
+          );
+          return;
+        }
+        if (code === 'network') {
+          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
+          showMicPermissionToast(
+            'Voice recognition connection interrupted. Tap Mic to try again or use Chat.'
           );
         }
-      }
+      },
+    });
+
+    if (!startedRecognition) {
       return;
     }
-    const stream = micResult.stream;
 
-    // Immediately enter active call & tick countdown timer once mic access is granted
-    silenceTrackerRef.current.onVoiceActivity();
-    syncStatus('listening');
-
-    // Ensure initial /api/session handshake completed if user tapped Mic immediately on load
-    if (!identityRef.current.sessionToken && !identityRef.current.tgInitData && sessionReadyPromiseRef.current) {
-      setVoiceInitPhase('authenticating');
+    if (
+      !identityRef.current.sessionToken &&
+      !identityRef.current.tgInitData &&
+      sessionReadyPromiseRef.current
+    ) {
       await sessionReadyPromiseRef.current;
       if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
         return;
       }
     }
 
-    setVoiceInitPhase('connecting_ws');
     const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
       identityRef.current;
-
-    type LiveTokenPayload = {
-      ok?: boolean;
-      code?: string;
-      fallbackRequired?: boolean;
-      token?: string;
-      wsUrl?: string;
-      wsFallbackUrl?: string;
-      model?: string;
-      voiceName?: string;
-      thinkingLevel?: string;
-      systemInstruction?: string;
-      lockedLanguage?: string | null;
-      emotion?: { id: string };
-      personalityArchetype?: string;
-      personalityTraits?: PersonalityTraits;
-      adaptedStyle?: string;
-      balance?: BalanceState;
-      activeSessionStartTimestamp?: number | null;
-    };
-
-    let tokenData: LiveTokenPayload | null = null;
-    let liveTokenHttpOk = false;
-
-    try {
-      const tokenRes = await fetch('/api/live-token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        signal: AbortSignal.timeout(5000),
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          tzOffsetMinutes,
-          startSession: true,
-          hintLanguage: lockedLanguageRef.current || undefined,
-        }),
-      });
-      if (tokenRes.status === 402) {
-        const errBody = (await tokenRes.json().catch(() => ({}))) as { balance?: BalanceState };
-        if (errBody?.balance) setBalance(errBody.balance);
-        stopAllAudioPipeline();
-        setAutoCheckoutPackageId(null);
-        setStarsModalOpen(true);
-        return;
-      }
-      if (tokenRes.ok) {
-        liveTokenHttpOk = true;
-        tokenData = (await tokenRes.json().catch(() => null)) as LiveTokenPayload | null;
-        if (tokenData) {
-          activeServerSessionStartedRef.current = true;
-        }
-      }
-    } catch {
-      tokenData = null;
-    }
-
-    // If /api/live-token failed at network/HTTP level before Write #1 ran, record Write #1 via /api/user-state { sessionAction: 'start' }
-    if (!liveTokenHttpOk && isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
+    if (sessionToken || tgInitData || telegramUserId) {
       try {
         const startRes = await fetch('/api/user-state', {
           method: 'POST',
@@ -2316,7 +1429,7 @@ export default function App() {
         if (startRes.status === 402) {
           const errBody = (await startRes.json().catch(() => ({}))) as { balance?: BalanceState };
           if (errBody?.balance) setBalance(errBody.balance);
-          stopAllAudioPipeline();
+          stopAllAudioPipeline({ skipServerStop: true });
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);
           return;
@@ -2338,598 +1451,11 @@ export default function App() {
         // Proceed cleanly even offline; local timer still runs
       }
     }
-
-    if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
-      if (activeServerSessionStartedRef.current) {
-        activeServerSessionStartedRef.current = false;
-        dispatchUserStateFlush({
-          payload: {
-            userId,
-            telegramUserId,
-            tgInitData,
-            sessionToken,
-            tzOffsetMinutes,
-            remainingSeconds: balanceRef.current.totalSecondsRemaining,
-            elapsedSeconds: 0,
-            sessionAction: 'stop',
-            history: historyRef.current,
-          },
-          preferBeacon: false,
-        });
-      }
-      return;
-    }
-
-    if (
-      !tokenData ||
-      !tokenData.ok ||
-      !tokenData.token ||
-      !tokenData.wsUrl ||
-      tokenData.fallbackRequired
-    ) {
-      if (tokenData?.balance) {
-        const serverBal = tokenData.balance;
-        setBalance((prev) => {
-          const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
-          balanceRef.current = next;
-          return next;
-        });
-      }
-      void startFallbackVoiceLoop(stream, mySeq);
-      return;
-    }
-
-    if (tokenData.balance) {
-      const serverBal = tokenData.balance;
-      setBalance((prev) => {
-        const next = mergeMonotonicOrCreditedBalance(prev, serverBal);
-        balanceRef.current = next;
-        return next;
-      });
-    }
-    if (tokenData.emotion?.id) applyEmotionState(tokenData.emotion.id);
-    if (tokenData.lockedLanguage) {
-      lockedLanguageRef.current = tokenData.lockedLanguage;
-      setLockedLanguage(tokenData.lockedLanguage);
-      speechSyncRef.current.setLanguage(tokenData.lockedLanguage);
-      hasGreetedRef.current = true;
-    }
-    if (tokenData.personalityArchetype) {
-      const normalized = normalizePersonalityArchetype(tokenData.personalityArchetype);
-      personalityArchetypeRef.current = normalized;
-      setPersonalityArchetype(normalized);
-    }
-    if (tokenData.personalityTraits) {
-      setPersonalityTraits(tokenData.personalityTraits);
-    }
-    if (tokenData.adaptedStyle) {
-      setAdaptedStyle(tokenData.adaptedStyle);
-    }
-
-    let fellBack = false;
-
-    const triggerFallback = () => {
-      if (liveReadyTimeoutRef.current !== null) {
-        window.clearTimeout(liveReadyTimeoutRef.current);
-        liveReadyTimeoutRef.current = null;
-      }
-      if (fellBack || !isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
-        return;
-      }
-      fellBack = true;
-      isDirectLiveWsRef.current = false;
-      const pending = directLiveTranscriptRef.current;
-      directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-      if (pending.userText.trim() || pending.assistantText.trim()) {
-        void persistDirectLiveTurn(pending.userText, pending.assistantText);
-      }
-      if (wsRef.current) {
-        const oldWs = wsRef.current;
-        wsRef.current = null;
-        oldWs.onopen = null;
-        oldWs.onmessage = null;
-        oldWs.onerror = null;
-        oldWs.onclose = null;
-        try {
-          oldWs.close();
-        } catch {
-          // ignore
-        }
-      }
-      releaseAudioNodes();
-      void startFallbackVoiceLoop(stream, mySeq);
-    };
-
-    const startMicPcmStreaming = async (ws: WebSocket) => {
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-      setVoiceInitPhase('starting_audio_nodes');
-      const inputCtx =
-        audioCtxRef.current && audioCtxRef.current.state !== 'closed'
-          ? audioCtxRef.current
-          : createAudioContext();
-      audioCtxRef.current = inputCtx;
-      if (inputCtx.state !== 'running') {
-        try {
-          await inputCtx.resume();
-        } catch {
-          // ignore resume failure
-        }
-      }
-      inputCtx.onstatechange = () => {
-        if (
-          isActiveRef.current &&
-          voiceSessionSeqRef.current === mySeq &&
-          inputCtx.state !== 'running' &&
-          inputCtx.state !== 'closed'
-        ) {
-          void inputCtx.resume().catch(() => {});
-        }
-      };
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-
-      releaseAudioNodes();
-
-      const source = inputCtx.createMediaStreamSource(stream);
-      const analyser = inputCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-      const zeroGain = inputCtx.createGain();
-      zeroGain.gain.value = 0;
-
-      mediaSourceRef.current = source;
-      analyserRef.current = analyser;
-      processorRef.current = processor;
-      zeroGainRef.current = zeroGain;
-
-      source.connect(analyser);
-      analyser.connect(processor);
-      processor.connect(zeroGain);
-      zeroGain.connect(inputCtx.destination);
-
-      setAudioNodesStatus(
-        formatConnectedAudioNodes({
-          source,
-          analyser,
-          processor,
-          zeroGain,
-        })
-      );
-
-      const startedAt = Date.now();
-      let processedFrameCount = 0;
-
-      processor.onaudioprocess = (event) => {
-        if (
-          !isActiveRef.current ||
-          voiceSessionSeqRef.current !== mySeq ||
-          ws.readyState !== WebSocket.OPEN
-        ) {
-          return;
-        }
-        processedFrameCount += 1;
-        if (processedFrameCount === 1) {
-          setVoiceInitPhase('streaming');
-          syncStatus((prev) => (prev === 'connecting' ? 'listening' : prev));
-        }
-        const raw = event.inputBuffer.getChannelData(0);
-        const rms = computeRmsLevel(raw);
-        if (statusRef.current === 'listening') {
-          setAudioLevel(rms);
-          const silenceEval = silenceTrackerRef.current.evaluateSample({
-            status: statusRef.current,
-            rms,
-            nowMs: Date.now(),
-            timeoutMs: SILENCE_AUTO_STOP_MS,
-          });
-          if (silenceEval.shouldStop) {
-            stopAllAudioPipeline();
-            return;
-          }
-        } else {
-          silenceTrackerRef.current.reset();
-        }
-        if (ws.bufferedAmount > 512 * 1024) return;
-        const pcm16k = downsampleTo16k(raw, inputCtx.sampleRate);
-        if (pcm16k.length === 0) return;
-        const base64 = float32ToPcm16Base64(pcm16k);
-        ws.send(
-          JSON.stringify({
-            realtimeInput: {
-              audio: {
-                mimeType: 'audio/pcm;rate=16000',
-                data: base64,
-              },
-            },
-          })
-        );
-      };
-
-      audioWatchdogTimerRef.current = window.setTimeout(() => {
-        audioWatchdogTimerRef.current = null;
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-        const health = evaluateAudioGraphHealth({
-          contextState: inputCtx.state,
-          nodes: {
-            source: mediaSourceRef.current,
-            analyser: analyserRef.current,
-            processor: processorRef.current,
-            zeroGain: zeroGainRef.current,
-          },
-          requireProcessor: true,
-          elapsedSinceStartMs: Date.now() - startedAt,
-          frameCount: processedFrameCount,
-          stallTimeoutMs: 3200,
-        });
-        if (!health.ok) {
-          triggerFallback();
-        } else {
-          setVoiceInitPhase('streaming');
-          syncStatus((prev) => (prev === 'connecting' ? 'listening' : prev));
-        }
-      }, 3400);
-    };
-
-    const connectDirectGeminiLive = (targetWsUrl: string, canRetryFallbackUrl: boolean) => {
-      if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq || fellBack) return;
-      isDirectLiveWsRef.current = true;
-      let setupCompleted = false;
-      let messageQueue: Promise<void> = Promise.resolve();
-
-      const ws = new WebSocket(targetWsUrl);
-      wsRef.current = ws;
-
-      if (liveReadyTimeoutRef.current !== null) {
-        window.clearTimeout(liveReadyTimeoutRef.current);
-      }
-      liveReadyTimeoutRef.current = window.setTimeout(() => {
-        liveReadyTimeoutRef.current = null;
-        if (
-          !setupCompleted &&
-          isActiveRef.current &&
-          voiceSessionSeqRef.current === mySeq &&
-          !fellBack
-        ) {
-          if (canRetryFallbackUrl && tokenData?.wsFallbackUrl) {
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onerror = null;
-            ws.onclose = null;
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            connectDirectGeminiLive(tokenData.wsFallbackUrl, false);
-          } else {
-            triggerFallback();
-          }
-        }
-      }, 4000);
-
-      ws.onopen = () => {
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq || wsRef.current !== ws) {
-          return;
-        }
-        ws.send(
-          JSON.stringify({
-            setup: {
-              model: tokenData?.model || 'models/gemini-4-live',
-              generationConfig: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: {
-                      voiceName: tokenData?.voiceName || 'Aoede',
-                    },
-                  },
-                },
-                thinkingConfig: {
-                  thinkingLevel: tokenData?.thinkingLevel || 'MINIMAL',
-                },
-              },
-              systemInstruction: {
-                parts: [{ text: tokenData?.systemInstruction || '' }],
-              },
-              tools: [
-                {
-                  functionDeclarations: [
-                    {
-                      name: 'set_emotion',
-                      description:
-                        'Switch NOVA full-screen emotional video expression to match the current conversational emotion.',
-                      parameters: {
-                        type: 'OBJECT',
-                        properties: {
-                          emotionId: {
-                            type: 'STRING',
-                            description: `One emotion ID from: ${NOVA_EMOTION_CATALOG.map((e) => e.id).join(', ')}`,
-                          },
-                        },
-                        required: ['emotionId'],
-                      },
-                    },
-                    {
-                      name: 'switch_language',
-                      description:
-                        'Lock the first spoken world language detected, or switch strictly ONLY when the user explicitly commands changing languages.',
-                      parameters: {
-                        type: 'OBJECT',
-                        properties: {
-                          languageCode: {
-                            type: 'STRING',
-                            description:
-                              'BCP-47 language tag such as en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES.',
-                          },
-                        },
-                        required: ['languageCode'],
-                      },
-                    },
-                  ],
-                },
-              ],
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              contextWindowCompression: {
-                slidingWindow: {},
-              },
-            },
-          })
-        );
-      };
-
-      const processLiveMessage = async (rawPayload: unknown) => {
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq || wsRef.current !== ws) {
-          return;
-        }
-        const textData =
-          typeof rawPayload === 'string'
-            ? rawPayload
-            : rawPayload instanceof Blob
-              ? await rawPayload.text()
-              : rawPayload instanceof ArrayBuffer
-                ? new TextDecoder().decode(rawPayload)
-                : '';
-        if (!textData) return;
-
-        let msg: Record<string, any>;
-        try {
-          msg = JSON.parse(textData) as Record<string, any>;
-        } catch {
-          return;
-        }
-
-        if (msg.setupComplete) {
-          setupCompleted = true;
-          if (liveReadyTimeoutRef.current !== null) {
-            window.clearTimeout(liveReadyTimeoutRef.current);
-            liveReadyTimeoutRef.current = null;
-          }
-          void startMicPcmStreaming(ws).catch(() => {
-            triggerFallback();
-          });
-          return;
-        }
-
-        const toolCalls = Array.isArray(msg.toolCall?.functionCalls)
-          ? (msg.toolCall.functionCalls as Array<{ id?: string; name?: string; args?: Record<string, unknown> }>)
-          : [];
-        if (toolCalls.length > 0 && ws.readyState === WebSocket.OPEN) {
-          const functionResponses: Array<Record<string, unknown>> = [];
-          for (const call of toolCalls) {
-            if (call.name === 'set_emotion') {
-              const requestedEmotion =
-                typeof call.args?.emotionId === 'string' ? call.args.emotionId : 'friendlysmile';
-              const spec = getEmotionSpec(requestedEmotion);
-              applyEmotionState(spec.id);
-              functionResponses.push({
-                id: call.id,
-                name: call.name,
-                response: { status: 'ok', activeEmotion: spec.id },
-              });
-            } else if (call.name === 'switch_language') {
-              const rawCode =
-                typeof call.args?.languageCode === 'string' ? call.args.languageCode : '';
-              const normalizedArg = normalizeToBcp47(rawCode);
-              const validationText =
-                directLiveTranscriptRef.current.userText.trim() ||
-                lastLiveUserTranscriptRef.current;
-              const hasExplicitCmd = validationText
-                ? hasExplicitLanguageSwitchIntent(validationText)
-                : false;
-              const allowInitialLock =
-                !lockedLanguageRef.current && Boolean(normalizedArg);
-              const resolved = resolveNextConversationLanguage({
-                currentLanguage: lockedLanguageRef.current,
-                userText: validationText,
-                modelDetectedLanguage: allowInitialLock ? normalizedArg : null,
-                modelExplicitSwitchLanguage:
-                  allowInitialLock || (Boolean(lockedLanguageRef.current) && hasExplicitCmd)
-                    ? normalizedArg
-                    : null,
-                allowModelSwitchWithoutRegex: Boolean(allowInitialLock || hasExplicitCmd),
-              });
-              if (resolved.language && resolved.didSwitch) {
-                lockedLanguageRef.current = resolved.language;
-                setLockedLanguage(resolved.language);
-                speechSyncRef.current.setLanguage(resolved.language);
-                hasGreetedRef.current = true;
-              }
-              const activeNow = lockedLanguageRef.current || normalizedArg || 'en-US';
-              functionResponses.push({
-                id: call.id,
-                name: call.name,
-                response: {
-                  status:
-                    lockedLanguageRef.current &&
-                    !resolved.didSwitch &&
-                    normalizedArg !== lockedLanguageRef.current
-                      ? 'locked'
-                      : 'ok',
-                  activeLanguage: activeNow,
-                  rule: `Speak STRICTLY in ${activeNow}. Ignore background speech in other languages; switch STRICTLY ONLY if the user explicitly commands changing languages.`,
-                },
-              });
-            }
-          }
-          if (functionResponses.length > 0) {
-            ws.send(JSON.stringify({ toolResponse: { functionResponses } }));
-          }
-        }
-
-        const sc = msg.serverContent as Record<string, any> | undefined;
-        if (!sc) return;
-
-        if (sc.interrupted) {
-          playerRef.current?.stop();
-          const wasForeignBlocked = foreignTurnBlockedRef.current;
-          foreignTurnBlockedRef.current = false;
-          const interruptedTurn = directLiveTranscriptRef.current;
-          directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-          if (!wasForeignBlocked && (interruptedTurn.userText.trim() || interruptedTurn.assistantText.trim())) {
-            void persistDirectLiveTurn(interruptedTurn.userText, interruptedTurn.assistantText);
-          }
-          if (isActiveRef.current) {
-            syncStatus('listening');
-            applyEmotionState('activelistening');
-          }
-          return;
-        }
-
-        const inText =
-          typeof sc.inputTranscription?.text === 'string' ? sc.inputTranscription.text : '';
-        if (inText) {
-          directLiveTranscriptRef.current.userText += inText;
-          const { valid, cleanText } = sanitizeUserMessage(
-            directLiveTranscriptRef.current.userText
-          );
-          if (valid) {
-            const langCheck = lockedLanguageRef.current
-              ? resolveNextConversationLanguage({
-                  currentLanguage: lockedLanguageRef.current,
-                  userText: cleanText,
-                })
-              : null;
-            if (langCheck?.shouldIgnoreForeignSpeech) {
-              foreignTurnBlockedRef.current = true;
-              directLiveTranscriptRef.current.assistantText = '';
-              playerRef.current?.stop();
-              if (statusRef.current === 'speaking' || statusRef.current === 'thinking') {
-                syncStatus('listening');
-                applyEmotionState('activelistening');
-              }
-              return;
-            }
-            foreignTurnBlockedRef.current = false;
-            silenceTrackerRef.current.onVoiceActivity();
-            if (!directLiveTranscriptRef.current.assistantText) {
-              setSubtitleText(cleanText);
-            }
-            if (statusRef.current === 'listening') {
-              syncStatus('thinking');
-            }
-          }
-        }
-
-        const outText =
-          typeof sc.outputTranscription?.text === 'string' ? sc.outputTranscription.text : '';
-        if (outText && !foreignTurnBlockedRef.current) {
-          directLiveTranscriptRef.current.assistantText += outText;
-          const cleanAssistant = directLiveTranscriptRef.current.assistantText.trim();
-          if (cleanAssistant) {
-            setSubtitleText(cleanAssistant);
-            const inferredEmotion = inferEmotionFromText(cleanAssistant, 'assistant').id;
-            if (inferredEmotion !== currentEmotionRef.current) {
-              applyEmotionState(inferredEmotion);
-            }
-          }
-        }
-
-        const parts = Array.isArray(sc.modelTurn?.parts)
-          ? (sc.modelTurn.parts as Array<Record<string, any>>)
-          : [];
-        if (!foreignTurnBlockedRef.current) {
-          for (const part of parts) {
-            const b64Audio =
-              typeof part?.inlineData?.data === 'string' ? part.inlineData.data : '';
-            if (b64Audio) {
-              syncStatus('speaking');
-              playerRef.current?.enqueuePcm24k(b64Audio);
-            }
-          }
-        }
-
-        if (sc.turnComplete) {
-          const wasForeignBlocked = foreignTurnBlockedRef.current;
-          foreignTurnBlockedRef.current = false;
-          const finishedTurn = directLiveTranscriptRef.current;
-          directLiveTranscriptRef.current = { userText: '', assistantText: '' };
-          if (!wasForeignBlocked) {
-            const cleanAssistant = finishedTurn.assistantText.trim();
-            const finalEmotion = cleanAssistant
-              ? inferEmotionFromText(cleanAssistant, 'assistant').id
-              : undefined;
-            if (finishedTurn.userText.trim() || cleanAssistant) {
-              void persistDirectLiveTurn(finishedTurn.userText, cleanAssistant, finalEmotion);
-            }
-          }
-          if (statusRef.current === 'thinking' && isActiveRef.current) {
-            syncStatus('listening');
-          }
-        }
-      };
-
-      ws.onmessage = (event) => {
-        if (voiceSessionSeqRef.current !== mySeq || wsRef.current !== ws) return;
-        messageQueue = messageQueue
-          .then(() => processLiveMessage(event.data))
-          .catch(() => {});
-      };
-
-      ws.onerror = () => {
-        if (voiceSessionSeqRef.current !== mySeq || wsRef.current !== ws) return;
-        if (!setupCompleted && canRetryFallbackUrl && tokenData?.wsFallbackUrl) {
-          ws.onopen = null;
-          ws.onmessage = null;
-          ws.onerror = null;
-          ws.onclose = null;
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          connectDirectGeminiLive(tokenData.wsFallbackUrl, false);
-        } else {
-          triggerFallback();
-        }
-      };
-
-      ws.onclose = () => {
-        if (voiceSessionSeqRef.current !== mySeq || wsRef.current !== ws) return;
-        if (
-          !setupCompleted &&
-          canRetryFallbackUrl &&
-          tokenData?.wsFallbackUrl &&
-          isActiveRef.current &&
-          !fellBack
-        ) {
-          connectDirectGeminiLive(tokenData.wsFallbackUrl, false);
-          return;
-        }
-        if (isActiveRef.current && !fellBack && !usingFallbackRef.current) {
-          triggerFallback();
-        }
-      };
-    };
-
-    connectDirectGeminiLive(tokenData.wsUrl, Boolean(tokenData.wsFallbackUrl));
   }, [
-    acquireOrReuseMicStream,
     applyEmotionState,
     dismissMicToast,
-    persistDirectLiveTurn,
-    releaseAudioNodes,
+    runTurnRequest,
     showMicPermissionToast,
-    startFallbackVoiceLoop,
     stopAllAudioPipeline,
     syncStatus,
   ]);
@@ -2948,7 +1474,6 @@ export default function App() {
       statusRef.current === 'speaking'
     ) {
       speechSyncRef.current.cancelSynthesis();
-      playerRef.current?.stop();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
       setAudioLevel(0);
@@ -3102,6 +1627,8 @@ export default function App() {
         minuteLedger?: MinuteLedgerItem[];
       };
       hasGreetedRef.current = false;
+      hasUnsyncedStateRef.current = false;
+      lastTopicRef.current = null;
       speechSyncRef.current.cancelSynthesis();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
@@ -3128,7 +1655,6 @@ export default function App() {
     if (!ok) return;
 
     setSendingText(true);
-    playerRef.current?.unlock();
     try {
       await runTurnRequest({
         textInput: acceptedText,
@@ -3146,7 +1672,6 @@ export default function App() {
     async (msg: HistoryMessage) => {
       if (speakingMessageIdRef.current === msg.id) {
         speechSyncRef.current.cancelSynthesis();
-        playerRef.current?.stop();
         speakingMessageIdRef.current = null;
         setSpeakingMessageId(null);
         if (!isActiveRef.current) {
@@ -3156,13 +1681,16 @@ export default function App() {
         return;
       }
 
+      if (!isSpeechSynthesisSupported()) {
+        showMicPermissionToast('Speech playback is not supported in this browser.');
+        return;
+      }
+
       if (secondaryEmotionTimerRef.current !== null) {
         window.clearTimeout(secondaryEmotionTimerRef.current);
         secondaryEmotionTimerRef.current = null;
       }
 
-      playerRef.current?.unlock();
-      playerRef.current?.stop();
       speechSyncRef.current.cancelSynthesis();
 
       const targetLang = resolveMessagePlaybackLanguage(
@@ -3177,14 +1705,14 @@ export default function App() {
         : inferEmotionFromText(msg.content, 'assistant').id;
       setEmotionId(messageEmotion);
 
-      let listenProsody = resolveVoiceProsody({
+      const listenProsody = resolveVoiceProsody({
         emotionId: messageEmotion,
         archetypeId: personalityArchetypeRef.current,
         traits: personalityTraits,
       });
       setActiveProsody(listenProsody);
 
-      let listenTimeline = buildEmotionTimeline({
+      const listenTimeline = buildEmotionTimeline({
         replyText: msg.content,
         primaryEmotionId: messageEmotion,
         archetypeId: personalityArchetypeRef.current,
@@ -3194,8 +1722,6 @@ export default function App() {
       speakingMessageIdRef.current = msg.id;
       setSpeakingMessageId(msg.id);
       syncStatus('speaking');
-
-      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
 
       let lastCueIdx = 0;
       const applyListenCueProgress = (progress: number) => {
@@ -3210,63 +1736,12 @@ export default function App() {
       };
 
       try {
-        let playedNativeTts = false;
-        try {
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-            },
-            signal: AbortSignal.timeout(20000),
-            body: JSON.stringify({
-              userId,
-              telegram_user_id: telegramUserId,
-              tgInitData,
-              text: msg.content,
-              language: targetLang,
-              emotion: messageEmotion,
-            }),
-          });
-          if (res.ok && speakingMessageIdRef.current === msg.id) {
-            const data = (await res.json()) as {
-              audioBase64?: string;
-              language?: string;
-              voiceProsody?: VoiceProsodyProfile;
-              emotionTimeline?: EmotionTimelineCue[];
-            };
-            if (data.voiceProsody) {
-              listenProsody = data.voiceProsody;
-              setActiveProsody(data.voiceProsody);
-            }
-            if (Array.isArray(data.emotionTimeline) && data.emotionTimeline.length > 0) {
-              listenTimeline = data.emotionTimeline;
-              setPreloadEmotions(data.emotionTimeline.map((c) => c.emotionId));
-            }
-            if (data.audioBase64 && playerRef.current && speakingMessageIdRef.current === msg.id) {
-              await playerRef.current.playWavBase64(data.audioBase64, {
-                playbackRate: listenProsody.wavPlaybackRate,
-                onProgress: (progress) => applyListenCueProgress(progress),
-              });
-              playedNativeTts = true;
-            }
-          }
-        } catch {
-          // Fall back to compatible browser synthesis if server TTS is unreachable
-        }
-
-        if (
-          !playedNativeTts &&
-          speakingMessageIdRef.current === msg.id &&
-          typeof window !== 'undefined' &&
-          'speechSynthesis' in window
-        ) {
-          await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
-            rate: listenProsody.speakingRate,
-            pitch: listenProsody.pitchShift,
-            onProgress: (progress) => applyListenCueProgress(progress),
-          });
-        }
+        await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
+          rate: listenProsody.speakingRate,
+          pitch: listenProsody.pitchShift,
+          maxDurationMs: 25000,
+          onProgress: (progress) => applyListenCueProgress(progress),
+        });
       } finally {
         if (speakingMessageIdRef.current === msg.id) {
           speakingMessageIdRef.current = null;
@@ -3285,7 +1760,7 @@ export default function App() {
         }
       }
     },
-    [lockedLanguage, personalityTraits, syncStatus]
+    [applyEmotionState, lockedLanguage, personalityTraits, showMicPermissionToast, syncStatus]
   );
 
   const mode: NovaMode = resolveNovaMode(balance);
@@ -3329,7 +1804,7 @@ export default function App() {
       data-voice-status={status}
       data-voice-state={voiceState}
       data-voice-init-phase={voiceInitPhase}
-      data-audio-nodes={audioNodesStatus}
+      data-audio-nodes="web-speech"
       data-locked-language={lockedLanguage ?? ''}
       data-speech-lang={lockedLanguage ?? speechSyncRef.current.getLanguage()}
       data-emotion-id={emotionId}
@@ -3378,7 +1853,7 @@ export default function App() {
           role="alert"
           aria-live="assertive"
           data-testid="mic-permission-toast"
-          className="fixed top-[max(4.75rem,calc(env(safe-area-inset-top)+4.1rem))] inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
+          className="fixed top-[max(6.25rem,calc(env(safe-area-inset-top)+5.5rem))] inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
         >
           <span className="leading-snug">{micPermissionToast}</span>
           <button
@@ -3433,7 +1908,7 @@ export default function App() {
         </button>
       )}
 
-      {/* TEXT_ONLY Post-30m Voice Lock Bar: locked Mic trigger + Stars packages */}
+      {/* TEXT_ONLY Post-15m Voice Lock Bar: locked Mic trigger + Stars packages */}
       <TextFallbackDock
         visible={timeExhausted && !starsModalOpen && !historyDrawerOpen}
         nextFreeResetAt={balance.nextFreeResetAt}

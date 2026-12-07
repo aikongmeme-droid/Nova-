@@ -1,14 +1,22 @@
-export const DEFAULT_GEMINI_CHAT_MODEL = 'gemini-3.1-flash-lite';
-export const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_CHAT_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemma-3-27b-it',
+] as const;
+export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
+export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const GEMINI_LIVE_MODEL = 'models/gemini-4-live';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
   'llama-3.1-8b-instant',
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
 ] as const;
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
@@ -18,11 +26,11 @@ export const PRIMARY_GEMINI_TIMEOUT_MS = 8000;
 export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
-export const HISTORY_CONTEXT_LIMIT = 5;
+export const HISTORY_CONTEXT_LIMIT = 8;
+export const AI_MAX_OUTPUT_TOKENS = 150;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
-  GEMINI_FALLBACK_API_KEY?: string;
   GEMINI_MODEL?: string;
   GEMINI_FALLBACK_MODEL?: string;
   GEMINI_TTS_MODEL?: string;
@@ -38,8 +46,10 @@ export interface GeminiAttemptTarget {
   usedKey: 'key1' | 'key2';
   label:
     | 'primary'
-    | 'fallback_key_primary_model'
-    | 'fallback_key_fallback_model'
+    | 'gemini_secondary'
+    | 'gemini_tertiary'
+    | 'gemini_quaternary'
+    | 'gemini_fallback'
     | 'primary_key_fallback_model';
   apiKey: string;
   model: string;
@@ -49,7 +59,12 @@ export interface GeminiAttemptTarget {
 export interface GroqAttemptTarget {
   provider: 'groq';
   usedKey: 'key1' | 'key2';
-  label: 'groq_primary' | 'groq_secondary' | 'groq_tertiary' | 'groq_fallback';
+  label:
+    | 'groq_primary'
+    | 'groq_secondary'
+    | 'groq_tertiary'
+    | 'groq_quaternary'
+    | 'groq_fallback';
   apiKey: string;
   model: string;
   whisperModel: string;
@@ -71,11 +86,7 @@ function resolvePrimaryGeminiTimeoutMs(env: AiFailoverEnvConfig): number {
 }
 
 export function hasAnyAiProviderConfigured(env: AiFailoverEnvConfig): boolean {
-  return Boolean(
-    cleanEnvValue(env.GEMINI_API_KEY) ||
-      cleanEnvValue(env.GEMINI_FALLBACK_API_KEY) ||
-      cleanEnvValue(env.GROQ_API_KEY)
-  );
+  return Boolean(cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY));
 }
 
 /**
@@ -139,105 +150,101 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
 }
 
 /**
- * Builds the strict sequential failover chain for `/api/chat` (never parallel):
- * 1. If `GROQ_API_KEY` is configured: tries `openai/gpt-oss-120b` -> `openai/gpt-oss-20b` -> `qwen/qwen3.8-27b`
- *    strictly sequentially (3500ms timeout per model), switching immediately on 429/503/timeout/error.
- * 2. Reserve Gemini fallback (`GEMINI_API_KEY` / `GEMINI_FALLBACK_API_KEY`) strictly after Groq (or as primary if Groq is absent).
+ * Builds the strict sequential single-key failover chain (never parallel, no multi-account key pools):
+ * 1. Gemini cascade FIRST using strictly ONE `GEMINI_API_KEY`:
+ *    `gemini-2.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemma-3-27b-it`
+ * 2. Groq cascade SECOND using strictly ONE `GROQ_API_KEY`:
+ *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `openai/gpt-oss-120b` -> `qwen/qwen3.8-27b`
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
-  const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
-  const fallbackKey = cleanEnvValue(env.GEMINI_FALLBACK_API_KEY);
+  const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
   const groqKey = cleanEnvValue(env.GROQ_API_KEY);
 
-  const primaryModel = cleanEnvValue(env.GEMINI_MODEL) || DEFAULT_GEMINI_CHAT_MODEL;
+  const explicitGeminiModel = cleanEnvValue(env.GEMINI_MODEL);
   const explicitFallbackModel = cleanEnvValue(env.GEMINI_FALLBACK_MODEL);
-  const fallbackModel = explicitFallbackModel || DEFAULT_GEMINI_FALLBACK_MODEL;
+  const explicitGroqModel = cleanEnvValue(env.GROQ_MODEL);
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
 
   const attempts: ChatAttemptTarget[] = [];
   const seenGemini = new Set<string>();
-  const pushGemini = (
-    usedKey: 'key1' | 'key2',
-    label: GeminiAttemptTarget['label'],
-    apiKey: string,
-    model: string,
-    timeoutMs: number
-  ) => {
-    if (!apiKey || !model) return;
-    const dedupeKey = `${apiKey}::${model}`;
-    if (seenGemini.has(dedupeKey)) return;
-    seenGemini.add(dedupeKey);
-    attempts.push({
-      provider: 'gemini',
-      usedKey,
-      label,
-      apiKey,
-      model,
-      timeoutMs,
-    });
-  };
+  const geminiLabels: Array<GeminiAttemptTarget['label']> = [
+    'primary',
+    'gemini_secondary',
+    'gemini_tertiary',
+    'gemini_quaternary',
+    'gemini_fallback',
+  ];
 
-  // Step 1: 4-model sequential Groq failover chain (3500ms timeout each)
+  // Step 1: Strictly single-key Gemini free-tier model cascade FIRST
+  if (geminiKey) {
+    const geminiModels = [
+      ...(explicitGeminiModel ? [explicitGeminiModel] : []),
+      ...GEMINI_CHAT_MODELS,
+      ...(explicitFallbackModel ? [explicitFallbackModel] : []),
+    ];
+    let geminiIdx = 0;
+    for (const model of geminiModels) {
+      if (!model || seenGemini.has(model)) continue;
+      seenGemini.add(model);
+      attempts.push({
+        provider: 'gemini',
+        usedKey: 'key1',
+        label: geminiLabels[geminiIdx] ?? 'gemini_fallback',
+        apiKey: geminiKey,
+        model,
+        timeoutMs: geminiIdx === 0 ? primaryTimeoutMs : FALLBACK_GEMINI_TIMEOUT_MS,
+      });
+      geminiIdx += 1;
+    }
+  }
+
+  // Step 2: Strictly single-key Groq free-tier model cascade SECOND
   if (groqKey) {
+    const seenGroq = new Set<string>();
+    const groqModels = [
+      ...(explicitGroqModel ? [explicitGroqModel] : []),
+      ...GROQ_CHAT_MODELS,
+    ];
     const groqLabels: Array<GroqAttemptTarget['label']> = [
       'groq_primary',
       'groq_secondary',
       'groq_tertiary',
+      'groq_quaternary',
       'groq_fallback',
     ];
-    GROQ_CHAT_MODELS.forEach((model, idx) => {
+    const groqUsedKey: 'key1' | 'key2' = geminiKey ? 'key2' : 'key1';
+    let groqIdx = 0;
+    for (const model of groqModels) {
+      if (!model || seenGroq.has(model)) continue;
+      seenGroq.add(model);
       attempts.push({
         provider: 'groq',
-        usedKey: 'key1',
-        label: groqLabels[idx] ?? 'groq_fallback',
+        usedKey: groqUsedKey,
+        label: groqLabels[groqIdx] ?? 'groq_fallback',
         apiKey: groqKey,
         model,
         whisperModel: groqWhisperModel,
         timeoutMs: GROQ_FAST_TIMEOUT_MS,
       });
-    });
-  }
-
-  // Step 2: Gemini reserve (or primary when GROQ_API_KEY is not configured)
-  const geminiUsedKey: 'key1' | 'key2' = groqKey ? 'key2' : 'key1';
-  pushGemini(geminiUsedKey, 'primary', primaryKey, primaryModel, primaryTimeoutMs);
-
-  const hasSecondaryGeminiKey = Boolean(fallbackKey && fallbackKey !== primaryKey);
-  if (hasSecondaryGeminiKey) {
-    pushGemini('key2', 'fallback_key_primary_model', fallbackKey, primaryModel, FALLBACK_GEMINI_TIMEOUT_MS);
-    pushGemini('key2', 'fallback_key_fallback_model', fallbackKey, fallbackModel, FALLBACK_GEMINI_TIMEOUT_MS);
-  }
-
-  if (
-    primaryKey &&
-    ((explicitFallbackModel && explicitFallbackModel !== primaryModel) ||
-      (!hasSecondaryGeminiKey && fallbackModel !== primaryModel))
-  ) {
-    pushGemini(
-      geminiUsedKey,
-      'primary_key_fallback_model',
-      primaryKey,
-      explicitFallbackModel || fallbackModel,
-      FALLBACK_GEMINI_TIMEOUT_MS
-    );
+      groqIdx += 1;
+    }
   }
 
   return attempts;
 }
 
 /**
- * Builds the fast ordered failover chain for Gemini TTS synthesis:
- * 1. Primary GEMINI_API_KEY + primary TTS model (2.8s).
- * 2. GEMINI_FALLBACK_API_KEY (2.8s).
- * 3. Alternate TTS model on fallback key (2.8s).
+ * Builds the fast ordered failover chain for Gemini TTS synthesis using single `GEMINI_API_KEY`:
+ * 1. Primary TTS model (`gemini-3.8-flash-lite-tts`).
+ * 2. Fallback TTS model (`gemini-3.8-flash-tts`) on the same key if distinct.
  */
 export function buildAiTtsAttempts(
   env: AiFailoverEnvConfig,
   options?: { defaultPrimaryModel?: string; defaultFallbackModel?: string }
 ): GeminiAttemptTarget[] {
   const primaryKey = cleanEnvValue(env.GEMINI_API_KEY);
-  const fallbackKey = cleanEnvValue(env.GEMINI_FALLBACK_API_KEY);
+  if (!primaryKey) return [];
 
   const primaryModel =
     cleanEnvValue(env.GEMINI_TTS_MODEL) ||
@@ -248,35 +255,25 @@ export function buildAiTtsAttempts(
     options?.defaultFallbackModel ||
     DEFAULT_GEMINI_FALLBACK_TTS_MODEL;
 
-  const attempts: GeminiAttemptTarget[] = [];
-  const seen = new Set<string>();
-  const push = (
-    usedKey: 'key1' | 'key2',
-    label: GeminiAttemptTarget['label'],
-    apiKey: string,
-    model: string,
-    timeoutMs: number
-  ) => {
-    if (!apiKey || !model) return;
-    const dedupeKey = `${apiKey}::${model}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
+  const attempts: GeminiAttemptTarget[] = [
+    {
+      provider: 'gemini',
+      usedKey: 'key1',
+      label: 'primary',
+      apiKey: primaryKey,
+      model: primaryModel,
+      timeoutMs: PRIMARY_TTS_TIMEOUT_MS,
+    },
+  ];
+  if (fallbackModel && fallbackModel !== primaryModel) {
     attempts.push({
       provider: 'gemini',
-      usedKey,
-      label,
-      apiKey,
-      model,
-      timeoutMs,
+      usedKey: 'key1',
+      label: 'primary_key_fallback_model',
+      apiKey: primaryKey,
+      model: fallbackModel,
+      timeoutMs: FALLBACK_TTS_TIMEOUT_MS,
     });
-  };
-
-  push('key1', 'primary', primaryKey, primaryModel, PRIMARY_TTS_TIMEOUT_MS);
-  if (fallbackKey && fallbackKey !== primaryKey) {
-    push('key2', 'fallback_key_primary_model', fallbackKey, primaryModel, FALLBACK_TTS_TIMEOUT_MS);
-    push('key2', 'fallback_key_fallback_model', fallbackKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
-  } else if (primaryKey && fallbackModel !== primaryModel) {
-    push('key1', 'primary_key_fallback_model', primaryKey, fallbackModel, FALLBACK_TTS_TIMEOUT_MS);
   }
 
   return attempts;
@@ -297,10 +294,8 @@ export async function mintGeminiLiveEphemeralToken(
   env: AiFailoverEnvConfig,
   timeoutMs = 4500
 ): Promise<{ token: string; wsUrl: string; wsFallbackUrl: string }> {
-  const keys = [cleanEnvValue(env.GEMINI_API_KEY), cleanEnvValue(env.GEMINI_FALLBACK_API_KEY)].filter(
-    (k, idx, arr) => Boolean(k) && arr.indexOf(k) === idx
-  );
-  if (keys.length === 0) {
+  const apiKey = cleanEnvValue(env.GEMINI_API_KEY);
+  if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
@@ -309,11 +304,11 @@ export async function mintGeminiLiveEphemeralToken(
   const newSessionExpireTime = new Date(now + 2 * 60 * 1000).toISOString();
   let lastErr: unknown;
 
-  for (const apiKey of keys) {
+  for (const _attemptKey of [apiKey]) {
     try {
       const res = await fetchWithTimeout(
         `https://generativelanguage.googleapis.com/v1alpha/auth_tokens?key=${encodeURIComponent(
-          apiKey
+          _attemptKey
         )}`,
         {
           method: 'POST',

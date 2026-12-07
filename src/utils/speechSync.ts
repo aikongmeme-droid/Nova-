@@ -146,12 +146,104 @@ export function selectNativeFemaleVoice(
   return selectBestCompatibleVoice(voices, bcp47);
 }
 
+export type SpeechRecognitionErrorKind =
+  | 'not-allowed'
+  | 'audio-capture'
+  | 'network'
+  | 'unsupported'
+  | 'aborted';
+
+export interface SpeechRecognitionResultAlternativeLike {
+  transcript?: string;
+}
+
+export interface SpeechRecognitionResultLike {
+  isFinal?: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionResultAlternativeLike | undefined;
+}
+
+export interface SpeechRecognitionEventLike {
+  resultIndex?: number;
+  results?: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+export interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
+
+export interface SpeechRecognitionInstanceLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  onspeechstart?: (() => void) | null;
+  onsoundstart?: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort?: () => void;
+}
+
+export type SpeechRecognitionConstructorLike = new () => SpeechRecognitionInstanceLike;
+
+export interface SpeechRecognitionStartOptions {
+  lang?: string | null;
+  onInterimTranscript?: (text: string) => void;
+  onFinalTranscript: (text: string) => void;
+  onAudioActivity?: () => void;
+  onStatusChange?: (listening: boolean) => void;
+  onError?: (code: SpeechRecognitionErrorKind) => void;
+}
+
+export function getSpeechRecognitionConstructor(
+  targetWindow?: unknown
+): SpeechRecognitionConstructorLike | null {
+  const win =
+    (targetWindow as Record<string, unknown> | undefined) ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as Record<string, unknown>)
+      : undefined);
+  if (!win) return null;
+  const ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+  return typeof ctor === 'function'
+    ? (ctor as SpeechRecognitionConstructorLike)
+    : null;
+}
+
+export function isSpeechRecognitionSupported(targetWindow?: unknown): boolean {
+  return getSpeechRecognitionConstructor(targetWindow) !== null;
+}
+
+export function isSpeechSynthesisSupported(targetWindow?: unknown): boolean {
+  const win =
+    (targetWindow as Record<string, unknown> | undefined) ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as Record<string, unknown>)
+      : undefined);
+  if (!win) return false;
+  return (
+    'speechSynthesis' in win &&
+    Boolean(win.speechSynthesis) &&
+    typeof win.SpeechSynthesisUtterance === 'function'
+  );
+}
+
 /**
- * Synthesis-only voice playback controller (no browser SpeechRecognition / webkitSpeechRecognition).
+ * Browser Web Speech API controller (SpeechRecognition STT + SpeechSynthesis TTS).
+ * Zero external speech API keys or network calls required.
  */
 export class SpeechSyncController {
   private currentLang: string;
   private activeSynthCleanup: ((fromCancel: boolean) => void) | null = null;
+  private recognition: SpeechRecognitionInstanceLike | null = null;
+  private recognitionActive = false;
+  private recognitionPaused = false;
+  private recognitionOptions: SpeechRecognitionStartOptions | null = null;
+  private recognitionRestartTimer: number | null = null;
+  private consecutiveNetworkErrors = 0;
 
   constructor(initialLang = 'en-US') {
     this.currentLang = initialLang;
@@ -174,6 +266,234 @@ export class SpeechSyncController {
   public setLanguage(nextLang: string | null | undefined): void {
     if (!nextLang) return;
     this.currentLang = nextLang;
+    if (this.recognitionOptions) {
+      this.recognitionOptions.lang = nextLang;
+    }
+  }
+
+  public isRecognitionRunning(): boolean {
+    return this.recognitionActive;
+  }
+
+  private clearRestartTimer(): void {
+    if (this.recognitionRestartTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.recognitionRestartTimer);
+      this.recognitionRestartTimer = null;
+    }
+  }
+
+  private detachAndAbortRecognition(): void {
+    const rec = this.recognition;
+    this.recognition = null;
+    if (!rec) return;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    rec.onspeechstart = null;
+    rec.onsoundstart = null;
+    try {
+      if (typeof rec.abort === 'function') {
+        rec.abort();
+      } else {
+        rec.stop();
+      }
+    } catch {
+      try {
+        rec.stop();
+      } catch {
+        // ignore stop/abort errors on already-ended instance
+      }
+    }
+  }
+
+  private spawnRecognitionInstance(): boolean {
+    if (!this.recognitionActive || this.recognitionPaused || !this.recognitionOptions) {
+      return false;
+    }
+    const Ctor = getSpeechRecognitionConstructor();
+    if (!Ctor) {
+      this.recognitionActive = false;
+      this.recognitionOptions.onError?.('unsupported');
+      return false;
+    }
+
+    this.detachAndAbortRecognition();
+
+    const opts = this.recognitionOptions;
+    let rec: SpeechRecognitionInstanceLike;
+    try {
+      rec = new Ctor();
+    } catch {
+      this.recognitionActive = false;
+      opts.onError?.('unsupported');
+      return false;
+    }
+
+    const activeLang = (opts.lang ?? this.currentLang ?? '').trim();
+    if (activeLang) {
+      rec.lang = activeLang;
+    }
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+
+    const processedFinalIndices = new Set<number>();
+    let lastEmittedFinal = '';
+
+    rec.onspeechstart = () => {
+      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      opts.onAudioActivity?.();
+    };
+
+    rec.onsoundstart = () => {
+      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      opts.onAudioActivity?.();
+    };
+
+    rec.onresult = (event) => {
+      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      const results = event?.results;
+      if (!results || typeof results.length !== 'number') return;
+
+      const startIdx = Math.max(0, Number(event.resultIndex) || 0);
+      let interimChunk = '';
+      const finalChunks: string[] = [];
+
+      for (let i = startIdx; i < results.length; i++) {
+        const res = results[i];
+        if (!res) continue;
+        const alt = res[0];
+        const transcript = typeof alt?.transcript === 'string' ? alt.transcript.trim() : '';
+        if (!transcript) continue;
+        if (res.isFinal) {
+          if (!processedFinalIndices.has(i)) {
+            processedFinalIndices.add(i);
+            finalChunks.push(transcript);
+          }
+        } else {
+          interimChunk = interimChunk ? `${interimChunk} ${transcript}` : transcript;
+        }
+      }
+
+      if (interimChunk) {
+        opts.onAudioActivity?.();
+        opts.onInterimTranscript?.(interimChunk);
+      }
+
+      if (finalChunks.length > 0) {
+        const combinedFinal = finalChunks.join(' ').trim();
+        if (combinedFinal && combinedFinal !== lastEmittedFinal) {
+          lastEmittedFinal = combinedFinal;
+          this.consecutiveNetworkErrors = 0;
+          opts.onAudioActivity?.();
+          opts.onFinalTranscript(combinedFinal);
+        }
+      }
+    };
+
+    rec.onerror = (ev) => {
+      if (this.recognition !== rec) return;
+      const code = String(ev?.error || '').toLowerCase();
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        this.stopRecognition();
+        opts.onError?.('not-allowed');
+        return;
+      }
+      if (code === 'audio-capture') {
+        this.stopRecognition();
+        opts.onError?.('audio-capture');
+        return;
+      }
+      if (code === 'network') {
+        this.consecutiveNetworkErrors += 1;
+        if (this.consecutiveNetworkErrors >= 3) {
+          this.stopRecognition();
+          opts.onError?.('network');
+        }
+        return;
+      }
+      // 'no-speech' and 'aborted' are non-fatal; onend restarts listening cleanly if active
+    };
+
+    rec.onend = () => {
+      if (this.recognition !== rec) return;
+      this.recognition = null;
+      if (!this.recognitionActive || this.recognitionPaused) {
+        return;
+      }
+      this.clearRestartTimer();
+      const delayMs = this.consecutiveNetworkErrors > 0 ? 320 : 120;
+      if (typeof window !== 'undefined') {
+        this.recognitionRestartTimer = window.setTimeout(() => {
+          this.recognitionRestartTimer = null;
+          if (this.recognitionActive && !this.recognitionPaused) {
+            this.spawnRecognitionInstance();
+          }
+        }, delayMs);
+      }
+    };
+
+    this.recognition = rec;
+    try {
+      rec.start();
+      opts.onStatusChange?.(true);
+      return true;
+    } catch {
+      this.detachAndAbortRecognition();
+      this.recognitionActive = false;
+      opts.onStatusChange?.(false);
+      opts.onError?.('audio-capture');
+      return false;
+    }
+  }
+
+  public startRecognition(options: SpeechRecognitionStartOptions): boolean {
+    if (!isSpeechRecognitionSupported()) {
+      options.onError?.('unsupported');
+      return false;
+    }
+    this.stopRecognition();
+    this.recognitionActive = true;
+    this.recognitionPaused = false;
+    this.consecutiveNetworkErrors = 0;
+    this.recognitionOptions = { ...options };
+    if (options.lang) {
+      this.currentLang = options.lang;
+    }
+    return this.spawnRecognitionInstance();
+  }
+
+  public pauseRecognition(): void {
+    if (!this.recognitionActive) return;
+    this.recognitionPaused = true;
+    this.clearRestartTimer();
+    this.detachAndAbortRecognition();
+  }
+
+  public resumeRecognition(nextLang?: string | null): void {
+    if (!this.recognitionActive || !this.recognitionOptions) return;
+    if (nextLang) {
+      this.currentLang = nextLang;
+      this.recognitionOptions.lang = nextLang;
+    }
+    if (!this.recognitionPaused && this.recognition) return;
+    this.recognitionPaused = false;
+    this.clearRestartTimer();
+    this.spawnRecognitionInstance();
+  }
+
+  public stopRecognition(): void {
+    const opts = this.recognitionOptions;
+    const wasActive = this.recognitionActive || Boolean(this.recognition);
+    this.recognitionActive = false;
+    this.recognitionPaused = false;
+    this.consecutiveNetworkErrors = 0;
+    this.clearRestartTimer();
+    this.detachAndAbortRecognition();
+    this.recognitionOptions = null;
+    if (wasActive) {
+      opts?.onStatusChange?.(false);
+    }
   }
 
   public speakWithSynthesis(
@@ -190,18 +510,19 @@ export class SpeechSyncController {
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined' ||
       !text.trim()
     ) {
       return Promise.resolve();
     }
 
-    const targetLang = langOverride || this.currentLang;
+    const targetLang = langOverride || this.currentLang || 'en-US';
     this.cancelSynthesis();
 
     const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? 0.96));
     const pitch = Math.max(0.88, Math.min(1.15, options?.pitch ?? 1.04));
     const volume = Math.max(0.2, Math.min(1, options?.volume ?? 1));
-    const maxTimeoutMs = Math.max(1500, Math.min(12000, options?.maxDurationMs ?? 5000));
+    const maxTimeoutMs = Math.max(1500, Math.min(30000, options?.maxDurationMs ?? 25000));
 
     return new Promise((resolve) => {
       let settled = false;

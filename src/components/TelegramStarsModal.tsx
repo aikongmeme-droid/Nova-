@@ -370,7 +370,7 @@ export function TelegramStarsModal({
           <div className="grid grid-cols-2 gap-2 mb-4 text-xs">
             <div className="rounded-xl bg-white/[0.04] border border-white/10 px-3 py-2">
               <p className="text-[11px] text-white/55">
-                Free ({balance.dailyFreeMinutes ?? 30}m / 24h)
+                Free ({balance.dailyFreeMinutes ?? 15}m / 24h)
               </p>
               <p className="font-semibold text-[#24ff82] tabular-nums mt-0.5">
                 {formatBreakdownDuration(balance.freeSecondsRemaining)}

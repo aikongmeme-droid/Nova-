@@ -92,20 +92,23 @@ test('dispatchUserStateFlush uses sendBeacon on unload and falls back cleanly to
     telegramUserId: '999',
     sessionToken: 'tok_999',
     tzOffsetMinutes: 0,
-    remainingSeconds: 1500,
-    elapsedSeconds: 300,
+    remainingSeconds: 660,
+    elapsedSeconds: 240,
     sessionAction: 'stop',
     settings: { lockedLanguage: 'uz-UZ' },
-    history: [{ role: 'user', content: 'Hello after 5 minutes' }],
+    lastTopic: 'Practicing Uzbek greetings',
+    history: [{ role: 'user', content: 'Hello after 4 minutes' }],
   });
   const parsedStop = JSON.parse(stopBody) as {
     sessionAction?: string;
     elapsedSeconds?: number;
     remainingSeconds?: number;
+    lastTopic?: string;
     settings?: { lockedLanguage?: string | null };
   };
   assert.equal(parsedStop.sessionAction, 'stop');
-  assert.equal(parsedStop.elapsedSeconds, 300);
-  assert.equal(parsedStop.remainingSeconds, 1500);
+  assert.equal(parsedStop.elapsedSeconds, 240);
+  assert.equal(parsedStop.remainingSeconds, 660);
+  assert.equal(parsedStop.lastTopic, 'Practicing Uzbek greetings');
   assert.equal(parsedStop.settings?.lockedLanguage, 'uz-UZ');
 });
