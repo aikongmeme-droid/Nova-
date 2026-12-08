@@ -33,11 +33,17 @@ export interface DailyNotifUserSnapshot {
   telegramUserId?: string | null;
   first_name?: string | null;
   firstName?: string | null;
+  native_language?: string | null;
+  nativeLanguage?: string | null;
+  practice_language?: string | null;
+  practiceLanguage?: string | null;
   language?: string | null;
   last_topic?: string | null;
   lastTopic?: string | null;
   lastActiveAt?: number | null;
   last_active_at?: number | null;
+  lastUsageDate?: string | null;
+  last_usage_date?: string | null;
   updatedAt?: number | null;
   updated_at?: number | null;
   botBlocked?: boolean;
@@ -159,8 +165,12 @@ export function resolveEffectiveFirstName(user: DailyNotifUserSnapshot): string 
 
 export function resolveEffectiveUserLanguage(user: DailyNotifUserSnapshot): string {
   const candidates = [
+    user.native_language,
+    user.nativeLanguage,
     user.language,
     user.settings?.lockedLanguage,
+    user.practice_language,
+    user.practiceLanguage,
   ];
   for (const cand of candidates) {
     const normalized = normalizeToBcp47(cand);
@@ -252,6 +262,19 @@ export function evaluateDailyPushEligibility(
   );
 
   if (lastActivity > 0 && nowMs - lastActivity < inactiveThresholdMs) {
+    return {
+      eligible: false,
+      skipReason: 'still_active',
+      todayKey,
+      chatId,
+      firstName,
+      language,
+      lastTopic,
+    };
+  }
+
+  const lastUsageDate = (user.lastUsageDate ?? user.last_usage_date ?? '').trim();
+  if (lastActivity === 0 && lastUsageDate && lastUsageDate === todayKey) {
     return {
       eligible: false,
       skipReason: 'still_active',

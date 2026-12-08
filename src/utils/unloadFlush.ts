@@ -14,12 +14,10 @@ export interface UnloadStatePayloadParams {
   history?: unknown[];
 }
 
-const KEEPALIVE_SAFE_BODY_BYTES = 32_768;
-
 /**
- * Builds a keepalive/sendBeacon-safe JSON body for `/api/user-state`.
- * Ensures huge conversation histories never breach the 64KB browser keepalive/beacon quota
- * and drop the critical `remainingSeconds` update when refreshing or closing the page.
+ * Builds a compact keepalive/sendBeacon-safe JSON body for `/api/user-state`.
+ * Chat transcripts live permanently on-device (`localStorage`), so balance flushes
+ * never transmit chat history arrays to the server.
  */
 export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): string {
   const basePayload: Record<string, unknown> = {
@@ -34,16 +32,6 @@ export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): s
     ...(params.settings ? { settings: params.settings } : {}),
     ...(params.lastTopic !== undefined ? { lastTopic: params.lastTopic } : {}),
   };
-
-  if (Array.isArray(params.history) && params.history.length > 0) {
-    const withHistory = JSON.stringify({
-      ...basePayload,
-      history: params.history.slice(-20),
-    });
-    if (withHistory.length <= KEEPALIVE_SAFE_BODY_BYTES) {
-      return withHistory;
-    }
-  }
 
   return JSON.stringify(basePayload);
 }

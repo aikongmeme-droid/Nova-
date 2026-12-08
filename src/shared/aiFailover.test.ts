@@ -30,7 +30,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   });
 
   assert.equal(HISTORY_CONTEXT_LIMIT, 8);
-  assert.equal(AI_MAX_OUTPUT_TOKENS, 150);
+  assert.equal(AI_MAX_OUTPUT_TOKENS, 130);
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
@@ -40,8 +40,8 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
     'llama-3.1-8b-instant',
-    'llama-3.3-70b-versatile',
     'openai/gpt-oss-20b',
+    'llama-3.3-70b-versatile',
     'openai/gpt-oss-120b',
     'qwen/qwen3.8-27b',
   ]);
@@ -85,11 +85,11 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
 
   assert.equal(attempts[6].provider, 'groq');
   assert.equal(attempts[6].label, 'groq_secondary');
-  assert.equal(attempts[6].model, 'llama-3.3-70b-versatile');
+  assert.equal(attempts[6].model, 'openai/gpt-oss-20b');
 
   assert.equal(attempts[7].provider, 'groq');
   assert.equal(attempts[7].label, 'groq_tertiary');
-  assert.equal(attempts[7].model, 'openai/gpt-oss-20b');
+  assert.equal(attempts[7].model, 'llama-3.3-70b-versatile');
 
   assert.equal(attempts[8].provider, 'groq');
   assert.equal(attempts[8].label, 'groq_quaternary');
@@ -170,19 +170,32 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
     isLiveVoice: true,
   });
 
-  assert.ok(voicePrompt.includes('1–2 natural spoken sentences'));
+  assert.ok(voicePrompt.includes('1–3 natural spoken sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
   assert.ok(!voicePrompt.includes('MSG_02'));
   assert.ok(voicePrompt.includes('MSG_03'));
   assert.ok(voicePrompt.includes('MSG_10'));
-  assert.ok(livePrompt.includes('1–2 natural spoken sentences'));
+  assert.ok(livePrompt.includes('1–3 natural spoken sentences'));
   assert.ok(livePrompt.includes('I am Nova, your friend'));
   assert.ok(livePrompt.includes('practice any language'));
   assert.ok(livePrompt.includes('What is your name?'));
   assert.ok(livePrompt.includes('Nice to meet you, [Name]! How can I help you?'));
   assert.ok(livePrompt.includes('Once locked, ignore unrelated foreign speech and switch strictly on explicit user command'));
   assert.ok(livePrompt.includes('Strictly execute every explicit user command'));
+
+  const personalizedPrompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [],
+    firstName: 'Alisher',
+    nativeLanguage: 'uz',
+    practiceLanguage: 'en-US',
+    lockedLanguage: 'en-US',
+    isLiveVoice: false,
+  });
+  assert.ok(personalizedPrompt.includes('USER NAME: Alisher'));
+  assert.ok(personalizedPrompt.includes('NATIVE LANGUAGE: uz'));
+  assert.ok(personalizedPrompt.includes('PRACTICE LANGUAGE: en-US'));
 
   const knownNameFollowup = buildNovaSystemInstruction({
     memories: [{ fact: "User's name is Timur" }],
@@ -220,11 +233,16 @@ test('hasAnyAiProviderConfigured detects single GEMINI_API_KEY or GROQ_API_KEY',
   assert.equal(hasAnyAiProviderConfigured({ GROQ_API_KEY: 'gk' }), true);
 });
 
-test('isRetryableAiFailure identifies 503, 429, 504, timeouts, and unavailable upstream states', () => {
+test('isRetryableAiFailure identifies 404, 503, 429, 504, timeouts, and unavailable upstream states', () => {
+  assert.equal(isRetryableAiFailure(404), true);
   assert.equal(isRetryableAiFailure(503), true);
   assert.equal(isRetryableAiFailure(429), true);
   assert.equal(isRetryableAiFailure(504), true);
   assert.equal(isRetryableAiFailure(400), false);
+  assert.equal(
+    isRetryableAiFailure(new Error('Gemini API error 404: model_not_found')),
+    true
+  );
   assert.equal(
     isRetryableAiFailure(new Error('Gemini API error 503: {"error":{"code":503,"status":"UNAVAILABLE"}}')),
     true

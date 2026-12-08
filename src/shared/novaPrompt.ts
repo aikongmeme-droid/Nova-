@@ -10,6 +10,9 @@ import {
 export function buildNovaSystemInstruction(params: {
   memories: Array<{ fact: string }>;
   recentMessages: Array<{ role: string; content: string }>;
+  firstName?: string | null;
+  nativeLanguage?: string | null;
+  practiceLanguage?: string | null;
   lastTopic?: string | null;
   lockedLanguage?: string | null;
   hintLanguage?: string | null;
@@ -23,6 +26,7 @@ export function buildNovaSystemInstruction(params: {
       ? `\nMEMORIES:\n${params.memories.slice(0, 12).map((m) => `- ${m.fact}`).join('\n')}`
       : '\nMEMORIES: none yet.';
 
+  const cleanProfileName = params.firstName?.trim() || '';
   const lastTopicLine = params.lastTopic?.trim()
     ? `\nLAST TOPIC: ${params.lastTopic.trim()}`
     : '';
@@ -43,7 +47,20 @@ export function buildNovaSystemInstruction(params: {
     ? `${langSpec.englishName} (${langSpec.bcp47})`
     : params.lockedLanguage || null;
 
-  const knownUserName = extractKnownUserName(params.memories);
+  const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
+  const userNameLine = knownUserName ? `\nUSER NAME: ${knownUserName}` : '';
+  const nativeLangLine = params.nativeLanguage?.trim()
+    ? `\nNATIVE LANGUAGE: ${params.nativeLanguage.trim()}`
+    : '';
+  const effectivePracticeLang =
+    params.lockedLanguage ||
+    (typeof params.practiceLanguage === 'string' && params.practiceLanguage.trim()
+      ? params.practiceLanguage.trim()
+      : null);
+  const practiceLangLine = effectivePracticeLang
+    ? `\nPRACTICE LANGUAGE: ${effectivePracticeLang}`
+    : '';
+  const profileBlock = `${nativeLangLine}${practiceLangLine}`;
   const isFirstConversation = params.recentMessages.length === 0;
   const lastAssistantMsg =
     [...params.recentMessages].reverse().find((m) => m.role === 'assistant')?.content ?? '';
@@ -70,7 +87,8 @@ export function buildNovaSystemInstruction(params: {
 
   const languageRuleBlock = lockedLabel
     ? `STRICT LOCKED LANGUAGE (${lockedLabel} — COMMAND-ONLY SWITCH):
-- Always speak 100% natively in ${lockedLabel}.
+- Always speak natively in ${lockedLabel} as the active PRACTICE LANGUAGE.
+- If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully while keeping ${lockedLabel} active — do NOT switch away from ${lockedLabel}.
 - Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
 - Switch ONLY when user explicitly commands switching to another world language${
         params.isLiveVoice
@@ -79,6 +97,7 @@ export function buildNovaSystemInstruction(params: {
       }`
     : `AUTO-DETECT & STRICT LOCK (ANY WORLD LANGUAGE):
 - Detect user's first spoken/written language (180+ world languages), reply natively in THAT language, and lock onto it.
+- If the user mixes in their NATIVE LANGUAGE asking for help or translation, answer helpfully without losing their locked practice language.
 - Once locked, ignore unrelated foreign speech and switch strictly on explicit user command.${
         params.isLiveVoice
           ? ' Call `switch_language` immediately.'
@@ -108,7 +127,7 @@ ${languageRuleBlock}
 ${nativeCoachBlock}
 ${personalityBlock}
 SPOKEN BREVITY:
-- Keep every reply crisp (**1–2 natural spoken sentences**, 2–3 short sentences only for Step 1 friend intro). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
+- Keep every reply crisp (1–3 natural spoken sentences, ideally 1–2 short sentences). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
 
 EMOTIONS:
 ${paletteGuide}
@@ -118,5 +137,5 @@ ${
     ? `LIVE VOICE: Pure native pronunciation with zero foreign accent. Call \`set_emotion\` when emotion shifts.`
     : `JSON EMOTIONS: Pick accurate nuanced \`emotionId\` from above (and optional \`secondaryEmotionId\` if tone shifts).`
 }
-${memoryBlock}${lastTopicLine}${historyBlock}`;
+${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
 }

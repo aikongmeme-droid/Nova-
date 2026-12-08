@@ -33,25 +33,22 @@ export interface EdgeD1Database {
   ): Promise<Array<EdgeD1Result<T>>>;
 }
 
+/**
+ * Exact 10-column permanent `users` table row in Cloudflare D1 (`DB`).
+ * Zero chat transcripts or message logs are stored in D1.
+ */
 export interface D1UserRow {
   chat_id: string;
   first_name: string | null;
-  language: string | null;
+  native_language?: string | null;
+  practice_language?: string | null;
+  language?: string | null;
   registered_at: string;
   purchased_seconds: number;
   daily_used_seconds: number;
   last_usage_date: string;
-  last_topic: string | null;
   last_reminded_date: string | null;
   blocked: number;
-  today_messages: string;
-  last_active_at: number;
-  active_session_start: number | null;
-  settings_json: string;
-  memories_json: string;
-  payments_json: string;
-  minute_ledger_json: string;
-  updated_at: number;
 }
 
 export interface D1PaymentOrderRow {
@@ -70,37 +67,20 @@ export interface D1PaymentOrderRow {
   paid_at: number | null;
 }
 
-export interface D1TodayMessage {
-  id: number;
-  role: 'user' | 'assistant';
-  content: string;
-  language: string | null;
-  emotion: string | null;
-  createdAt: number;
-}
-
 const ensuredD1Set = new WeakSet<object>();
 
 export const D1_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS users (
     chat_id TEXT PRIMARY KEY,
-    first_name TEXT,
-    language TEXT,
+    first_name TEXT NOT NULL DEFAULT '',
+    native_language TEXT NOT NULL DEFAULT 'en',
+    practice_language TEXT NOT NULL DEFAULT 'en-US',
     registered_at TEXT NOT NULL,
     purchased_seconds INTEGER NOT NULL DEFAULT 0,
     daily_used_seconds INTEGER NOT NULL DEFAULT 0,
-    last_usage_date TEXT NOT NULL,
-    last_topic TEXT,
-    last_reminded_date TEXT,
-    blocked INTEGER NOT NULL DEFAULT 0,
-    today_messages TEXT NOT NULL DEFAULT '[]',
-    last_active_at INTEGER NOT NULL DEFAULT 0,
-    active_session_start INTEGER,
-    settings_json TEXT NOT NULL DEFAULT '{}',
-    memories_json TEXT NOT NULL DEFAULT '[]',
-    payments_json TEXT NOT NULL DEFAULT '[]',
-    minute_ledger_json TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL DEFAULT 0
+    last_usage_date TEXT NOT NULL DEFAULT '',
+    last_reminded_date TEXT NOT NULL DEFAULT '',
+    blocked INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_users_daily_cron ON users(blocked, last_reminded_date, last_usage_date)`,
   `CREATE TABLE IF NOT EXISTS payment_orders (
@@ -132,6 +112,20 @@ export async function ensureD1Schema(db: EdgeD1Database): Promise<void> {
   for (const sql of D1_SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
   }
+  try {
+    const info = await db.prepare(`PRAGMA table_info(users)`).all<{ name?: string }>();
+    const cols = new Set((info.results || []).map((c) => c?.name || ''));
+    if (cols.size > 0) {
+      if (!cols.has('native_language')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN native_language TEXT NOT NULL DEFAULT 'en'`).run();
+      }
+      if (!cols.has('practice_language')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN practice_language TEXT NOT NULL DEFAULT 'en-US'`).run();
+      }
+    }
+  } catch {
+    // Ignore PRAGMA introspection limitations in non-SQLite mocks
+  }
   ensuredD1Set.add(db);
 }
 
@@ -156,7 +150,10 @@ function parseYyyyMmDdUtcMs(dateKey: string): number | null {
 /**
  * Parses `registered_at` (ISO 8601 string or numeric ms string) into Unix ms.
  */
-export function parseRegisteredAtMs(registeredAt: string | number | null | undefined, fallbackMs = Date.now()): number {
+export function parseRegisteredAtMs(
+  registeredAt: string | number | null | undefined,
+  fallbackMs = Date.now()
+): number {
   if (typeof registeredAt === 'number' && Number.isFinite(registeredAt) && registeredAt > 0) {
     return registeredAt;
   }
@@ -211,39 +208,9 @@ export function resolveD1DailyFreeAllowance(
   };
 }
 
-export function parseTodayMessagesJson(rawJson: string | null | undefined): D1TodayMessage[] {
-  if (!rawJson || typeof rawJson !== 'string') return [];
-  try {
-    const parsed = JSON.parse(rawJson);
-    if (!Array.isArray(parsed)) return [];
-    const out: D1TodayMessage[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue;
-      const obj = item as Record<string, unknown>;
-      const role = obj.role === 'user' || obj.role === 'assistant' ? obj.role : null;
-      const content = typeof obj.content === 'string' ? obj.content.trim() : '';
-      if (!role || !content) continue;
-      out.push({
-        id: typeof obj.id === 'number' && Number.isFinite(obj.id) ? obj.id : Date.now(),
-        role,
-        content,
-        language: typeof obj.language === 'string' ? obj.language : null,
-        emotion: typeof obj.emotion === 'string' ? obj.emotion : null,
-        createdAt:
-          typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
-            ? obj.createdAt
-            : Date.now(),
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 /**
- * Extracts a concise 1–2 sentence topic summary from `today_messages` before clearing it
- * on day rollover or Cron cleanup, preserving `existingLastTopic` when today had no chat.
+ * Extracts a concise 1–2 sentence in-request topic summary from client history
+ * (not stored in D1 — used purely for in-memory AI prompt context if provided).
  */
 export function extractConciseLastTopic(
   messages: Array<{ role: string; content: string }>,
@@ -290,10 +257,9 @@ export function extractConciseLastTopic(
 
 /**
  * Applies the strict 1-day rollover rule when `todayDateKey !== row.last_usage_date`:
- * 1) Summarizes `today_messages` into permanent `last_topic` BEFORE clearing.
- * 2) Clears `today_messages` = '[]'.
- * 3) Resets `daily_used_seconds` = 0 and updates `last_usage_date` = `todayDateKey`.
- * 4) Leaves `first_name`, `language`, `registered_at`, `purchased_seconds`, `last_reminded_date`, and `blocked` untouched.
+ * 1) Resets `daily_used_seconds` = 0 and sets `last_usage_date` = `todayDateKey`.
+ * 2) Leaves `first_name`, `native_language`, `practice_language`, `registered_at`,
+ *    `purchased_seconds`, `last_reminded_date`, and `blocked` permanently untouched.
  */
 export function applyD1DailyRolloverIfNeeded(
   row: D1UserRow,
@@ -304,15 +270,10 @@ export function applyD1DailyRolloverIfNeeded(
     return { row, didRollover: false };
   }
 
-  const priorMessages = parseTodayMessagesJson(row.today_messages);
-  const nextLastTopic = extractConciseLastTopic(priorMessages, row.last_topic);
-
   const nextRow: D1UserRow = {
     ...row,
     daily_used_seconds: 0,
     last_usage_date: todayDateKey,
-    last_topic: nextLastTopic,
-    today_messages: '[]',
   };
   return { row: nextRow, didRollover: true };
 }
@@ -365,7 +326,6 @@ export function deductD1UsageSeconds(
     ...row,
     daily_used_seconds: Math.min(allowance.dailyFreeSeconds, currentUsed + fromFree),
     purchased_seconds: purchasedLeft,
-    updated_at: nowMs,
   };
 
   return {
@@ -379,88 +339,92 @@ export function deductD1UsageSeconds(
   };
 }
 
+const USER_SELECT_SQL = `
+  SELECT chat_id,
+         first_name,
+         native_language,
+         practice_language,
+         registered_at,
+         purchased_seconds,
+         daily_used_seconds,
+         last_usage_date,
+         last_reminded_date,
+         blocked
+  FROM users
+`;
+
+function normalizeLoadedD1Row(row: D1UserRow): D1UserRow {
+  const nativeLanguage = (row.native_language ?? row.language ?? 'en').trim() || 'en';
+  const practiceLanguage = (row.practice_language ?? row.language ?? 'en-US').trim() || 'en-US';
+  return {
+    chat_id: row.chat_id,
+    first_name: row.first_name ?? '',
+    native_language: nativeLanguage,
+    practice_language: practiceLanguage,
+    registered_at: row.registered_at,
+    purchased_seconds: Math.max(0, Math.floor(row.purchased_seconds || 0)),
+    daily_used_seconds: Math.max(0, Math.floor(row.daily_used_seconds || 0)),
+    last_usage_date: row.last_usage_date ?? '',
+    last_reminded_date: row.last_reminded_date ?? '',
+    blocked: row.blocked ? 1 : 0,
+  };
+}
+
 export async function getD1UserByChatId(
   db: EdgeD1Database,
   chatId: string
 ): Promise<D1UserRow | null> {
   await ensureD1Schema(db);
   const row = await db
-    .prepare(
-      `SELECT chat_id, first_name, language, registered_at, purchased_seconds,
-              daily_used_seconds, last_usage_date, last_topic, last_reminded_date,
-              blocked, today_messages, last_active_at, active_session_start,
-              settings_json, memories_json, payments_json, minute_ledger_json, updated_at
-       FROM users
-       WHERE chat_id = ?`
-    )
+    .prepare(`${USER_SELECT_SQL} WHERE chat_id = ?`)
     .bind(chatId)
     .first<D1UserRow>();
-  return row ?? null;
+  return row ? normalizeLoadedD1Row(row) : null;
 }
 
 export async function upsertD1User(db: EdgeD1Database, row: D1UserRow): Promise<void> {
   await ensureD1Schema(db);
+  const nativeLang = (row.native_language ?? row.language ?? 'en').trim() || 'en';
+  const practiceLang = (row.practice_language ?? row.language ?? 'en-US').trim() || 'en-US';
+  const firstName = (row.first_name ?? '').trim();
+  const lastUsageDate = row.last_usage_date ?? '';
+  const lastRemindedDate = (row.last_reminded_date ?? '').trim();
+
   await db
     .prepare(
       `INSERT INTO users (
-        chat_id, first_name, language, registered_at, purchased_seconds,
-        daily_used_seconds, last_usage_date, last_topic, last_reminded_date,
-        blocked, today_messages, last_active_at, active_session_start,
-        settings_json, memories_json, payments_json, minute_ledger_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        chat_id, first_name, native_language, practice_language, registered_at,
+        purchased_seconds, daily_used_seconds, last_usage_date, last_reminded_date, blocked
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chat_id) DO UPDATE SET
         first_name = excluded.first_name,
-        language = excluded.language,
+        native_language = excluded.native_language,
+        practice_language = excluded.practice_language,
         purchased_seconds = excluded.purchased_seconds,
         daily_used_seconds = excluded.daily_used_seconds,
         last_usage_date = excluded.last_usage_date,
-        last_topic = excluded.last_topic,
         last_reminded_date = excluded.last_reminded_date,
-        blocked = excluded.blocked,
-        today_messages = excluded.today_messages,
-        last_active_at = excluded.last_active_at,
-        active_session_start = excluded.active_session_start,
-        settings_json = excluded.settings_json,
-        memories_json = excluded.memories_json,
-        payments_json = excluded.payments_json,
-        minute_ledger_json = excluded.minute_ledger_json,
-        updated_at = excluded.updated_at`
+        blocked = excluded.blocked`
     )
     .bind(
       row.chat_id,
-      row.first_name,
-      row.language,
+      firstName,
+      nativeLang,
+      practiceLang,
       row.registered_at,
       Math.max(0, Math.floor(row.purchased_seconds)),
       Math.max(0, Math.floor(row.daily_used_seconds)),
-      row.last_usage_date,
-      row.last_topic,
-      row.last_reminded_date,
-      row.blocked ? 1 : 0,
-      row.today_messages || '[]',
-      Math.max(0, Math.floor(row.last_active_at)),
-      row.active_session_start ?? null,
-      row.settings_json || '{}',
-      row.memories_json || '[]',
-      row.payments_json || '[]',
-      row.minute_ledger_json || '[]',
-      Math.max(0, Math.floor(row.updated_at))
+      lastUsageDate,
+      lastRemindedDate,
+      row.blocked ? 1 : 0
     )
     .run();
 }
 
 export async function listD1Users(db: EdgeD1Database): Promise<D1UserRow[]> {
   await ensureD1Schema(db);
-  const res = await db
-    .prepare(
-      `SELECT chat_id, first_name, language, registered_at, purchased_seconds,
-              daily_used_seconds, last_usage_date, last_topic, last_reminded_date,
-              blocked, today_messages, last_active_at, active_session_start,
-              settings_json, memories_json, payments_json, minute_ledger_json, updated_at
-       FROM users`
-    )
-    .all<D1UserRow>();
-  return Array.isArray(res.results) ? res.results : [];
+  const res = await db.prepare(USER_SELECT_SQL).all<D1UserRow>();
+  return Array.isArray(res.results) ? res.results.map(normalizeLoadedD1Row) : [];
 }
 
 export async function updateD1UserAfterRollover(
@@ -472,18 +436,12 @@ export async function updateD1UserAfterRollover(
     .prepare(
       `UPDATE users
        SET daily_used_seconds = ?,
-           last_usage_date = ?,
-           last_topic = ?,
-           today_messages = ?,
-           updated_at = ?
+           last_usage_date = ?
        WHERE chat_id = ?`
     )
     .bind(
       Math.max(0, Math.floor(row.daily_used_seconds)),
       row.last_usage_date,
-      row.last_topic,
-      row.today_messages || '[]',
-      Math.max(0, Math.floor(row.updated_at)),
       row.chat_id
     )
     .run();
@@ -494,37 +452,40 @@ export async function markD1UserReminded(
   chatId: string,
   remindedDate: string,
   firstName?: string | null,
-  language?: string | null,
-  lastTopic?: string | null
+  nativeLanguage?: string | null
 ): Promise<void> {
   await ensureD1Schema(db);
+  const cleanFirstName =
+    typeof firstName === 'string' && firstName.trim() ? firstName.trim() : null;
+  const cleanLang =
+    typeof nativeLanguage === 'string' && nativeLanguage.trim()
+      ? nativeLanguage.trim()
+      : null;
+
   await db
     .prepare(
       `UPDATE users
        SET last_reminded_date = ?,
-           first_name = COALESCE(first_name, ?),
-           language = COALESCE(?, language),
-           last_topic = COALESCE(last_topic, ?)
+           first_name = CASE WHEN first_name = '' AND ? IS NOT NULL THEN ? ELSE first_name END,
+           native_language = CASE WHEN native_language = '' AND ? IS NOT NULL THEN ? ELSE native_language END
        WHERE chat_id = ?`
     )
-    .bind(remindedDate, firstName ?? null, language ?? null, lastTopic ?? null, chatId)
+    .bind(remindedDate, cleanFirstName, cleanFirstName, cleanLang, cleanLang, chatId)
     .run();
 }
 
 export async function markD1UserBlocked(
   db: EdgeD1Database,
-  chatId: string,
-  nowMs = Date.now()
+  chatId: string
 ): Promise<void> {
   await ensureD1Schema(db);
   await db
     .prepare(
       `UPDATE users
-       SET blocked = 1,
-           updated_at = ?
+       SET blocked = 1
        WHERE chat_id = ?`
     )
-    .bind(Math.floor(nowMs), chatId)
+    .bind(chatId)
     .run();
 }
 

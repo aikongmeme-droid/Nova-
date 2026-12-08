@@ -54,13 +54,19 @@ import {
   setStoredSessionToken,
 } from './utils/clientIdentity';
 import {
+  type MicPermissionState,
   SpeechSyncController,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
+  queryMicPermissionState,
 } from './utils/speechSync';
 import type { VoiceInitPhase } from './utils/voicePipeline';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
-import { loadLocalUserState, saveLocalUserState } from './utils/userStateStorage';
+import {
+  loadLocalUserState,
+  mergeChatHistoryLocally,
+  saveLocalUserState,
+} from './utils/userStateStorage';
 import { SILENCE_AUTO_STOP_MS, SilenceAutoStopTracker } from './utils/silenceTimeout';
 import {
   buildKeepaliveUserStateBody,
@@ -73,6 +79,7 @@ import {
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
 
+const ACTIVE_CALL_SYNC_INTERVAL_MS = 18_000;
 const BUFFER_SYNC_INTERVAL_MS = 240_000;
 
 interface BalanceState {
@@ -167,6 +174,7 @@ export default function App() {
   const [sendingText, setSendingText] = useState<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
   const speakingMessageIdRef = useRef<number | null>(null);
+  const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
 
@@ -174,6 +182,7 @@ export default function App() {
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController(''));
   const inFlightVoiceTurnRef = useRef<boolean>(false);
   const hasUnsyncedStateRef = useRef<boolean>(false);
+  const lastD1FlushAtRef = useRef<number>(Date.now());
   const lastTopicRef = useRef<string | null>(null);
   const audioPulseTimerRef = useRef<number | null>(null);
   const voiceSessionSeqRef = useRef<number>(0);
@@ -332,6 +341,7 @@ export default function App() {
 
       callElapsedSecondsRef.current = 0;
       hasUnsyncedStateRef.current = false;
+      lastD1FlushAtRef.current = Date.now();
 
       const flushPayload = {
         userId: id.userId,
@@ -346,7 +356,6 @@ export default function App() {
           lockedLanguage: lockedLanguageRef.current,
         },
         lastTopic: lastTopicRef.current,
-        history: historyRef.current,
       };
 
       if (options?.isUnloading) {
@@ -379,18 +388,23 @@ export default function App() {
             return next;
           });
         }
-        if (Array.isArray(data?.payments)) setPayments(data.payments as PaymentHistoryItem[]);
-        if (Array.isArray(data?.minuteLedger)) {
+        if (Array.isArray(data?.payments) && data.payments.length > 0) {
+          paymentsRef.current = data.payments as PaymentHistoryItem[];
+          setPayments(data.payments as PaymentHistoryItem[]);
+        }
+        if (Array.isArray(data?.minuteLedger) && data.minuteLedger.length > 0) {
+          minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
           setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
         }
-        if (
-          Array.isArray(data?.history) &&
-          data.history.length >= historyRef.current.length
-        ) {
-          historyRef.current = data.history as HistoryMessage[];
-          setHistory(data.history as HistoryMessage[]);
+        if (Array.isArray(data?.history) && data.history.length > 0) {
+          const merged = mergeChatHistoryLocally(
+            historyRef.current,
+            data.history as HistoryMessage[]
+          );
+          historyRef.current = merged;
+          setHistory(merged);
         }
-        if (Array.isArray(data?.memories)) {
+        if (Array.isArray(data?.memories) && data.memories.length > 0) {
           memoriesRef.current = data.memories as MemoryFact[];
           setMemories(data.memories as MemoryFact[]);
         }
@@ -476,9 +490,13 @@ export default function App() {
             ? 'SPEAKING'
             : resolvedStatus === 'thinking'
               ? 'THINKING'
-              : resolvedStatus === 'listening' || resolvedStatus === 'connecting'
-                ? 'LISTENING'
-                : 'IDLE';
+              : resolvedStatus === 'muted'
+                ? 'MUTED'
+                : resolvedStatus === 'paused'
+                  ? 'PAUSED'
+                  : resolvedStatus === 'listening' || resolvedStatus === 'connecting'
+                    ? 'LISTENING'
+                    : 'IDLE';
         voiceStateRef.current = mappedState;
         setVoiceState(mappedState);
       };
@@ -572,35 +590,71 @@ export default function App() {
       if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
         setTelegramBotUsername(data.telegramBotUsername);
       }
+      const resolvedUid = identityRef.current.userId;
+      const localSnap = loadLocalUserState(resolvedUid) ?? cachedLocal;
+
+      const serverHistory = Array.isArray(data.history)
+        ? (data.history as HistoryMessage[])
+        : [];
+      const mergedHistory = mergeChatHistoryLocally(localSnap?.history ?? [], serverHistory);
+      historyRef.current = mergedHistory;
+      setHistory(mergedHistory);
+
+      const serverMemories = Array.isArray(data.memories) ? (data.memories as MemoryFact[]) : [];
+      const nextMemories = serverMemories.length > 0 ? serverMemories : (localSnap?.memories ?? []);
+      memoriesRef.current = nextMemories;
+      setMemories(nextMemories);
+
+      const serverPayments = Array.isArray(data.payments)
+        ? (data.payments as PaymentHistoryItem[])
+        : [];
+      const nextPayments =
+        serverPayments.length > 0 ? serverPayments : (localSnap?.payments ?? []);
+      paymentsRef.current = nextPayments;
+      setPayments(nextPayments);
+
+      const rawLedger = Array.isArray(data.minuteLedger)
+        ? (data.minuteLedger as MinuteLedgerItem[])
+        : Array.isArray(data.balanceHistory)
+          ? (data.balanceHistory as MinuteLedgerItem[])
+          : [];
+      const nextLedger = rawLedger.length > 0 ? rawLedger : (localSnap?.minuteLedger ?? []);
+      minuteLedgerRef.current = nextLedger;
+      setMinuteLedger(nextLedger);
+
       if (typeof data.lastTopic === 'string' && data.lastTopic) {
         lastTopicRef.current = data.lastTopic;
+      } else if (localSnap?.lastTopic) {
+        lastTopicRef.current = localSnap.lastTopic;
       }
-      if (Array.isArray(data.history)) {
-        historyRef.current = data.history as HistoryMessage[];
-        setHistory(data.history as HistoryMessage[]);
-      }
-      if (Array.isArray(data.memories)) {
-        memoriesRef.current = data.memories as MemoryFact[];
-        setMemories(data.memories as MemoryFact[]);
-      }
-      if (Array.isArray(data.payments)) setPayments(data.payments as PaymentHistoryItem[]);
-      if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
-        setMinuteLedger((data.minuteLedger ?? data.balanceHistory) as MinuteLedgerItem[]);
-      }
+
       if (data.settings && typeof data.settings === 'object') {
         const s = data.settings as Record<string, unknown>;
-        setMemoryEnabled(Boolean(s.memoryEnabled));
-        setSubtitlesEnabled(Boolean(s.subtitlesEnabled));
-        if (s.lockedLanguage === null) {
-          lockedLanguageRef.current = null;
-          setLockedLanguage(null);
-        } else if (typeof s.lockedLanguage === 'string' && s.lockedLanguage) {
-          lockedLanguageRef.current = s.lockedLanguage;
-          setLockedLanguage(s.lockedLanguage);
-          speechSyncRef.current.setLanguage(s.lockedLanguage);
+        setMemoryEnabled(
+          localSnap?.settings ? Boolean(localSnap.settings.memoryEnabled) : Boolean(s.memoryEnabled)
+        );
+        setSubtitlesEnabled(
+          localSnap?.settings
+            ? Boolean(localSnap.settings.subtitlesEnabled)
+            : Boolean(s.subtitlesEnabled)
+        );
+        const serverLockedLang =
+          typeof s.lockedLanguage === 'string' && s.lockedLanguage ? s.lockedLanguage : null;
+        const effectiveLocked = serverLockedLang ?? localSnap?.settings?.lockedLanguage ?? null;
+        lockedLanguageRef.current = effectiveLocked;
+        setLockedLanguage(effectiveLocked);
+        if (effectiveLocked) {
+          speechSyncRef.current.setLanguage(effectiveLocked);
         }
-        if (typeof s.personalityArchetype === 'string' && s.personalityArchetype) {
-          const normalized = normalizePersonalityArchetype(s.personalityArchetype);
+        const rawArchetype =
+          localSnap?.settings?.personalityArchetype &&
+          localSnap.settings.personalityArchetype !== 'adaptive'
+            ? localSnap.settings.personalityArchetype
+            : typeof s.personalityArchetype === 'string' && s.personalityArchetype
+              ? s.personalityArchetype
+              : localSnap?.settings?.personalityArchetype;
+        if (typeof rawArchetype === 'string' && rawArchetype) {
+          const normalized = normalizePersonalityArchetype(rawArchetype);
           personalityArchetypeRef.current = normalized;
           setPersonalityArchetype(normalized);
           const spec = getPersonalityArchetypeSpec(normalized);
@@ -613,6 +667,14 @@ export default function App() {
           const traits = s.personalityTraits as PersonalityTraits;
           personalityTraitsRef.current = traits;
           setPersonalityTraits(traits);
+        }
+      } else if (localSnap?.settings) {
+        setMemoryEnabled(Boolean(localSnap.settings.memoryEnabled));
+        setSubtitlesEnabled(Boolean(localSnap.settings.subtitlesEnabled));
+        lockedLanguageRef.current = localSnap.settings.lockedLanguage ?? null;
+        setLockedLanguage(localSnap.settings.lockedLanguage ?? null);
+        if (localSnap.settings.lockedLanguage) {
+          speechSyncRef.current.setLanguage(localSnap.settings.lockedLanguage);
         }
       }
     };
@@ -678,38 +740,6 @@ export default function App() {
 
       applyServerStatePayload(stateData);
 
-      // Push offline local history ONLY if non-empty local cache has messages server lacks
-      const resolvedUid = identityRef.current.userId;
-      const localAfterId = loadLocalUserState(resolvedUid);
-      const serverHistLen = Array.isArray(stateData.history) ? stateData.history.length : 0;
-      if (localAfterId && localAfterId.history.length > serverHistLen) {
-        try {
-          const syncRes = await fetch('/api/user-state', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(identityRef.current.sessionToken
-                ? { 'x-nova-session': identityRef.current.sessionToken }
-                : {}),
-            },
-            body: JSON.stringify({
-              userId: resolvedUid,
-              telegram_user_id: identityRef.current.telegramUserId,
-              tgInitData: identityRef.current.tgInitData,
-              tzOffsetMinutes: identityRef.current.tzOffsetMinutes,
-              history: localAfterId.history,
-              lastTopic: localAfterId.lastTopic ?? null,
-            }),
-          });
-          if (syncRes.ok) {
-            const syncedData = (await syncRes.json()) as Record<string, unknown>;
-            applyServerStatePayload(syncedData);
-          }
-        } catch {
-          // ignore transient history sync error
-        }
-      }
-
       stateHydratedRef.current = true;
       setBalanceLoaded(true);
     };
@@ -761,14 +791,23 @@ export default function App() {
     };
   }, [applyEmotionState, stopAllAudioPipeline]);
 
-  // Periodic 4-minute buffered D1/KV sync to keep Cloudflare writes minimal
+  // Query browser microphone permission status passively on mount
+  useEffect(() => {
+    void queryMicPermissionState().then(setMicPermission);
+  }, []);
+
+  // Periodic D1 flush: every 20s during active voice calls, 240s while idle to conserve writes
   useEffect(() => {
     const syncTimer = window.setInterval(() => {
       if (!stateHydratedRef.current) return;
-      if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+      if (!hasUnsyncedStateRef.current && callElapsedSecondsRef.current === 0) return;
+      const cadenceMs = isActiveRef.current
+        ? ACTIVE_CALL_SYNC_INTERVAL_MS
+        : BUFFER_SYNC_INTERVAL_MS;
+      if (Date.now() - lastD1FlushAtRef.current >= cadenceMs) {
         void flushBufferedUserState();
       }
-    }, BUFFER_SYNC_INTERVAL_MS);
+    }, ACTIVE_CALL_SYNC_INTERVAL_MS);
 
     return () => window.clearInterval(syncTimer);
   }, [flushBufferedUserState]);
@@ -826,13 +865,15 @@ export default function App() {
     };
   }, [persistLocalSnapshot, stopAllAudioPipeline]);
 
-  // Local 1-second smooth countdown ONLY while microphone voice session is actively running
+  // Active call state keeps Stop & Mute/Resume visible; billing and silence auto-stop pause when muted or paused
   const isMicActive =
     isActiveRef.current &&
     (status === 'connecting' ||
       status === 'listening' ||
       status === 'thinking' ||
-      status === 'speaking');
+      status === 'speaking' ||
+      status === 'muted' ||
+      status === 'paused');
 
   const isMicBillingActive =
     isActiveRef.current &&
@@ -886,7 +927,7 @@ export default function App() {
 
   // Automatically disconnect microphone if user remains silent for more than 30 seconds while listening
   useEffect(() => {
-    if (!isMicActive) {
+    if (!isMicBillingActive) {
       silenceTrackerRef.current.reset();
       return;
     }
@@ -905,7 +946,7 @@ export default function App() {
     }, 500);
 
     return () => window.clearInterval(silenceCheckInterval);
-  }, [isMicActive, stopAllAudioPipeline]);
+  }, [isMicBillingActive, stopAllAudioPipeline]);
 
   const refreshHistoryFromServer = useCallback(async () => {
     if (!stateHydratedRef.current) return;
@@ -932,20 +973,28 @@ export default function App() {
           return next;
         });
       }
-      if (Array.isArray(data.history)) {
-        const serverHistory = data.history as HistoryMessage[];
-        if (
-          data.didDailyReset ||
-          serverHistory.length >= historyRef.current.length
-        ) {
-          historyRef.current = serverHistory;
-          setHistory(serverHistory);
-        }
+      if (Array.isArray(data.history) && data.history.length > 0) {
+        const merged = mergeChatHistoryLocally(
+          historyRef.current,
+          data.history as HistoryMessage[]
+        );
+        historyRef.current = merged;
+        setHistory(merged);
       }
-      if (Array.isArray(data.memories)) setMemories(data.memories);
-      if (Array.isArray(data.payments)) setPayments(data.payments);
-      if (Array.isArray(data.minuteLedger) || Array.isArray(data.balanceHistory)) {
-        setMinuteLedger(data.minuteLedger ?? data.balanceHistory);
+      if (Array.isArray(data.memories) && data.memories.length > 0) {
+        memoriesRef.current = data.memories as MemoryFact[];
+        setMemories(data.memories as MemoryFact[]);
+      }
+      if (Array.isArray(data.payments) && data.payments.length > 0) {
+        paymentsRef.current = data.payments as PaymentHistoryItem[];
+        setPayments(data.payments as PaymentHistoryItem[]);
+      }
+      if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
+        minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
+        setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
+      } else if (Array.isArray(data.balanceHistory) && data.balanceHistory.length > 0) {
+        minuteLedgerRef.current = data.balanceHistory as MinuteLedgerItem[];
+        setMinuteLedger(data.balanceHistory as MinuteLedgerItem[]);
       }
     } catch {
       // ignore
@@ -1105,33 +1154,38 @@ export default function App() {
           return next;
         });
       }
-      if (typeof data.lastTopic === 'string') {
+      if (typeof data.lastTopic === 'string' && data.lastTopic) {
         lastTopicRef.current = data.lastTopic;
-        hasUnsyncedStateRef.current = true;
       }
-      if (Array.isArray(data.history)) {
-        historyRef.current = data.history as HistoryMessage[];
-        setHistory(data.history as HistoryMessage[]);
-        hasUnsyncedStateRef.current = true;
+      if (Array.isArray(data.history) && data.history.length > 0) {
+        const merged = mergeChatHistoryLocally(
+          historyRef.current,
+          data.history as HistoryMessage[]
+        );
+        historyRef.current = merged;
+        setHistory(merged);
       }
-      if (Array.isArray(data.memories)) {
+      if (Array.isArray(data.memories) && data.memories.length > 0) {
         memoriesRef.current = data.memories as MemoryFact[];
         setMemories(data.memories as MemoryFact[]);
       }
-      if (Array.isArray(data.payments)) {
+      if (Array.isArray(data.payments) && data.payments.length > 0) {
         paymentsRef.current = data.payments as PaymentHistoryItem[];
         setPayments(data.payments as PaymentHistoryItem[]);
       }
-      if (Array.isArray(data.minuteLedger)) {
+      if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
         minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
         setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
       }
       if (data.lockedLanguage) {
+        const didLangChange = lockedLanguageRef.current !== data.lockedLanguage;
         lockedLanguageRef.current = data.lockedLanguage;
         setLockedLanguage(data.lockedLanguage);
         speechSyncRef.current.setLanguage(data.lockedLanguage);
         hasGreetedRef.current = true;
-        hasUnsyncedStateRef.current = true;
+        if (didLangChange) {
+          hasUnsyncedStateRef.current = true;
+        }
       }
       if (data.userMood) setUserMood(data.userMood);
       if (data.adaptedStyle) setAdaptedStyle(data.adaptedStyle);
@@ -1215,7 +1269,12 @@ export default function App() {
               })
             : Promise.resolve()
         ).finally(() => {
-          if (isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq) {
+          if (
+            isActiveRef.current &&
+            voiceSessionSeqRef.current === turnSessionSeq &&
+            statusRef.current !== 'muted' &&
+            statusRef.current !== 'paused'
+          ) {
             dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
             applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
           } else if (!isActiveRef.current) {
@@ -1300,6 +1359,25 @@ export default function App() {
 
     const startedRecognition = speechSyncRef.current.startRecognition({
       lang: lockedLanguageRef.current || '',
+      onPermissionChange: (perm) => {
+        setMicPermission(perm);
+      },
+      onAutoPause: () => {
+        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
+        inFlightVoiceTurnRef.current = false;
+        setAudioLevel(0);
+        silenceTrackerRef.current.reset();
+        dispatchVoiceEvent({ type: 'PAUSE_MIC' });
+        applyEmotionState(
+          getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
+        );
+        if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+          void flushBufferedUserState();
+        }
+        showMicPermissionToast(
+          'Microphone paused after repeated stream drops. Tap Resume or open Chat.'
+        );
+      },
       onAudioActivity: pulseAudioActivity,
       onInterimTranscript: (interim) => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
@@ -1309,6 +1387,7 @@ export default function App() {
       },
       onFinalTranscript: (rawTranscript) => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (statusRef.current === 'muted' || statusRef.current === 'paused') return;
         if (inFlightVoiceTurnRef.current) return;
         const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
         if (!valid) return;
@@ -1350,7 +1429,9 @@ export default function App() {
             if (
               isActiveRef.current &&
               voiceSessionSeqRef.current === mySeq &&
-              balanceRef.current.totalSecondsRemaining > 0
+              balanceRef.current.totalSecondsRemaining > 0 &&
+              statusRef.current !== 'muted' &&
+              statusRef.current !== 'paused'
             ) {
               silenceTrackerRef.current.onVoiceActivity();
               syncStatus('listening');
@@ -1363,6 +1444,7 @@ export default function App() {
       onError: (code) => {
         if (voiceSessionSeqRef.current !== mySeq) return;
         if (code === 'not-allowed') {
+          setMicPermission('denied');
           stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
           showMicPermissionToast(
             'Microphone access denied. Allow microphone permission in your browser settings and try again.'
@@ -1377,6 +1459,7 @@ export default function App() {
           return;
         }
         if (code === 'unsupported') {
+          setMicPermission('unsupported');
           stopAllAudioPipeline({ skipServerStop: true });
           showMicPermissionToast(
             'Voice recognition is not supported in this browser — type in Chat below.'
@@ -1454,15 +1537,57 @@ export default function App() {
   }, [
     applyEmotionState,
     dismissMicToast,
+    dispatchVoiceEvent,
+    flushBufferedUserState,
     runTurnRequest,
     showMicPermissionToast,
     stopAllAudioPipeline,
     syncStatus,
   ]);
 
+  const handleToggleMute = useCallback(() => {
+    if (!isActiveRef.current) return;
+    const cur = statusRef.current;
+    if (cur === 'muted' || cur === 'paused') {
+      if (balanceRef.current.totalSecondsRemaining <= 0) {
+        stopAllAudioPipeline();
+        setAutoCheckoutPackageId(null);
+        setStarsModalOpen(true);
+        return;
+      }
+      dismissMicToast();
+      silenceTrackerRef.current.reset();
+      silenceTrackerRef.current.onVoiceActivity();
+      dispatchVoiceEvent({
+        type: cur === 'paused' ? 'RESUME_MIC' : 'UNMUTE_MIC',
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+      });
+      applyEmotionState('activelistening');
+      speechSyncRef.current.resumeRecognition(lockedLanguageRef.current);
+      return;
+    }
+
+    inFlightVoiceTurnRef.current = false;
+    speechSyncRef.current.pauseRecognition();
+    speechSyncRef.current.cancelSynthesis();
+    setAudioLevel(0);
+    silenceTrackerRef.current.reset();
+    dispatchVoiceEvent({ type: 'MUTE_MIC' });
+    applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
+    if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+      void flushBufferedUserState();
+    }
+  }, [
+    applyEmotionState,
+    dismissMicToast,
+    dispatchVoiceEvent,
+    flushBufferedUserState,
+    stopAllAudioPipeline,
+  ]);
+
   const handleToggleMic = useCallback(() => {
     if (!balanceLoaded || !stateHydratedRef.current) return;
-    if (isMicActive) {
+    if (isMicActive || isActiveRef.current) {
       stopAllAudioPipeline();
     } else if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
@@ -1608,6 +1733,37 @@ export default function App() {
     }
   };
 
+  const handleChangePracticeLanguage = async (nextLang: string | null) => {
+    const previous = lockedLanguageRef.current;
+    lockedLanguageRef.current = nextLang;
+    setLockedLanguage(nextLang);
+    speechSyncRef.current.setLanguage(nextLang || '');
+    persistLocalSnapshot();
+
+    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        },
+        body: JSON.stringify({
+          userId,
+          telegram_user_id: telegramUserId,
+          tgInitData,
+          lockedLanguage: nextLang,
+          practice_language: nextLang || 'en-US',
+        }),
+      });
+      if (!res.ok) throw new Error('Failed to save practice language');
+    } catch {
+      lockedLanguageRef.current = previous;
+      setLockedLanguage(previous);
+      speechSyncRef.current.setLanguage(previous || '');
+    }
+  };
+
   const handleDeleteHistory = async () => {
     const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
     try {
@@ -1632,16 +1788,25 @@ export default function App() {
       speechSyncRef.current.cancelSynthesis();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
+      historyRef.current = [];
       setHistory([]);
+      memoriesRef.current = [];
       setMemories([]);
-      if (Array.isArray(data.payments)) setPayments(data.payments);
-      if (Array.isArray(data.minuteLedger)) setMinuteLedger(data.minuteLedger);
+      if (Array.isArray(data.payments) && data.payments.length > 0) {
+        paymentsRef.current = data.payments;
+        setPayments(data.payments);
+      }
+      if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
+        minuteLedgerRef.current = data.minuteLedger;
+        setMinuteLedger(data.minuteLedger);
+      }
       setSubtitleText('');
       lockedLanguageRef.current = null;
       setLockedLanguage(null);
       setUserMood('neutral');
       setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
       speechSyncRef.current.setLanguage('');
+      persistLocalSnapshot();
     } catch {
       // ignore delete failure silently
     }
@@ -1735,6 +1900,10 @@ export default function App() {
         }
       };
 
+      if (isActiveRef.current) {
+        speechSyncRef.current.pauseRecognition();
+      }
+
       try {
         await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
           rate: listenProsody.speakingRate,
@@ -1746,8 +1915,15 @@ export default function App() {
         if (speakingMessageIdRef.current === msg.id) {
           speakingMessageIdRef.current = null;
           setSpeakingMessageId(null);
-          syncStatus(isActiveRef.current ? 'listening' : 'idle');
-          if (!isActiveRef.current) {
+          if (
+            isActiveRef.current &&
+            statusRef.current !== 'muted' &&
+            statusRef.current !== 'paused'
+          ) {
+            syncStatus('listening');
+            speechSyncRef.current.resumeRecognition(lockedLanguageRef.current);
+          } else if (!isActiveRef.current) {
+            syncStatus('idle');
             const idleId = getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion;
             setEmotionId(idleId);
             setActiveProsody(
@@ -1775,15 +1951,16 @@ export default function App() {
     ) => {
       balanceRef.current = nextBalance;
       setBalance(nextBalance);
-      if (Array.isArray(nextHistory)) {
-        historyRef.current = nextHistory;
-        setHistory(nextHistory);
+      if (Array.isArray(nextHistory) && nextHistory.length > 0) {
+        const merged = mergeChatHistoryLocally(historyRef.current, nextHistory);
+        historyRef.current = merged;
+        setHistory(merged);
       }
-      if (Array.isArray(nextPayments)) {
+      if (Array.isArray(nextPayments) && nextPayments.length > 0) {
         paymentsRef.current = nextPayments;
         setPayments(nextPayments);
       }
-      if (Array.isArray(nextMinuteLedger)) {
+      if (Array.isArray(nextMinuteLedger) && nextMinuteLedger.length > 0) {
         minuteLedgerRef.current = nextMinuteLedger;
         setMinuteLedger(nextMinuteLedger);
       }
@@ -1804,6 +1981,7 @@ export default function App() {
       data-voice-status={status}
       data-voice-state={voiceState}
       data-voice-init-phase={voiceInitPhase}
+      data-mic-permission={micPermission}
       data-audio-nodes="web-speech"
       data-locked-language={lockedLanguage ?? ''}
       data-speech-lang={lockedLanguage ?? speechSyncRef.current.getLanguage()}
@@ -1847,24 +2025,39 @@ export default function App() {
         }}
       />
 
-      {/* Compact top notification shown strictly when user denied microphone permission */}
+      {/* Compact top notification shown when microphone is unavailable/denied/paused with 1-tap Open Chat fallback */}
       {micPermissionToast && !historyDrawerOpen && !starsModalOpen && (
         <div
           role="alert"
           aria-live="assertive"
           data-testid="mic-permission-toast"
-          className="fixed top-[max(6.25rem,calc(env(safe-area-inset-top)+5.5rem))] inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
+          className="fixed top-[max(5.5rem,calc(env(safe-area-inset-top)+4.75rem))] sm:top-5 inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-2.5 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
         >
-          <span className="leading-snug">{micPermissionToast}</span>
-          <button
-            type="button"
-            onClick={dismissMicToast}
-            aria-label="Dismiss microphone notice"
-            data-testid="dismiss-mic-toast-button"
-            className="shrink-0 w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+          <span className="leading-snug flex-1">{micPermissionToast}</span>
+          <div className="shrink-0 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                dismissMicToast();
+                setChatInitialSettingsOpen(false);
+                setHistoryDrawerOpen(true);
+                void refreshHistoryFromServer();
+              }}
+              data-testid="toast-open-chat-button"
+              className="px-2.5 py-1 rounded-lg bg-[#24ff82]/20 hover:bg-[#24ff82]/30 border border-[#24ff82]/45 text-[#24ff82] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Open Chat
+            </button>
+            <button
+              type="button"
+              onClick={dismissMicToast}
+              aria-label="Dismiss microphone notice"
+              data-testid="dismiss-mic-toast-button"
+              className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1878,6 +2071,7 @@ export default function App() {
           showSubtitles={subtitlesEnabled}
           disabled={!balanceLoaded}
           onToggleMic={handleToggleMic}
+          onToggleMute={handleToggleMute}
         />
       )}
 
@@ -1962,6 +2156,7 @@ export default function App() {
         onClose={() => setHistoryDrawerOpen(false)}
         onToggleMemory={(val) => void handleToggleMemory(val)}
         onToggleSubtitles={(val) => void handleToggleSubtitles(val)}
+        onChangePracticeLanguage={(lang) => void handleChangePracticeLanguage(lang)}
         onSelectArchetype={(id) => void handleSelectArchetype(id)}
         onResetPersonality={() => void handleResetPersonality()}
         onDeleteHistory={handleDeleteHistory}

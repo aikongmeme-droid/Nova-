@@ -1,4 +1,4 @@
-import { Mic, Square } from 'lucide-react';
+import { Mic, MicOff, Square } from 'lucide-react';
 import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
 
 export type NovaVoiceStatus =
@@ -7,6 +7,7 @@ export type NovaVoiceStatus =
   | 'listening'
   | 'thinking'
   | 'speaking'
+  | 'muted'
   | 'paused'
   | 'error';
 
@@ -18,6 +19,7 @@ interface MicControllerProps {
   showSubtitles: boolean;
   disabled: boolean;
   onToggleMic: () => void;
+  onToggleMute?: () => void;
 }
 
 export function MicController({
@@ -28,16 +30,20 @@ export function MicController({
   showSubtitles,
   disabled,
   onToggleMic,
+  onToggleMute,
 }: MicControllerProps) {
-  const isActive =
+  const isMutedOrPaused = status === 'muted' || status === 'paused';
+  const isActivelyRunning =
     status === 'connecting' ||
     status === 'listening' ||
     status === 'thinking' ||
     status === 'speaking';
+  const isActive = isActivelyRunning || isMutedOrPaused;
 
   const initMeta = getVoiceInitPhaseMeta(voiceInitPhase);
   const haloScale = 1 + Math.min(0.45, audioLevel * 0.45);
   const buttonLabel = isActive ? 'Stop Mic' : 'Mic';
+  const muteButtonLabel = isMutedOrPaused ? 'Resume' : 'Mute';
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] pointer-events-none">
@@ -50,7 +56,7 @@ export function MicController({
         </div>
       )}
 
-      {/* Explicit visual state indicator strictly during Microphone-to-WebSocket initialization */}
+      {/* Explicit visual state indicator strictly during Microphone-to-Session initialization */}
       {initMeta.isInitializing && (
         <div
           role="status"
@@ -127,10 +133,61 @@ export function MicController({
         </div>
       )}
 
-      {/* Single large primary microphone button */}
+      {!initMeta.isInitializing && status === 'muted' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-muted-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/75 backdrop-blur-xl border border-slate-400/35 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-slate-100"
+        >
+          <MicOff className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
+          <span className="font-semibold tracking-wide text-slate-200">
+            Muted
+          </span>
+        </div>
+      )}
+
+      {!initMeta.isInitializing && status === 'paused' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-paused-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/75 backdrop-blur-xl border border-amber-400/40 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-amber-100"
+        >
+          <MicOff className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+          <span className="font-semibold tracking-wide text-amber-200">
+            Paused — tap Resume
+          </span>
+        </div>
+      )}
+
+      {/* Primary centered microphone / Stop control with optional Mute / Resume action */}
       <div className="pointer-events-auto relative flex items-center justify-center">
-        {/* Expanding luminous ring while active */}
-        {isActive && (
+        {isActive && onToggleMute && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onToggleMute}
+            aria-label={muteButtonLabel}
+            aria-pressed={isMutedOrPaused}
+            data-testid="mic-mute-button"
+            className={`absolute right-full mr-3.5 min-h-[44px] px-3.5 py-2 rounded-full flex items-center gap-1.5 text-xs font-semibold tracking-wide transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82]/70 active:scale-95 ${
+              isMutedOrPaused
+                ? 'bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] border border-emerald-200/80 shadow-[0_8px_24px_rgba(36,255,130,0.35)]'
+                : 'bg-black/70 hover:bg-black/85 backdrop-blur-xl text-white/90 border border-white/20 shadow-[0_8px_24px_rgba(0,0,0,0.55)]'
+            }`}
+          >
+            {isMutedOrPaused ? (
+              <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <MicOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{muteButtonLabel}</span>
+          </button>
+        )}
+
+        {/* Expanding luminous ring while actively listening/speaking */}
+        {isActivelyRunning && (
           <span
             aria-hidden="true"
             className="animate-nova-ring absolute inset-0 rounded-full border border-[#24ff82]/60"
@@ -142,7 +199,7 @@ export function MicController({
           aria-hidden="true"
           className="absolute inset-0 rounded-full transition-transform duration-150 ease-out pointer-events-none"
           style={{
-            transform: `scale(${isActive ? haloScale : 1})`,
+            transform: `scale(${isActivelyRunning ? haloScale : 1})`,
             background:
               status === 'speaking'
                 ? 'radial-gradient(circle, rgba(36,255,130,0.42) 0%, rgba(16,185,129,0) 72%)'
@@ -150,7 +207,9 @@ export function MicController({
                   ? 'radial-gradient(circle, rgba(52,211,153,0.38) 0%, rgba(16,185,129,0) 72%)'
                   : status === 'thinking' || initMeta.isInitializing
                     ? 'radial-gradient(circle, rgba(251,191,36,0.34) 0%, rgba(251,191,36,0) 72%)'
-                    : 'radial-gradient(circle, rgba(36,255,130,0.18) 0%, rgba(36,255,130,0) 70%)',
+                    : status === 'muted' || status === 'paused'
+                      ? 'radial-gradient(circle, rgba(148,163,184,0.22) 0%, rgba(148,163,184,0) 72%)'
+                      : 'radial-gradient(circle, rgba(36,255,130,0.18) 0%, rgba(36,255,130,0) 70%)',
           }}
         />
 
@@ -164,9 +223,11 @@ export function MicController({
           className={`relative z-10 w-20 h-20 sm:w-22 sm:h-22 rounded-full flex flex-col items-center justify-center gap-0.5 transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#24ff82]/60 active:scale-95 ${
             disabled
               ? 'bg-white/10 border border-white/15 text-white/40 cursor-not-allowed'
-              : isActive
-                ? 'bg-gradient-to-b from-[#24ff82] to-[#059669] text-[#03120b] border border-emerald-200/70 shadow-[0_0_34px_rgba(36,255,130,0.58),0_12px_28px_rgba(0,0,0,0.65)]'
-                : 'bg-black/60 hover:bg-black/75 backdrop-blur-xl text-[#24ff82] border border-[#24ff82]/40 hover:border-[#24ff82]/75 shadow-[0_0_26px_rgba(36,255,130,0.22),0_12px_32px_rgba(0,0,0,0.7)]'
+              : isMutedOrPaused
+                ? 'bg-slate-800/90 hover:bg-slate-700/90 text-white border border-slate-400/50 shadow-[0_8px_26px_rgba(0,0,0,0.65)]'
+                : isActive
+                  ? 'bg-gradient-to-b from-[#24ff82] to-[#059669] text-[#03120b] border border-emerald-200/70 shadow-[0_0_34px_rgba(36,255,130,0.58),0_12px_28px_rgba(0,0,0,0.65)]'
+                  : 'bg-black/60 hover:bg-black/75 backdrop-blur-xl text-[#24ff82] border border-[#24ff82]/40 hover:border-[#24ff82]/75 shadow-[0_0_26px_rgba(36,255,130,0.22),0_12px_32px_rgba(0,0,0,0.7)]'
           }`}
         >
           {isActive ? (
@@ -176,8 +237,14 @@ export function MicController({
                 data-testid="mic-recording-pulse"
                 className="absolute top-1.5 right-1.5 flex h-3 w-3"
               >
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-85" />
-                <span className="relative inline-flex rounded-full h-3 w-3 bg-rose-500 border border-[#03120b]" />
+                {!isMutedOrPaused && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-85" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-3 w-3 border border-[#03120b] ${
+                    isMutedOrPaused ? 'bg-amber-400' : 'bg-rose-500'
+                  }`}
+                />
               </span>
               <Square className="w-5 h-5 fill-current stroke-[2]" aria-hidden="true" />
               <span className="text-[10px] font-bold tracking-wider uppercase leading-none mt-0.5">

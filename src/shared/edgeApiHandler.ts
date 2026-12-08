@@ -79,7 +79,6 @@ import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 import {
   buildSendPhotoPayload,
-  deriveLastTopicFromHistory,
   evaluateDailyPushEligibility,
   generateDailyNotificationCaption,
   isTelegramBotBlockedError,
@@ -104,8 +103,6 @@ import {
   listD1Users,
   markD1UserBlocked,
   markD1UserReminded,
-  parseRegisteredAtMs,
-  parseTodayMessagesJson,
   resolveD1DailyFreeAllowance,
   resolveUtcYyyyMmDd,
   updateD1UserAfterRollover,
@@ -302,12 +299,18 @@ interface EdgeUserRecord {
   telegramUserId: string | null;
   first_name?: string | null;
   firstName?: string | null;
+  native_language?: string | null;
+  nativeLanguage?: string | null;
+  practice_language?: string | null;
+  practiceLanguage?: string | null;
   language?: string | null;
   registeredAt?: string;
   dailyUsedSeconds?: number;
   last_topic?: string | null;
   lastTopic?: string | null;
   lastActiveAt?: number;
+  lastUsageDate?: string | null;
+  last_usage_date?: string | null;
   botBlocked?: boolean;
   bot_blocked?: boolean;
   inactive?: boolean;
@@ -477,15 +480,6 @@ function toD1ChatId(rawUserId: string): string {
   return tgId || rawUserId;
 }
 
-function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw || typeof raw !== 'string') return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
 function utcDayBoundsMs(dateKey: string, nowMs: number): { startMs: number; nextMs: number } {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
   if (!m) {
@@ -507,65 +501,53 @@ function d1RowToUserRecord(
   const paidLeft = Math.max(0, Math.floor(row.purchased_seconds));
   const { startMs, nextMs } = utcDayBoundsMs(row.last_usage_date, nowMs);
 
-  const parsedSettings = parseJsonSafe<Partial<EdgeUserRecord['settings']>>(row.settings_json, {});
-  const settings: EdgeUserRecord['settings'] = {
-    memoryEnabled: typeof parsedSettings.memoryEnabled === 'boolean' ? parsedSettings.memoryEnabled : true,
-    subtitlesEnabled: typeof parsedSettings.subtitlesEnabled === 'boolean' ? parsedSettings.subtitlesEnabled : true,
-    lockedLanguage:
-      parsedSettings.lockedLanguage === null || typeof parsedSettings.lockedLanguage === 'string'
-        ? parsedSettings.lockedLanguage
-        : row.language,
-    personalityArchetype: normalizePersonalityArchetype(parsedSettings.personalityArchetype),
-    personalityTraits: {
-      ...DEFAULT_PERSONALITY_TRAITS,
-      ...(parsedSettings.personalityTraits && typeof parsedSettings.personalityTraits === 'object'
-        ? parsedSettings.personalityTraits
-        : {}),
-    },
-  };
+  const cleanRowFirstName = row.first_name?.trim() ? row.first_name.trim() : null;
+  const cleanRowLastReminded = row.last_reminded_date?.trim()
+    ? row.last_reminded_date.trim()
+    : null;
+  const cleanNativeLanguage =
+    (row.native_language ?? row.language)?.trim() || 'en';
+  const rawPracticeLang = (row.practice_language ?? row.language)?.trim() || 'en-US';
+  const cleanPracticeFallback =
+    rawPracticeLang && rawPracticeLang !== 'en' && rawPracticeLang !== 'en-US'
+      ? rawPracticeLang
+      : null;
 
-  const todayMessages = parseTodayMessagesJson(row.today_messages);
-  const memories = parseJsonSafe<EdgeMemoryEntry[]>(row.memories_json, []);
-  const payments = parseJsonSafe<PaymentHistoryItem[]>(row.payments_json, []);
-  const minuteLedger = parseJsonSafe<MinuteLedgerItem[]>(row.minute_ledger_json, []);
-  const paidItems = Array.isArray(payments) ? payments.filter((p) => p.status === 'paid') : [];
-  const operations: EdgeOperationEntry[] = paidItems.map((p) => ({
-    id: p.telegramChargeId || p.orderId,
-    type: 'stars_purchase',
-    minutes: p.minutes,
-    starsAmount: p.starsAmount,
-    orderId: p.orderId,
-    telegramChargeId: p.telegramChargeId || p.orderId,
-    createdAt: p.paidAt || p.createdAt,
-  }));
-  const purchases: EdgePurchaseEntry[] = paidItems.map((p) => ({
-    chargeId: p.telegramChargeId || p.orderId,
-    stars: p.starsAmount,
-    minutesAdded: p.minutes,
-    date: p.paidAt || p.createdAt,
-  }));
+  const settings: EdgeUserRecord['settings'] = {
+    memoryEnabled: true,
+    subtitlesEnabled: true,
+    lockedLanguage: cleanPracticeFallback,
+    personalityArchetype: 'adaptive',
+    personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
+  };
 
   return {
     userId: canonicalUserId,
     telegramUserId,
-    first_name: row.first_name,
-    firstName: row.first_name,
-    language: row.language || settings.lockedLanguage,
+    first_name: cleanRowFirstName,
+    firstName: cleanRowFirstName,
+    native_language: cleanNativeLanguage,
+    nativeLanguage: cleanNativeLanguage,
+    practice_language: rawPracticeLang,
+    practiceLanguage: rawPracticeLang,
+    language: cleanNativeLanguage,
     registeredAt: row.registered_at,
     dailyUsedSeconds: dailyUsed,
-    last_topic: row.last_topic,
-    lastTopic: row.last_topic,
-    lastActiveAt: row.last_active_at || row.updated_at || nowMs,
+    last_topic: null,
+    lastTopic: null,
+    lastActiveAt: 0,
+    lastUsageDate: row.last_usage_date || null,
+    last_usage_date: row.last_usage_date || null,
     botBlocked: Boolean(row.blocked),
     bot_blocked: Boolean(row.blocked),
     inactive: Boolean(row.blocked),
-    lastDailyPushDate: row.last_reminded_date,
-    last_daily_push_date: row.last_reminded_date,
+    lastDailyPushDate: cleanRowLastReminded,
+    last_daily_push_date: cleanRowLastReminded,
     firstSeenTimestamp: allowance.registeredAtMs,
     freeSecondsLeft: freeLeft,
     freeWindowStartTimestamp: startMs,
     paidSecondsLeft: paidLeft,
-    activeSessionStartTimestamp: row.active_session_start ?? null,
+    activeSessionStartTimestamp: null,
     freeSeconds: freeLeft,
     paidSeconds: paidLeft,
     lastFreeResetAt: startMs,
@@ -587,14 +569,14 @@ function d1RowToUserRecord(
       dailyFreeSeconds: allowance.dailyFreeSeconds,
     },
     settings,
-    history: todayMessages,
-    memories: Array.isArray(memories) ? memories : [],
-    purchases,
-    operations,
-    payments: Array.isArray(payments) ? payments : [],
-    minuteLedger: Array.isArray(minuteLedger) ? minuteLedger : [],
-    balanceHistory: Array.isArray(minuteLedger) ? minuteLedger : [],
-    updatedAt: row.updated_at || nowMs,
+    history: [],
+    memories: [],
+    purchases: [],
+    operations: [],
+    payments: [],
+    minuteLedger: [],
+    balanceHistory: [],
+    updatedAt: nowMs,
   };
 }
 
@@ -613,27 +595,31 @@ function userRecordToD1Row(record: EdgeUserRecord, nowMs = Date.now()): D1UserRo
     Math.min(allowance.dailyFreeSeconds, Math.floor(record.balance.freeSecondsRemaining))
   );
   const dailyUsed = Math.max(0, allowance.dailyFreeSeconds - freeLeft);
-  const conciseTopic = extractConciseLastTopic(record.history || [], record.last_topic);
+
+  const nativeLang = (
+    record.native_language ??
+    record.nativeLanguage ??
+    record.language ??
+    'en'
+  ).trim() || 'en';
+  const practiceLang = (
+    record.settings?.lockedLanguage ??
+    record.practice_language ??
+    record.practiceLanguage ??
+    'en-US'
+  ).trim() || 'en-US';
 
   return {
     chat_id: toD1ChatId(record.userId),
-    first_name: (record.first_name ?? record.firstName ?? null) || null,
-    language: record.language || record.settings?.lockedLanguage || null,
+    first_name: (record.first_name ?? record.firstName ?? '').trim(),
+    native_language: nativeLang,
+    practice_language: practiceLang,
     registered_at: registeredAt,
     purchased_seconds: Math.max(0, Math.floor(record.balance.paidSecondsRemaining)),
     daily_used_seconds: dailyUsed,
     last_usage_date: effectiveToday,
-    last_topic: conciseTopic,
-    last_reminded_date: record.lastDailyPushDate ?? record.last_daily_push_date ?? null,
+    last_reminded_date: (record.lastDailyPushDate ?? record.last_daily_push_date ?? '').trim(),
     blocked: record.botBlocked || record.bot_blocked ? 1 : 0,
-    today_messages: JSON.stringify(record.history || []),
-    last_active_at: Math.max(0, Math.floor(record.lastActiveAt || record.updatedAt || nowMs)),
-    active_session_start: record.activeSessionStartTimestamp ?? null,
-    settings_json: JSON.stringify(record.settings || {}),
-    memories_json: JSON.stringify(record.memories || []),
-    payments_json: JSON.stringify(record.payments || []),
-    minute_ledger_json: JSON.stringify(record.minuteLedger || []),
-    updated_at: Math.max(0, Math.floor(record.updatedAt || nowMs)),
   };
 }
 
@@ -649,6 +635,7 @@ function syncNotificationProfileFields(
   record: EdgeUserRecord,
   opts?: {
     firstName?: string | null;
+    languageCode?: string | null;
     markActive?: boolean;
     nowMs?: number;
   }
@@ -670,8 +657,32 @@ function syncNotificationProfileFields(
     changed = true;
   }
 
+  const cleanIncomingNative =
+    typeof opts?.languageCode === 'string' && opts.languageCode.trim()
+      ? opts.languageCode.trim().slice(0, 16)
+      : '';
+  if (
+    cleanIncomingNative &&
+    (!record.native_language || record.native_language === 'en')
+  ) {
+    if (record.native_language !== cleanIncomingNative) {
+      record.native_language = cleanIncomingNative;
+      record.nativeLanguage = cleanIncomingNative;
+      changed = true;
+    }
+  }
+
+  const practiceLang = record.settings?.lockedLanguage || record.practice_language || null;
+  if (practiceLang && record.practice_language !== practiceLang) {
+    record.practice_language = practiceLang;
+    record.practiceLanguage = practiceLang;
+    changed = true;
+  }
+
   const resolvedLanguage =
-    record.settings?.lockedLanguage || record.language || null;
+    record.native_language && record.native_language !== 'en'
+      ? record.native_language
+      : record.settings?.lockedLanguage || record.language || null;
   if (resolvedLanguage && record.language !== resolvedLanguage) {
     record.language = resolvedLanguage;
     changed = true;
@@ -858,6 +869,7 @@ async function getOrCreateUserRecord(
   tzOffsetMinutes = 0,
   profileHint?: {
     firstName?: string | null;
+    languageCode?: string | null;
     markActiveOnWrite?: boolean;
   }
 ): Promise<{
@@ -900,15 +912,28 @@ async function getOrCreateUserRecord(
           0,
           migratedRecord.balance?.freeSecondsRemaining ?? migratedRecord.freeSecondsLeft ?? 0
         );
+        const migratedNative = (
+          profileHint?.languageCode?.trim() ||
+          migratedRecord.native_language ||
+          migratedRecord.language ||
+          'en'
+        ).trim();
+        const migratedPractice = (
+          migratedRecord.settings?.lockedLanguage ||
+          migratedRecord.practice_language ||
+          migratedRecord.language ||
+          'en-US'
+        ).trim();
         const migratedRow: D1UserRow = {
           chat_id: chatId,
-          first_name:
+          first_name: (
             profileHint?.firstName?.trim() ||
             migratedRecord.first_name ||
             migratedRecord.firstName ||
-            null,
-          language:
-            migratedRecord.language || migratedRecord.settings?.lockedLanguage || null,
+            ''
+          ).trim(),
+          native_language: migratedNative,
+          practice_language: migratedPractice,
           registered_at: regIso,
           purchased_seconds: Math.max(
             0,
@@ -916,21 +941,12 @@ async function getOrCreateUserRecord(
           ),
           daily_used_seconds: Math.max(0, allowance.dailyFreeSeconds - migratedFreeLeft),
           last_usage_date: prevDate,
-          last_topic: extractConciseLastTopic(
-            migratedRecord.history || [],
-            migratedRecord.last_topic
-          ),
-          last_reminded_date:
-            migratedRecord.lastDailyPushDate ?? migratedRecord.last_daily_push_date ?? null,
+          last_reminded_date: (
+            migratedRecord.lastDailyPushDate ??
+            migratedRecord.last_daily_push_date ??
+            ''
+          ).trim(),
           blocked: migratedRecord.botBlocked || migratedRecord.bot_blocked ? 1 : 0,
-          today_messages: JSON.stringify(migratedRecord.history || []),
-          last_active_at: migratedRecord.lastActiveAt || now,
-          active_session_start: migratedRecord.activeSessionStartTimestamp ?? null,
-          settings_json: JSON.stringify(migratedRecord.settings || {}),
-          memories_json: JSON.stringify(migratedRecord.memories || []),
-          payments_json: JSON.stringify(migratedRecord.payments || []),
-          minute_ledger_json: JSON.stringify(migratedRecord.minuteLedger || []),
-          updated_at: now,
         };
         const { row: rolledMigrated, didRollover } = applyD1DailyRolloverIfNeeded(
           migratedRow,
@@ -946,44 +962,22 @@ async function getOrCreateUserRecord(
       }
 
       const registeredAtIso = new Date(now).toISOString();
-      const allowance = resolveD1DailyFreeAllowance(registeredAtIso, dateKey, now);
-      const ledgerEntry: MinuteLedgerItem = {
-        id: `grant_${now}`,
-        type: 'daily_free_grant',
-        deltaSeconds: allowance.dailyFreeSeconds,
-        source: 'free',
-        balanceAfterSeconds: allowance.dailyFreeSeconds,
-        freeSecondsAfter: allowance.dailyFreeSeconds,
-        paidSecondsAfter: 0,
-        note: `Free ${allowance.dailyFreeMinutes}-minute daily balance (Day ${allowance.dayNumber})`,
-        createdAt: now,
-      };
-      const cleanName = profileHint?.firstName?.trim() ? profileHint.firstName.trim().slice(0, 64) : null;
+      const cleanName = profileHint?.firstName?.trim() ? profileHint.firstName.trim().slice(0, 64) : '';
+      const cleanNativeLang =
+        typeof profileHint?.languageCode === 'string' && profileHint.languageCode.trim()
+          ? profileHint.languageCode.trim().slice(0, 16)
+          : 'en';
       const newRow: D1UserRow = {
         chat_id: chatId,
         first_name: cleanName,
-        language: null,
+        native_language: cleanNativeLang,
+        practice_language: 'en-US',
         registered_at: registeredAtIso,
         purchased_seconds: 0,
         daily_used_seconds: 0,
         last_usage_date: dateKey,
-        last_topic: null,
-        last_reminded_date: null,
+        last_reminded_date: '',
         blocked: 0,
-        today_messages: '[]',
-        last_active_at: now,
-        active_session_start: null,
-        settings_json: JSON.stringify({
-          memoryEnabled: true,
-          subtitlesEnabled: true,
-          lockedLanguage: null,
-          personalityArchetype: 'adaptive',
-          personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
-        }),
-        memories_json: '[]',
-        payments_json: '[]',
-        minute_ledger_json: JSON.stringify([ledgerEntry]),
-        updated_at: now,
       };
       await upsertD1User(d1, newRow);
       return {
@@ -1021,6 +1015,7 @@ async function getOrCreateUserRecord(
 
     const profileDirty = syncNotificationProfileFields(record, {
       firstName: profileHint?.firstName,
+      languageCode: profileHint?.languageCode,
       markActive: Boolean(profileHint?.markActiveOnWrite) || Boolean(record.botBlocked),
       nowMs: now,
     });
@@ -1099,7 +1094,11 @@ async function getOrCreateUserRecord(
       },
       first_name: profileHint?.firstName?.trim() || null,
       firstName: profileHint?.firstName?.trim() || null,
-      language: null,
+      native_language: profileHint?.languageCode?.trim() || null,
+      nativeLanguage: profileHint?.languageCode?.trim() || null,
+      practice_language: null,
+      practiceLanguage: null,
+      language: profileHint?.languageCode?.trim() || null,
       last_topic: null,
       lastTopic: null,
       lastActiveAt: now,
@@ -1368,6 +1367,9 @@ function buildUnifiedStateResponse(
     ok: true,
     userId: record.userId,
     telegram_user_id: record.telegramUserId,
+    firstName: record.firstName ?? record.first_name ?? null,
+    nativeLanguage: record.native_language ?? record.nativeLanguage ?? record.language ?? null,
+    practiceLanguage: record.settings?.lockedLanguage ?? record.practice_language ?? null,
     d1Bound: kv.isD1,
     kvBound: kv.isCloudflareKv,
     liveWsSupported: false,
@@ -1647,6 +1649,27 @@ function extractFirstNameFromRequest(
         : url.searchParams.get('first_name') || url.searchParams.get('firstName') || '';
   const trimmed = rawBodyName.trim();
   return trimmed ? trimmed.slice(0, 64) : null;
+}
+
+function extractLanguageCodeFromRequest(
+  url: URL,
+  body: Record<string, unknown> | null
+): string | null {
+  const tgInitData =
+    typeof body?.tgInitData === 'string'
+      ? body.tgInitData
+      : url.searchParams.get('tgInitData') || '';
+  const fromInit = extractTelegramUserProfileFromInitDataUnsafe(tgInitData).languageCode;
+  if (fromInit) return fromInit;
+
+  const rawCode =
+    typeof body?.native_language === 'string'
+      ? body.native_language
+      : typeof body?.language_code === 'string'
+        ? body.language_code
+        : url.searchParams.get('native_language') || url.searchParams.get('language_code') || '';
+  const trimmed = rawCode.trim();
+  return trimmed ? trimmed.slice(0, 16) : null;
 }
 
 async function authenticateEdgeRequestWithMeta(
@@ -2233,6 +2256,9 @@ async function callAiChatWithFallbackEdge(params: {
   moodProfile?: ConversationalStyleProfile;
   archetypeId: string;
   recentMessages?: Array<{ role: string; content: string }>;
+  firstName?: string | null;
+  nativeLanguage?: string | null;
+  practiceLanguage?: string | null;
   lastTopic?: string | null;
   includeFullRecentContext?: boolean;
 }): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq'; usedKey: 'key1' | 'key2' }> {
@@ -2242,6 +2268,9 @@ async function callAiChatWithFallbackEdge(params: {
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
     recentMessages: recentList,
+    firstName: params.firstName,
+    nativeLanguage: params.nativeLanguage,
+    practiceLanguage: params.practiceLanguage,
     lastTopic: params.lastTopic,
     lockedLanguage: params.lockedLanguage,
     hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
@@ -2271,7 +2300,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   } else {
     const greetLang = params.lockedLanguage || params.hintLanguage || 'en-US';
     const greetSpec = getLanguageSpec(greetLang);
-    const knownName = extractKnownUserName(memoriesList);
+    const knownName = extractKnownUserName(memoriesList) || params.firstName?.trim() || null;
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
@@ -2368,6 +2397,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         moodProfile: params.moodProfile,
         archetypeId: params.archetypeId,
         recentMessages: params.recentMessages,
+        firstName: params.firstName,
+        nativeLanguage: params.nativeLanguage,
+        practiceLanguage: params.practiceLanguage,
         lastTopic: params.lastTopic,
       });
       return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
@@ -2475,11 +2507,12 @@ export async function handleEdgeApiRequest(
     }
 
     const incomingFirstName = extractFirstNameFromRequest(url, body as Record<string, unknown>);
+    const incomingLangCode = extractLanguageCodeFromRequest(url, body as Record<string, unknown>);
     const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
       kv,
       userId,
       Number(body.tzOffsetMinutes) || 0,
-      { firstName: incomingFirstName, markActiveOnWrite: true }
+      { firstName: incomingFirstName, languageCode: incomingLangCode, markActiveOnWrite: true }
     );
     const sessionToken = await signSessionTokenEdge(record.userId, sessionSecret);
 
@@ -2506,11 +2539,12 @@ export async function handleEdgeApiRequest(
       }
       const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
       const incomingFirstName = extractFirstNameFromRequest(url, null);
+      const incomingLangCode = extractLanguageCodeFromRequest(url, null);
       const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
         kv,
         auth.userId,
         tz,
-        { firstName: incomingFirstName }
+        { firstName: incomingFirstName, languageCode: incomingLangCode }
       );
       const sessionToken = auth.viaTelegram
         ? await signSessionTokenEdge(record.userId, sessionSecret)
@@ -2538,11 +2572,12 @@ export async function handleEdgeApiRequest(
       }
       const tz = Number(body.tzOffsetMinutes) || 0;
       const incomingFirstName = extractFirstNameFromRequest(url, body);
+      const incomingLangCode = extractLanguageCodeFromRequest(url, body);
       const { record, isNewUser, didDailyReset } = await getOrCreateUserRecord(
         kv,
         auth.userId,
         tz,
-        { firstName: incomingFirstName, markActiveOnWrite: true }
+        { firstName: incomingFirstName, languageCode: incomingLangCode, markActiveOnWrite: true }
       );
       const now = Date.now();
       const sessionAction =
@@ -2554,6 +2589,7 @@ export async function handleEdgeApiRequest(
         const started = startVoiceSessionEdge(record, now);
         syncNotificationProfileFields(record, {
           firstName: incomingFirstName,
+          languageCode: incomingLangCode,
           markActive: true,
           nowMs: now,
         });
@@ -2607,8 +2643,37 @@ export async function handleEdgeApiRequest(
             }
           }
           secondsToDeduct = Math.min(requestedStopElapsed, maxServerElapsed, currentTotal);
+        } else if (kv.isD1) {
+          // D1 `users` table intentionally stores no `active_session_start`;
+          // use idempotent `remainingSeconds` floor guard when available.
+          if (
+            typeof body.remainingSeconds === 'number' &&
+            Number.isFinite(body.remainingSeconds)
+          ) {
+            const targetRemaining = Math.max(0, Math.floor(body.remainingSeconds));
+            if (targetRemaining < currentTotal) {
+              const gap = currentTotal - targetRemaining;
+              if (typeof body.elapsedSeconds === 'number' && Number.isFinite(body.elapsedSeconds)) {
+                secondsToDeduct = Math.min(
+                  gap,
+                  Math.max(0, Math.min(360, Math.floor(body.elapsedSeconds))),
+                  currentTotal
+                );
+              } else {
+                secondsToDeduct = Math.min(gap, 360, currentTotal);
+              }
+            }
+          } else if (
+            typeof body.elapsedSeconds === 'number' &&
+            Number.isFinite(body.elapsedSeconds)
+          ) {
+            secondsToDeduct = Math.min(
+              currentTotal,
+              Math.max(0, Math.min(360, Math.floor(body.elapsedSeconds)))
+            );
+          }
         } else {
-          // Session already stopped (idempotent guard against duplicate STOP / pagehide / visibilitychange)
+          // KV session already stopped (idempotent guard against duplicate STOP / pagehide / visibilitychange)
           secondsToDeduct = 0;
         }
         record.activeSessionStartTimestamp = null;
@@ -2653,6 +2718,13 @@ export async function handleEdgeApiRequest(
         }
         if (s.lockedLanguage === null || typeof s.lockedLanguage === 'string') {
           record.settings.lockedLanguage = s.lockedLanguage;
+          record.practice_language = s.lockedLanguage || 'en-US';
+          record.practiceLanguage = record.practice_language;
+        } else if (typeof s.practice_language === 'string' && s.practice_language.trim()) {
+          const nextPrac = s.practice_language.trim();
+          record.practice_language = nextPrac;
+          record.practiceLanguage = nextPrac;
+          record.settings.lockedLanguage = nextPrac;
         }
         if (typeof s.personalityArchetype === 'string') {
           record.settings.personalityArchetype = normalizePersonalityArchetype(
@@ -2808,6 +2880,7 @@ export async function handleEdgeApiRequest(
       record.updatedAt = Date.now();
       syncNotificationProfileFields(record, {
         firstName: incomingFirstName,
+        languageCode: incomingLangCode,
         markActive: true,
         nowMs: record.updatedAt,
       });
@@ -2866,7 +2939,13 @@ export async function handleEdgeApiRequest(
 
     try {
       const memories = record.settings.memoryEnabled ? record.memories : [];
-      const recentMessages = record.history.slice(-HISTORY_CONTEXT_LIMIT);
+      const bodyClientHistory = Array.isArray(body.clientHistory)
+        ? (body.clientHistory as Array<{ role: string; content: string }>)
+        : [];
+      const recentMessages =
+        bodyClientHistory.length > 0
+          ? bodyClientHistory.slice(-HISTORY_CONTEXT_LIMIT)
+          : record.history.slice(-HISTORY_CONTEXT_LIMIT);
       const hintLang = normalizeToBcp47(
         typeof body.hintLanguage === 'string' ? body.hintLanguage : undefined
       );
@@ -2879,6 +2958,9 @@ export async function handleEdgeApiRequest(
       const systemInstruction = buildNovaSystemInstruction({
         memories,
         recentMessages,
+        firstName: record.first_name ?? record.firstName,
+        nativeLanguage: record.native_language ?? record.nativeLanguage ?? record.language,
+        practiceLanguage: record.settings.lockedLanguage ?? record.practice_language,
         lastTopic: record.last_topic,
         lockedLanguage: record.settings.lockedLanguage,
         hintLanguage: record.settings.lockedLanguage ? hintLang : undefined,
@@ -2979,6 +3061,17 @@ export async function handleEdgeApiRequest(
     }
     if (body.lockedLanguage === null || typeof body.lockedLanguage === 'string') {
       record.settings.lockedLanguage = body.lockedLanguage;
+      record.practice_language = body.lockedLanguage || 'en-US';
+      record.practiceLanguage = record.practice_language;
+    } else if (typeof body.practice_language === 'string' && body.practice_language.trim()) {
+      const nextPrac = body.practice_language.trim();
+      record.practice_language = nextPrac;
+      record.practiceLanguage = nextPrac;
+      record.settings.lockedLanguage = nextPrac;
+    }
+    if (typeof body.native_language === 'string' && body.native_language.trim()) {
+      record.native_language = body.native_language.trim().slice(0, 16);
+      record.nativeLanguage = record.native_language;
     }
     if (typeof body.personalityArchetype === 'string') {
       record.settings.personalityArchetype = normalizePersonalityArchetype(
@@ -2990,7 +3083,11 @@ export async function handleEdgeApiRequest(
     }
     record.updatedAt = Date.now();
     await persistUserRecord(kv, record);
-    return edgeJsonResponse({ settings: record.settings });
+    return edgeJsonResponse({
+      settings: record.settings,
+      nativeLanguage: record.native_language ?? 'en',
+      practiceLanguage: record.practice_language ?? 'en-US',
+    });
   }
 
   if (pathname === '/api/usage/tick' && request.method === 'POST') {
@@ -3788,6 +3885,9 @@ export async function handleEdgeApiRequest(
         moodProfile: preMoodProfile,
         archetypeId,
         recentMessages: priorHistory,
+        firstName: record.first_name ?? record.firstName,
+        nativeLanguage: record.native_language ?? record.nativeLanguage ?? record.language,
+        practiceLanguage: effectiveLockedLang ?? record.practice_language,
         lastTopic: incomingLastTopic,
       });
       const ai = chatTurnResult.output;
@@ -3924,6 +4024,8 @@ export async function handleEdgeApiRequest(
       const effectiveLang =
         langState.lockedLanguage || normalizeToBcp47(ai.detectedLanguage) || 'en-US';
       record.settings.lockedLanguage = effectiveLang;
+      record.practice_language = effectiveLang;
+      record.practiceLanguage = effectiveLang;
       record.settings.personalityArchetype = effectiveArchetype;
       record.settings.personalityTraits = nextTraits;
 
@@ -4125,6 +4227,7 @@ export async function runDailyNotificationsEdge(
   if (kv.d1) {
     const d1Rows = await listD1Users(kv.d1);
     for (const rawRow of d1Rows) {
+      const priorUsageDate = rawRow.last_usage_date;
       const { row: rolledRow, didRollover } = applyD1DailyRolloverIfNeeded(
         rawRow,
         todayKey,
@@ -4133,8 +4236,12 @@ export async function runDailyNotificationsEdge(
       if (didRollover) {
         await updateD1UserAfterRollover(kv.d1, rolledRow);
       }
+      const mapped = d1RowToUserRecord(rolledRow, nowMs);
+      mapped.lastUsageDate = priorUsageDate;
+      mapped.last_usage_date = priorUsageDate;
+      mapped.updatedAt = 0;
       recordsToScan.push({
-        record: d1RowToUserRecord(rolledRow, nowMs),
+        record: mapped,
         d1ChatId: rolledRow.chat_id,
       });
     }
@@ -4244,7 +4351,7 @@ export async function runDailyNotificationsEdge(
 
       if (isTelegramBotBlockedError(tgResp.status, tgData)) {
         if (kv.d1 && d1ChatId) {
-          await markD1UserBlocked(kv.d1, d1ChatId, nowMs);
+          await markD1UserBlocked(kv.d1, d1ChatId);
         } else {
           record.botBlocked = true;
           record.bot_blocked = true;
@@ -4285,8 +4392,7 @@ export async function runDailyNotificationsEdge(
           d1ChatId,
           eligibility.todayKey,
           firstName,
-          language,
-          lastTopic
+          language
         );
       } else {
         record.lastDailyPushDate = eligibility.todayKey;

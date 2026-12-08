@@ -9,6 +9,7 @@ export type SilenceMonitorVoiceStatus =
   | 'listening'
   | 'thinking'
   | 'speaking'
+  | 'muted'
   | 'paused'
   | 'error';
 

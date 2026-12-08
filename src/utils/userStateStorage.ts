@@ -117,3 +117,55 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
     // ignore quota/private mode errors
   }
 }
+
+export function mergeChatHistoryLocally(
+  existing: HistoryMessage[],
+  incoming: HistoryMessage[],
+  maxItems = 1500
+): HistoryMessage[] {
+  const safeExisting = Array.isArray(existing) ? existing : [];
+  const safeIncoming = Array.isArray(incoming) ? incoming : [];
+  if (safeIncoming.length === 0) {
+    return safeExisting.slice(-maxItems);
+  }
+  if (safeExisting.length === 0) {
+    return safeIncoming.slice(-maxItems);
+  }
+
+  const byKey = new Map<string, HistoryMessage>();
+  const seenIds = new Set<number>();
+
+  const makeKey = (msg: HistoryMessage): string => {
+    const contentNorm = typeof msg.content === 'string' ? msg.content.trim() : '';
+    const timeBucket = Math.floor((Number(msg.createdAt) || 0) / 2000);
+    return `${msg.role}:${contentNorm}:${timeBucket}`;
+  };
+
+  for (const msg of safeExisting) {
+    if (!msg || typeof msg.content !== 'string') continue;
+    if (typeof msg.id === 'number' && msg.id > 0) {
+      seenIds.add(msg.id);
+    }
+    byKey.set(makeKey(msg), msg);
+  }
+
+  for (const msg of safeIncoming) {
+    if (!msg || typeof msg.content !== 'string') continue;
+    const key = makeKey(msg);
+    if (typeof msg.id === 'number' && msg.id > 0 && seenIds.has(msg.id)) {
+      byKey.set(key, msg);
+      continue;
+    }
+    if (!byKey.has(key)) {
+      if (typeof msg.id === 'number' && msg.id > 0) {
+        seenIds.add(msg.id);
+      }
+      byKey.set(key, msg);
+    }
+  }
+
+  return Array.from(byKey.values())
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.id || 0) - (b.id || 0))
+    .slice(-maxItems);
+}
+

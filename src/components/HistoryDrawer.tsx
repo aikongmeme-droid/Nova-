@@ -64,12 +64,36 @@ interface HistoryDrawerProps {
   onClose: () => void;
   onToggleMemory: (enabled: boolean) => void;
   onToggleSubtitles: (enabled: boolean) => void;
+  onChangePracticeLanguage?: (lang: string | null) => void;
   onSelectArchetype: (archetypeId: PersonalityArchetypeId) => void;
   onResetPersonality: () => void;
   onDeleteHistory: () => Promise<void>;
   onSendTextMessage: (text: string) => Promise<void>;
   onListenMessage?: (msg: HistoryMessage) => void;
 }
+
+const PRACTICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'Auto-detect from first voice' },
+  { value: 'en-US', label: 'English (US)' },
+  { value: 'ru-RU', label: 'Russian (Русский)' },
+  { value: 'uz-UZ', label: 'Uzbek (Oʻzbekcha)' },
+  { value: 'es-ES', label: 'Spanish (Español)' },
+  { value: 'fr-FR', label: 'French (Français)' },
+  { value: 'de-DE', label: 'German (Deutsch)' },
+  { value: 'tr-TR', label: 'Turkish (Türkçe)' },
+  { value: 'ar-SA', label: 'Arabic (العربية)' },
+  { value: 'zh-CN', label: 'Chinese (中文)' },
+  { value: 'ja-JP', label: 'Japanese (日本語)' },
+  { value: 'ko-KR', label: 'Korean (한국어)' },
+  { value: 'hi-IN', label: 'Hindi (हिन्दी)' },
+  { value: 'uk-UA', label: 'Ukrainian (Українська)' },
+  { value: 'kk-KZ', label: 'Kazakh (Қазақша)' },
+  { value: 'tg-TJ', label: 'Tajik (Тоҷикӣ)' },
+  { value: 'ky-KG', label: 'Kyrgyz (Кыргызча)' },
+  { value: 'pt-BR', label: 'Portuguese (Português)' },
+  { value: 'it-IT', label: 'Italian (Italiano)' },
+  { value: 'id-ID', label: 'Indonesian (Bahasa Indonesia)' },
+];
 
 function formatMsgTime(ts: number): string {
   try {
@@ -141,6 +165,7 @@ export function HistoryDrawer({
   onClose,
   onToggleMemory,
   onToggleSubtitles,
+  onChangePracticeLanguage,
   onSelectArchetype,
   onResetPersonality,
   onDeleteHistory,
@@ -324,6 +349,39 @@ export function HistoryDrawer({
                 />
               </button>
             </div>
+
+            {onChangePracticeLanguage && (
+              <div className="pt-2 border-t border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="practice-language-select"
+                    className="text-xs sm:text-sm text-white/85 font-medium"
+                  >
+                    Practice Language
+                  </label>
+                  <span className="text-[10px] text-white/45">All app buttons stay in English.</span>
+                </div>
+                <select
+                  id="practice-language-select"
+                  data-testid="practice-language-select"
+                  value={lockedLanguage || ''}
+                  onChange={(e) => onChangePracticeLanguage(e.target.value ? e.target.value : null)}
+                  className="w-full min-h-[36px] rounded-xl bg-[#242f3d] border border-white/10 px-3 text-xs sm:text-sm text-white focus:outline-none focus:border-[#24ff82]/70 cursor-pointer"
+                >
+                  {PRACTICE_LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.value || 'auto'} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {lockedLanguage &&
+                    !PRACTICE_LANGUAGE_OPTIONS.some((opt) => opt.value === lockedLanguage) && (
+                      <option value={lockedLanguage}>
+                        {langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : lockedLanguage}
+                      </option>
+                    )}
+                </select>
+              </div>
+            )}
 
             {/* NOVA Personality & Style */}
             <div className="pt-2 border-t border-white/10 space-y-2" data-testid="personality-section">

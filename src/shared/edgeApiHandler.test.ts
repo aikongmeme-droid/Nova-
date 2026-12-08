@@ -191,8 +191,8 @@ test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging
     assert.equal(data.reply, 'Привет! Я на связи.');
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
-      'llama-3.3-70b-versatile',
       'openai/gpt-oss-20b',
+      'llama-3.3-70b-versatile',
       'openai/gpt-oss-120b',
       'qwen/qwen3.8-27b',
     ]);
@@ -232,8 +232,8 @@ test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging
     assert.equal(failData.balance?.totalSecondsRemaining, 900);
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
-      'llama-3.3-70b-versatile',
       'openai/gpt-oss-20b',
+      'llama-3.3-70b-versatile',
       'openai/gpt-oss-120b',
       'qwen/qwen3.8-27b',
     ]);
@@ -331,7 +331,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, undefined);
     assert.equal(genCfg.thinkingConfig, undefined);
-    assert.equal(genCfg.maxOutputTokens, 150);
+    assert.equal(genCfg.maxOutputTokens, 130);
   } finally {
     globalThis.fetch = originalFetch;
   }

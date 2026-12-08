@@ -4,6 +4,7 @@ import {
   SpeechSyncController,
   getSpeechRecognitionConstructor,
   isSpeechRecognitionSupported,
+  queryMicPermissionState,
   selectBestCompatibleVoice,
   type SpeechRecognitionInstanceLike,
   type VoiceLike,
@@ -147,6 +148,86 @@ test('SpeechSyncController manages Web Speech API start, interim/final transcrip
     assert.equal(controller.isRecognitionRunning(), false);
     assert.equal(instances[1].aborted, true);
     assert.equal(statuses[statuses.length - 1], false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+test('queryMicPermissionState and SpeechSyncController rapid onend loop circuit-breaker protect microphone state', async () => {
+  class MockSpeechRecognition implements SpeechRecognitionInstanceLike {
+    public lang = '';
+    public continuous = false;
+    public interimResults = false;
+    public maxAlternatives = 1;
+    public onresult: SpeechRecognitionInstanceLike['onresult'] = null;
+    public onerror: SpeechRecognitionInstanceLike['onerror'] = null;
+    public onend: SpeechRecognitionInstanceLike['onend'] = null;
+    start() {}
+    stop() {}
+    abort() {}
+  }
+
+  assert.equal(
+    await queryMicPermissionState(
+      { permissions: { query: async () => ({ state: 'granted' }) } },
+      { webkitSpeechRecognition: MockSpeechRecognition }
+    ),
+    'granted'
+  );
+  assert.equal(
+    await queryMicPermissionState(
+      { permissions: { query: async () => ({ state: 'denied' }) } },
+      { webkitSpeechRecognition: MockSpeechRecognition }
+    ),
+    'denied'
+  );
+  assert.equal(await queryMicPermissionState(undefined, {}), 'unsupported');
+
+  const instances: MockSpeechRecognition[] = [];
+  class LoopRecognition extends MockSpeechRecognition {
+    constructor() {
+      super();
+      instances.push(this);
+    }
+  }
+
+  const scheduledQueue: Array<() => void> = [];
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    webkitSpeechRecognition: LoopRecognition,
+    setTimeout: ((cb: () => void) => {
+      scheduledQueue.push(cb);
+      return scheduledQueue.length;
+    }) as unknown as typeof setTimeout,
+    clearTimeout: (() => {}) as unknown as typeof clearTimeout,
+  };
+
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const autoPauseReasons: string[] = [];
+    controller.startRecognition({
+      onFinalTranscript: () => {},
+      onAutoPause: (reason) => autoPauseReasons.push(reason),
+    });
+
+    // 4 consecutive rapid (<600ms) onend events must trigger onAutoPause and pause recognition cleanly
+    for (let i = 0; i < 4; i++) {
+      const current = instances[instances.length - 1];
+      current.onend?.();
+      const nextRun = scheduledQueue.shift();
+      if (nextRun && i < 3) {
+        nextRun();
+      }
+    }
+
+    assert.deepEqual(autoPauseReasons, ['rapid-end-loop']);
+    assert.equal(controller.isPaused(), true);
+    assert.equal(controller.isRecognitionRunning(), true);
+    controller.stopRecognition();
   } finally {
     if (prevWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;

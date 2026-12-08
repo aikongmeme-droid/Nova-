@@ -13,8 +13,8 @@ export const GEMINI_LIVE_MODEL = 'models/gemini-4-live';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
   'llama-3.1-8b-instant',
-  'llama-3.3-70b-versatile',
   'openai/gpt-oss-20b',
+  'llama-3.3-70b-versatile',
   'openai/gpt-oss-120b',
   'qwen/qwen3.8-27b',
 ] as const;
@@ -27,7 +27,7 @@ export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
 export const HISTORY_CONTEXT_LIMIT = 8;
-export const AI_MAX_OUTPUT_TOKENS = 150;
+export const AI_MAX_OUTPUT_TOKENS = 130;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
@@ -96,6 +96,7 @@ export function hasAnyAiProviderConfigured(env: AiFailoverEnvConfig): boolean {
  */
 export function isRetryableAiStatus(status: number): boolean {
   return (
+    status === 404 ||
     status === 408 ||
     status === 429 ||
     status === 500 ||
@@ -126,7 +127,8 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
   if (!msg) return false;
 
   return (
-    /\b(408|429|500|502|503|504)\b/.test(msg) ||
+    /\b(404|408|429|500|502|503|504)\b/.test(msg) ||
+    msg.includes('model_not_found') ||
     msg.includes('ai_timeout') ||
     msg.includes('timeout') ||
     msg.includes('timed out') ||
@@ -154,7 +156,7 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
  * 1. Gemini cascade FIRST using strictly ONE `GEMINI_API_KEY`:
  *    `gemini-2.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemma-3-27b-it`
  * 2. Groq cascade SECOND using strictly ONE `GROQ_API_KEY`:
- *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `openai/gpt-oss-120b` -> `qwen/qwen3.8-27b`
+ *    `llama-3.1-8b-instant` -> `openai/gpt-oss-20b` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-120b` -> `qwen/qwen3.8-27b`
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);

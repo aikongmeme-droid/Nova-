@@ -4,8 +4,9 @@ import {
   buildKeepaliveUserStateBody,
   dispatchUserStateFlush,
 } from './unloadFlush';
+import { mergeChatHistoryLocally } from './userStateStorage';
 
-test('buildKeepaliveUserStateBody includes history when small and strips oversized history to protect balance flush', () => {
+test('buildKeepaliveUserStateBody omits chat history so balance flushes stay lightweight and never send transcripts to D1', () => {
   const smallBody = buildKeepaliveUserStateBody({
     userId: 'tg_12345',
     telegramUserId: '12345',
@@ -19,7 +20,7 @@ test('buildKeepaliveUserStateBody includes history when small and strips oversiz
   assert.equal(parsedSmall.remainingSeconds, 1642);
   assert.equal(parsedSmall.elapsedSeconds, 4);
   assert.equal(parsedSmall.sessionToken, 'tok_abc');
-  assert.ok(Array.isArray(parsedSmall.history));
+  assert.equal(parsedSmall.history, undefined);
 
   const hugeHistory = Array.from({ length: 20 }, (_, i) => ({
     id: i,
@@ -38,6 +39,48 @@ test('buildKeepaliveUserStateBody includes history when small and strips oversiz
   const parsedTrimmed = JSON.parse(trimmedBody) as Record<string, unknown>;
   assert.equal(parsedTrimmed.remainingSeconds, 1642);
   assert.equal(parsedTrimmed.history, undefined);
+});
+
+test('mergeChatHistoryLocally preserves >8 permanent local messages across reloads and dedupes turn updates', () => {
+  const existing = Array.from({ length: 10 }, (_, idx) => ({
+    id: idx + 1,
+    role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `Saved local msg #${idx + 1}`,
+    language: 'en-US',
+    emotion: 'happy',
+    createdAt: 1_700_000_000_000 + idx * 5_000,
+  }));
+
+  // Server returning [] never deletes existing local history
+  assert.equal(mergeChatHistoryLocally(existing, []).length, 10);
+
+  // New turn returns only 2 latest messages -> merged keeps all 10 + adds 2 = 12
+  const incomingTurn = [
+    {
+      id: 1001,
+      role: 'user' as const,
+      content: 'Turn 6 question',
+      language: 'en-US',
+      emotion: 'curious',
+      createdAt: 1_700_000_100_000,
+    },
+    {
+      id: 1002,
+      role: 'assistant' as const,
+      content: 'Turn 6 reply',
+      language: 'en-US',
+      emotion: 'friendlysmile',
+      createdAt: 1_700_000_100_001,
+    },
+  ];
+  const merged = mergeChatHistoryLocally(existing, incomingTurn);
+  assert.equal(merged.length, 12);
+  assert.equal(merged[0].content, 'Saved local msg #1');
+  assert.equal(merged[11].content, 'Turn 6 reply');
+
+  // Re-merging identical turn does not create duplicates
+  const deduped = mergeChatHistoryLocally(merged, incomingTurn);
+  assert.equal(deduped.length, 12);
 });
 
 test('dispatchUserStateFlush uses sendBeacon on unload and falls back cleanly to keepalive fetch if sendBeacon fails', async () => {

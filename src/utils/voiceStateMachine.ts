@@ -1,6 +1,18 @@
-export type VoiceLoopState = 'IDLE' | 'LISTENING' | 'THINKING' | 'SPEAKING';
+export type VoiceLoopState =
+  | 'IDLE'
+  | 'LISTENING'
+  | 'THINKING'
+  | 'SPEAKING'
+  | 'MUTED'
+  | 'PAUSED';
 
-export type VoiceUiStatus = 'idle' | 'listening' | 'thinking' | 'speaking';
+export type VoiceUiStatus =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'muted'
+  | 'paused';
 
 export type VoiceLoopEvent =
   | { type: 'START_SESSION'; totalSecondsRemaining: number }
@@ -9,6 +21,10 @@ export type VoiceLoopEvent =
   | { type: 'AI_TURN_FAILED' }
   | { type: 'TTS_COMPLETED' }
   | { type: 'TTS_TIMEOUT' }
+  | { type: 'MUTE_MIC' }
+  | { type: 'UNMUTE_MIC'; totalSecondsRemaining?: number }
+  | { type: 'PAUSE_MIC' }
+  | { type: 'RESUME_MIC'; totalSecondsRemaining?: number }
   | { type: 'STOP_SESSION' }
   | { type: 'TIME_EXHAUSTED' }
   | { type: 'SILENCE_TIMEOUT' };
@@ -24,6 +40,10 @@ export function mapVoiceStateToUiStatus(state: VoiceLoopState): VoiceUiStatus {
       return 'thinking';
     case 'SPEAKING':
       return 'speaking';
+    case 'MUTED':
+      return 'muted';
+    case 'PAUSED':
+      return 'paused';
     case 'IDLE':
     default:
       return 'idle';
@@ -55,6 +75,24 @@ export function transitionVoiceLoopState(
       return 'LISTENING';
     }
 
+    case 'MUTE_MIC': {
+      if (stopRequested || current === 'IDLE') return 'IDLE';
+      return 'MUTED';
+    }
+
+    case 'PAUSE_MIC': {
+      if (stopRequested || current === 'IDLE') return 'IDLE';
+      return 'PAUSED';
+    }
+
+    case 'UNMUTE_MIC':
+    case 'RESUME_MIC': {
+      const rem = event.totalSecondsRemaining ?? remaining;
+      if (stopRequested || rem <= 0) return 'IDLE';
+      if (current === 'IDLE') return 'IDLE';
+      return 'LISTENING';
+    }
+
     case 'RECOGNITION_TRANSCRIPT': {
       if (stopRequested || remaining <= 0) return 'IDLE';
       if (current === 'LISTENING') return 'THINKING';
@@ -63,13 +101,13 @@ export function transitionVoiceLoopState(
 
     case 'AI_REPLY_RECEIVED': {
       if (stopRequested || remaining <= 0) return 'IDLE';
-      if (current === 'IDLE') return 'IDLE';
+      if (current === 'IDLE' || current === 'MUTED' || current === 'PAUSED') return current;
       return event.shouldSpeak ? 'SPEAKING' : 'LISTENING';
     }
 
     case 'AI_TURN_FAILED': {
       if (stopRequested || remaining <= 0) return 'IDLE';
-      if (current === 'IDLE') return 'IDLE';
+      if (current === 'IDLE' || current === 'MUTED' || current === 'PAUSED') return current;
       // Never drop to IDLE on AI failure while STOP is not pressed and minutes > 0
       return 'LISTENING';
     }
@@ -77,7 +115,7 @@ export function transitionVoiceLoopState(
     case 'TTS_COMPLETED':
     case 'TTS_TIMEOUT': {
       if (stopRequested || remaining <= 0) return 'IDLE';
-      if (current === 'IDLE') return 'IDLE';
+      if (current === 'IDLE' || current === 'MUTED' || current === 'PAUSED') return current;
       return 'LISTENING';
     }
 

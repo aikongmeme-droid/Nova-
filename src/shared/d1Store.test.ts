@@ -102,7 +102,7 @@ function signTestTelegramInitData(
   return params.toString();
 }
 
-test('migrations/0001_init.sql and ensureD1Schema create users table with permanent and 1-day columns', async () => {
+test('migrations/0001_init.sql and ensureD1Schema create exact 10-column users table with ZERO user_context/chat history tables', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const migrationSql = fs.readFileSync(
     path.resolve(process.cwd(), 'migrations/0001_init.sql'),
@@ -110,32 +110,38 @@ test('migrations/0001_init.sql and ensureD1Schema create users table with perman
   );
   sqlite.exec(migrationSql);
 
-  const columns = sqlite
+  const userColumns = sqlite
     .prepare(`PRAGMA table_info(users)`)
     .all() as Array<{ name: string; pk: number }>;
-  const colNames = columns.map((c) => c.name);
-  for (const requiredCol of [
+  const userColNames = userColumns.map((c) => c.name);
+  assert.deepEqual(userColNames, [
     'chat_id',
     'first_name',
-    'language',
+    'native_language',
+    'practice_language',
     'registered_at',
     'purchased_seconds',
     'daily_used_seconds',
     'last_usage_date',
-    'last_topic',
     'last_reminded_date',
     'blocked',
-    'today_messages',
-  ]) {
-    assert.ok(colNames.includes(requiredCol), `Missing column ${requiredCol}`);
-  }
-  assert.equal(columns.find((c) => c.name === 'chat_id')?.pk, 1);
+  ]);
+  assert.equal(userColumns.find((c) => c.name === 'chat_id')?.pk, 1);
+
+  const tables = sqlite
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+    .all() as Array<{ name: string }>;
+  const tableNames = tables.map((t) => t.name);
+  assert.equal(tableNames.includes('user_context'), false);
+  assert.ok(tableNames.includes('users'));
+  assert.ok(tableNames.includes('payment_orders'));
+  assert.ok(tableNames.includes('payment_charges'));
 
   const d1 = createSqliteD1(sqlite);
   await ensureD1Schema(d1);
 });
 
-test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and today_messages -> last_topic summary', () => {
+test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and permanent profile fields', () => {
   const day1Date = '2026-12-01';
   const day1Ms = Date.UTC(2026, 11, 1, 10, 0, 0);
   const regIso = new Date(day1Ms).toISOString();
@@ -150,26 +156,14 @@ test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_u
   let row: D1UserRow = {
     chat_id: '778899',
     first_name: 'Alina',
-    language: 'ru-RU',
+    native_language: 'ru',
+    practice_language: 'es-ES',
     registered_at: regIso,
     purchased_seconds: 3000, // 50m bought via Stars
     daily_used_seconds: 0,
     last_usage_date: day1Date,
-    last_topic: null,
-    last_reminded_date: null,
+    last_reminded_date: '2026-11-30',
     blocked: 0,
-    today_messages: JSON.stringify([
-      { id: 1, role: 'user', content: 'Готовлюсь к собеседованию на React', language: 'ru-RU', emotion: 'curious', createdAt: day1Ms },
-      { id: 2, role: 'assistant', content: 'Здорово! Давай потренируемся вместе.', language: 'ru-RU', emotion: 'joy', createdAt: day1Ms + 1 },
-      { id: 3, role: 'user', content: 'Разберём хуки и оптимизацию рендера', language: 'ru-RU', emotion: 'happy', createdAt: day1Ms + 2 },
-    ]),
-    last_active_at: day1Ms,
-    active_session_start: null,
-    settings_json: '{}',
-    memories_json: '[]',
-    payments_json: '[]',
-    minute_ledger_json: '[]',
-    updated_at: day1Ms,
   };
 
   // Spend 1000s on Day 1: 900s from free daily limit + 100s from purchased_seconds
@@ -182,23 +176,31 @@ test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_u
   assert.equal(deducted.freeSecondsRemaining, 0);
   assert.equal(deducted.purchasedSecondsRemaining, 2900);
 
-  // Day 4 rollover summarizes today_messages into last_topic, clears today_messages='[]',
-  // resets daily_used_seconds=0, keeps permanent fields intact!
+  // Day 4 rollover resets daily_used_seconds=0, updates last_usage_date, and keeps permanent fields intact!
   const day4Date = '2026-12-04';
   const day4Ms = Date.UTC(2026, 11, 4, 9, 0, 0);
   const { row: rolled, didRollover } = applyD1DailyRolloverIfNeeded(row, day4Date, day4Ms);
   assert.equal(didRollover, true);
-  assert.equal(rolled.today_messages, '[]');
   assert.equal(rolled.daily_used_seconds, 0);
   assert.equal(rolled.last_usage_date, day4Date);
-  assert.ok(rolled.last_topic && rolled.last_topic.includes('хуки'));
   assert.equal(rolled.first_name, 'Alina');
-  assert.equal(rolled.language, 'ru-RU');
+  assert.equal(rolled.native_language, 'ru');
+  assert.equal(rolled.practice_language, 'es-ES');
   assert.equal(rolled.registered_at, regIso);
   assert.equal(rolled.purchased_seconds, 2900);
+  assert.equal(rolled.last_reminded_date, '2026-11-30');
+  assert.equal(rolled.blocked, 0);
 
-  // Check extractConciseLastTopic ignores empty lists and keeps existingLastTopic
-  assert.equal(extractConciseLastTopic([], rolled.last_topic), rolled.last_topic);
+  // Check pure extractConciseLastTopic summarizes client-provided history cleanly
+  const topic = extractConciseLastTopic(
+    [
+      { role: 'user', content: 'Разберём хуки и оптимизацию рендера' },
+      { role: 'assistant', content: 'С удовольствием!' },
+    ],
+    null
+  );
+  assert.ok(topic && topic.includes('хуки'));
+  assert.equal(extractConciseLastTopic([], 'Saved topic'), 'Saved topic');
 
   // On Day 4, free limit is 300s (5m); spending 200s leaves 100s free and leaves 2900s purchased untouched
   const day4Deduct = deductD1UsageSeconds(rolled, 200, day4Date, day4Ms + 200_000);
@@ -207,7 +209,7 @@ test('D1 pure rollover & deduction rules: Days 1-3 (15m) vs Day 4+ (5m), daily_u
   assert.equal(day4Deduct.freeSecondsRemaining, 100);
 });
 
-test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messages in D1, Stars webhook, and daily_used_seconds persistence', async () => {
+test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message context cap, /api/user-state stop deduction, /api/settings practice_language, and Stars webhook', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const d1 = createSqliteD1(sqlite);
   await ensureD1Schema(d1);
@@ -282,7 +284,7 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
   }) as typeof fetch;
 
   try {
-    // 1. Session init writes user into D1 `users` table
+    // 1. Session init writes lightweight 10-col row into D1 `users` table
     const sessionRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/session', {
         method: 'POST',
@@ -298,13 +300,21 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
       paidSecondsLeft: number;
       dailyFreeMinutes: number;
       sessionToken: string;
+      history: unknown[];
     };
     assert.equal(sessionJson.d1Bound, true);
     assert.equal(sessionJson.dailyFreeMinutes, 15);
     assert.equal(sessionJson.freeSecondsLeft, 900);
     assert.equal(sessionJson.paidSecondsLeft, 0);
+    assert.equal(sessionJson.history.length, 0);
 
-    // 2. Conduct 7 chat turns today -> ALL 14 messages persisted in `today_messages` while prompt slices to last 8
+    // 2. Client manages local history and passes last 8 messages via `clientHistory` to `/api/chat`
+    const clientSideHistory: Array<{
+      id: number;
+      role: 'user' | 'assistant';
+      content: string;
+      createdAt: number;
+    }> = [];
     for (let i = 1; i <= 7; i++) {
       const chatRes = await handleEdgeApiRequest(
         new Request('https://nova.example.workers.dev/api/chat', {
@@ -315,17 +325,30 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
           },
           body: JSON.stringify({
             textInput: `TODAY_MSG_${i}: discussing topic ${i}`,
+            clientHistory: clientSideHistory.slice(-8),
+            lastTopic: i > 1 ? `topic ${i - 1}` : null,
           }),
         }),
         env
       );
       assert.equal(chatRes?.status, 200);
-      const cJson = (await chatRes!.json()) as { ok: boolean; history: unknown[] };
+      const cJson = (await chatRes!.json()) as {
+        ok: boolean;
+        reply: string;
+        history: Array<{
+          id: number;
+          role: 'user' | 'assistant';
+          content: string;
+          createdAt: number;
+        }>;
+      };
       assert.equal(cJson.ok, true);
-      assert.equal(cJson.history.length, i * 2);
+      // Server returns only current turn's 2 messages; client merges them locally
+      assert.equal(cJson.history.length, 2);
+      clientSideHistory.push(...cJson.history);
     }
 
-    // Turn 7 system prompt caps context to last 8 messages (TODAY_MSG_3..TODAY_MSG_6) and keeps concise LAST TOPIC
+    // Turn 7 system prompt caps context to last 8 client messages (TODAY_MSG_3..TODAY_MSG_6)
     assert.ok(
       !capturedGeminiPromptText.includes('TODAY_MSG_1'),
       'Expected prompt to slice context to last 8 messages instead of sending TODAY_MSG_1'
@@ -339,7 +362,7 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
       'Expected TODAY_MSG_6 in /api/chat context'
     );
 
-    // 3. Re-enter same day & request /api/live-token -> systemInstruction contains last 8 messages (TODAY_MSG_4..TODAY_MSG_7)
+    // 3. Request /api/live-token with clientHistory -> systemInstruction contains last 8 messages (TODAY_MSG_4..TODAY_MSG_7)
     const liveRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/live-token', {
         method: 'POST',
@@ -347,7 +370,7 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
           'Content-Type': 'application/json',
           'x-nova-session': sessionJson.sessionToken,
         },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ clientHistory: clientSideHistory.slice(-8) }),
       }),
       env
     );
@@ -358,21 +381,53 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
     assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_4'));
     assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_7'));
 
-    // 4. Deduct 210s across two ticks via /api/usage/tick and verify daily_used_seconds persists across app re-entry
-    for (const chunk of [120, 90]) {
-      const tickRes = await handleEdgeApiRequest(
-        new Request('https://nova.example.workers.dev/api/usage/tick', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-nova-session': sessionJson.sessionToken,
-          },
-          body: JSON.stringify({ elapsedSeconds: chunk }),
+    // 4. Deduct 210s via /api/usage/tick and /api/user-state stop flush; verify D1 returns empty history (`[]`)
+    const tickRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/usage/tick', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionJson.sessionToken,
+        },
+        body: JSON.stringify({ elapsedSeconds: 120 }),
+      }),
+      env
+    );
+    assert.equal(tickRes?.status, 200);
+
+    const stopFlushRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/user-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionJson.sessionToken,
+        },
+        body: JSON.stringify({
+          sessionAction: 'stop',
+          elapsedSeconds: 90,
+          remainingSeconds: 690,
         }),
-        env
-      );
-      assert.equal(tickRes?.status, 200);
-    }
+      }),
+      env
+    );
+    assert.equal(stopFlushRes?.status, 200);
+
+    // 4b. Save practice_language via /api/settings and verify native_language remains preserved
+    const settingsRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessionJson.sessionToken,
+        },
+        body: JSON.stringify({
+          practice_language: 'uz-UZ',
+          lockedLanguage: 'uz-UZ',
+        }),
+      }),
+      env
+    );
+    assert.equal(settingsRes?.status, 200);
 
     const reenterRes = await handleEdgeApiRequest(
       new Request(
@@ -383,11 +438,15 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
     const reenterJson = (await reenterRes!.json()) as {
       freeSecondsLeft: number;
       dailyUsedSeconds: number;
+      nativeLanguage: string;
+      practiceLanguage: string;
       history: unknown[];
     };
     assert.equal(reenterJson.dailyUsedSeconds, 210);
     assert.equal(reenterJson.freeSecondsLeft, 690);
-    assert.equal(reenterJson.history.length, 14);
+    assert.equal(reenterJson.nativeLanguage, 'en');
+    assert.equal(reenterJson.practiceLanguage, 'uz-UZ');
+    assert.equal(reenterJson.history.length, 0);
 
     // 5. Purchase 50m via Telegram Stars -> stored in D1 payment_orders, payment_charges & users.purchased_seconds
     const invRes = await handleEdgeApiRequest(
@@ -453,7 +512,8 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
     const dbRow = await getD1UserByChatId(d1, String(tgUserId));
     assert.ok(dbRow);
     assert.equal(dbRow.first_name, 'Sardor');
-    assert.equal(dbRow.language, 'uz-UZ');
+    assert.equal(dbRow.native_language, 'en');
+    assert.equal(dbRow.practice_language, 'uz-UZ');
     assert.equal(dbRow.purchased_seconds, 3000);
     assert.equal(dbRow.daily_used_seconds, 210);
   } finally {
@@ -461,66 +521,55 @@ test('D1 end-to-end API: session, 8-message prompt cap with full-day today_messa
   }
 });
 
-test('D1 daily Cron job summarizes stale today_messages into last_topic, clears today_messages, sends photo reminder, updates last_reminded_date, and marks blocked=1 on 403', async () => {
+test('D1 daily Cron job skips active users, sends photo reminder in native_language, updates last_reminded_date, and marks blocked=1 on 403', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const d1 = createSqliteD1(sqlite);
   await ensureD1Schema(d1);
 
   const day1Ms = Date.UTC(2026, 11, 1, 12, 0, 0);
-  const cronNowMs = Date.UTC(2026, 11, 5, 10, 0, 0); // 4 days later -> inactive & rollover needed
+  const cronNowMs = Date.UTC(2026, 11, 5, 10, 0, 0); // 4 days later
   const cronTodayKey = resolveUtcYyyyMmDd(cronNowMs);
 
-  // User A: normal user with stale yesterday's chat -> should roll over, summarize topic, clear today_messages, get reminded
+  // User A: inactive yesterday ('2026-12-04') -> rolls over daily limit, gets photo reminder in native_language ('en')
   await upsertD1User(d1, {
     chat_id: '111222',
     first_name: 'Madina',
-    language: 'en-US',
+    native_language: 'en',
+    practice_language: 'es-ES',
     registered_at: new Date(day1Ms).toISOString(),
     purchased_seconds: 1800,
     daily_used_seconds: 900,
     last_usage_date: '2026-12-04',
-    last_topic: null,
-    last_reminded_date: null,
+    last_reminded_date: '',
     blocked: 0,
-    today_messages: JSON.stringify([
-      {
-        id: 1,
-        role: 'user',
-        content: 'I want to practice English for my London trip next week',
-        language: 'en-US',
-        emotion: 'excited',
-        createdAt: day1Ms + 1000,
-      },
-    ]),
-    last_active_at: cronNowMs - 30 * 3600 * 1000,
-    active_session_start: null,
-    settings_json: JSON.stringify({ lockedLanguage: 'en-US' }),
-    memories_json: '[]',
-    payments_json: '[]',
-    minute_ledger_json: '[]',
-    updated_at: cronNowMs - 30 * 3600 * 1000,
   });
 
-  // User B: blocks the bot (Telegram returns 403) -> blocked = 1 in D1
+  // User B: inactive yesterday ('2026-12-04'), blocks bot (Telegram returns 403) -> blocked = 1 in D1
   await upsertD1User(d1, {
     chat_id: '333444',
     first_name: 'Oleg',
-    language: 'ru-RU',
+    native_language: 'ru',
+    practice_language: 'en-US',
     registered_at: new Date(day1Ms).toISOString(),
     purchased_seconds: 600,
     daily_used_seconds: 300,
     last_usage_date: '2026-12-04',
-    last_topic: 'Поездка на Алтай',
-    last_reminded_date: null,
+    last_reminded_date: '',
     blocked: 0,
-    today_messages: '[]',
-    last_active_at: cronNowMs - 30 * 3600 * 1000,
-    active_session_start: null,
-    settings_json: JSON.stringify({ lockedLanguage: 'ru-RU' }),
-    memories_json: '[]',
-    payments_json: '[]',
-    minute_ledger_json: '[]',
-    updated_at: cronNowMs - 30 * 3600 * 1000,
+  });
+
+  // User C: already active today ('2026-12-05') -> skipped without sending push
+  await upsertD1User(d1, {
+    chat_id: '555666',
+    first_name: 'Lola',
+    native_language: 'uz',
+    practice_language: 'en-US',
+    registered_at: new Date(day1Ms).toISOString(),
+    purchased_seconds: 0,
+    daily_used_seconds: 120,
+    last_usage_date: cronTodayKey,
+    last_reminded_date: '',
+    blocked: 0,
   });
 
   const sentCaptions: Array<{ chatId: string; caption: string }> = [];
@@ -563,25 +612,24 @@ test('D1 daily Cron job summarizes stale today_messages into last_topic, clears 
     );
 
     assert.equal(summary.ok, true);
-    assert.equal(summary.scanned, 2);
+    assert.equal(summary.scanned, 3);
     assert.equal(summary.sent, 1);
     assert.equal(summary.blocked403, 1);
+    assert.equal(summary.skipped, 1);
     assert.equal(sentCaptions.length, 1);
     assert.equal(sentCaptions[0].chatId, '111222');
     assert.ok(sentCaptions[0].caption.includes('Madina'));
-    assert.ok(sentCaptions[0].caption.includes('London trip'));
 
-    // Verify User A state in D1: today_messages cleared, last_topic saved, daily_used_seconds reset,
-    // last_reminded_date set, purchased_seconds & first_name untouched!
+    // Verify User A state in D1: daily_used_seconds reset, last_reminded_date set, permanent fields untouched
     const userA = await getD1UserByChatId(d1, '111222');
     assert.ok(userA);
-    assert.equal(userA.today_messages, '[]');
-    assert.ok(userA.last_topic?.includes('London trip'));
     assert.equal(userA.daily_used_seconds, 0);
     assert.equal(userA.last_usage_date, cronTodayKey);
     assert.equal(userA.last_reminded_date, cronTodayKey);
     assert.equal(userA.purchased_seconds, 1800);
     assert.equal(userA.first_name, 'Madina');
+    assert.equal(userA.native_language, 'en');
+    assert.equal(userA.practice_language, 'es-ES');
     assert.equal(userA.blocked, 0);
 
     // Verify User B marked blocked=1
@@ -590,7 +638,13 @@ test('D1 daily Cron job summarizes stale today_messages into last_topic, clears 
     assert.equal(userB.blocked, 1);
     assert.equal(userB.purchased_seconds, 600);
 
-    // Re-running Cron same day skips both User A (already reminded today) and User B (blocked=1)
+    // Verify User C skipped as active today
+    const userC = await getD1UserByChatId(d1, '555666');
+    assert.ok(userC);
+    assert.equal(userC.daily_used_seconds, 120);
+    assert.equal(userC.last_reminded_date, '');
+
+    // Re-running Cron same day skips all 3 users
     const secondRun = await runDailyNotificationsEdge(
       {
         DB: d1,
@@ -602,7 +656,7 @@ test('D1 daily Cron job summarizes stale today_messages into last_topic, clears 
     );
     assert.equal(secondRun.sent, 0);
     assert.equal(secondRun.blocked403, 0);
-    assert.equal(secondRun.skipped, 2);
+    assert.equal(secondRun.skipped, 3);
   } finally {
     globalThis.fetch = originalFetch;
   }

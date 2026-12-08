@@ -189,12 +189,50 @@ export interface SpeechRecognitionInstanceLike {
 
 export type SpeechRecognitionConstructorLike = new () => SpeechRecognitionInstanceLike;
 
+export type MicPermissionState =
+  | 'unknown'
+  | 'prompt'
+  | 'granted'
+  | 'denied'
+  | 'unsupported';
+
+export async function queryMicPermissionState(
+  targetNavigator?: { permissions?: { query?: (desc: { name: string }) => Promise<{ state?: string }> } },
+  targetWindow?: unknown
+): Promise<MicPermissionState> {
+  if (!isSpeechRecognitionSupported(targetWindow)) {
+    return 'unsupported';
+  }
+  const nav =
+    targetNavigator ??
+    (typeof navigator !== 'undefined'
+      ? (navigator as unknown as {
+          permissions?: { query?: (desc: { name: string }) => Promise<{ state?: string }> };
+        })
+      : undefined);
+  if (!nav?.permissions || typeof nav.permissions.query !== 'function') {
+    return 'unknown';
+  }
+  try {
+    const status = await nav.permissions.query({ name: 'microphone' });
+    const raw = typeof status?.state === 'string' ? status.state : '';
+    if (raw === 'granted' || raw === 'denied' || raw === 'prompt') {
+      return raw;
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 export interface SpeechRecognitionStartOptions {
   lang?: string | null;
   onInterimTranscript?: (text: string) => void;
   onFinalTranscript: (text: string) => void;
   onAudioActivity?: () => void;
   onStatusChange?: (listening: boolean) => void;
+  onPermissionChange?: (state: MicPermissionState) => void;
+  onAutoPause?: (reason: 'rapid-end-loop' | 'error') => void;
   onError?: (code: SpeechRecognitionErrorKind) => void;
 }
 
@@ -244,6 +282,9 @@ export class SpeechSyncController {
   private recognitionOptions: SpeechRecognitionStartOptions | null = null;
   private recognitionRestartTimer: number | null = null;
   private consecutiveNetworkErrors = 0;
+  private rapidEmptyEndsCount = 0;
+  private lastSpawnStartedAtMs = 0;
+  private permissionState: MicPermissionState = 'unknown';
 
   constructor(initialLang = 'en-US') {
     this.currentLang = initialLang;
@@ -273,6 +314,21 @@ export class SpeechSyncController {
 
   public isRecognitionRunning(): boolean {
     return this.recognitionActive;
+  }
+
+  public isPaused(): boolean {
+    return this.recognitionPaused;
+  }
+
+  public getPermissionState(): MicPermissionState {
+    return this.permissionState;
+  }
+
+  private setPermissionState(next: MicPermissionState): void {
+    if (this.permissionState !== next) {
+      this.permissionState = next;
+      this.recognitionOptions?.onPermissionChange?.(next);
+    }
   }
 
   private clearRestartTimer(): void {
@@ -342,16 +398,22 @@ export class SpeechSyncController {
 
     rec.onspeechstart = () => {
       if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      this.rapidEmptyEndsCount = 0;
+      this.setPermissionState('granted');
       opts.onAudioActivity?.();
     };
 
     rec.onsoundstart = () => {
       if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      this.rapidEmptyEndsCount = 0;
+      this.setPermissionState('granted');
       opts.onAudioActivity?.();
     };
 
     rec.onresult = (event) => {
       if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused) return;
+      this.rapidEmptyEndsCount = 0;
+      this.setPermissionState('granted');
       const results = event?.results;
       if (!results || typeof results.length !== 'number') return;
 
@@ -395,6 +457,7 @@ export class SpeechSyncController {
       if (this.recognition !== rec) return;
       const code = String(ev?.error || '').toLowerCase();
       if (code === 'not-allowed' || code === 'service-not-allowed') {
+        this.setPermissionState('denied');
         this.stopRecognition();
         opts.onError?.('not-allowed');
         return;
@@ -412,7 +475,7 @@ export class SpeechSyncController {
         }
         return;
       }
-      // 'no-speech' and 'aborted' are non-fatal; onend restarts listening cleanly if active
+      // 'no-speech' and 'aborted' are non-fatal; onend restarts listening cleanly with backoff
     };
 
     rec.onend = () => {
@@ -421,8 +484,24 @@ export class SpeechSyncController {
       if (!this.recognitionActive || this.recognitionPaused) {
         return;
       }
+      const elapsedSinceStartMs = Date.now() - this.lastSpawnStartedAtMs;
+      if (elapsedSinceStartMs < 600) {
+        this.rapidEmptyEndsCount += 1;
+      } else {
+        this.rapidEmptyEndsCount = 0;
+      }
+      if (this.rapidEmptyEndsCount >= 4) {
+        this.pauseRecognition();
+        opts.onAutoPause?.('rapid-end-loop');
+        return;
+      }
       this.clearRestartTimer();
-      const delayMs = this.consecutiveNetworkErrors > 0 ? 320 : 120;
+      const delayMs =
+        this.rapidEmptyEndsCount > 0
+          ? Math.min(2000, 150 * Math.pow(2, this.rapidEmptyEndsCount - 1))
+          : this.consecutiveNetworkErrors > 0
+            ? 320
+            : 120;
       if (typeof window !== 'undefined') {
         this.recognitionRestartTimer = window.setTimeout(() => {
           this.recognitionRestartTimer = null;
@@ -435,6 +514,7 @@ export class SpeechSyncController {
 
     this.recognition = rec;
     try {
+      this.lastSpawnStartedAtMs = Date.now();
       rec.start();
       opts.onStatusChange?.(true);
       return true;
@@ -449,6 +529,8 @@ export class SpeechSyncController {
 
   public startRecognition(options: SpeechRecognitionStartOptions): boolean {
     if (!isSpeechRecognitionSupported()) {
+      this.setPermissionState('unsupported');
+      options.onPermissionChange?.('unsupported');
       options.onError?.('unsupported');
       return false;
     }
@@ -456,6 +538,7 @@ export class SpeechSyncController {
     this.recognitionActive = true;
     this.recognitionPaused = false;
     this.consecutiveNetworkErrors = 0;
+    this.rapidEmptyEndsCount = 0;
     this.recognitionOptions = { ...options };
     if (options.lang) {
       this.currentLang = options.lang;
@@ -478,6 +561,8 @@ export class SpeechSyncController {
     }
     if (!this.recognitionPaused && this.recognition) return;
     this.recognitionPaused = false;
+    this.rapidEmptyEndsCount = 0;
+    this.consecutiveNetworkErrors = 0;
     this.clearRestartTimer();
     this.spawnRecognitionInstance();
   }
@@ -488,6 +573,7 @@ export class SpeechSyncController {
     this.recognitionActive = false;
     this.recognitionPaused = false;
     this.consecutiveNetworkErrors = 0;
+    this.rapidEmptyEndsCount = 0;
     this.clearRestartTimer();
     this.detachAndAbortRecognition();
     this.recognitionOptions = null;
@@ -517,6 +603,9 @@ export class SpeechSyncController {
     }
 
     const targetLang = langOverride || this.currentLang || 'en-US';
+    if (this.recognitionActive && !this.recognitionPaused) {
+      this.pauseRecognition();
+    }
     this.cancelSynthesis();
 
     const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? 0.96));

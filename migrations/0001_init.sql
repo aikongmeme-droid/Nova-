@@ -1,25 +1,18 @@
 -- NOVA AI Cloudflare D1 Schema
--- Strict separation between permanent user data (never deleted) and 1-day conversation buffer (`today_messages`).
+-- Ultra-light permanent account, language & minute tracking (`users`) + Stars billing idempotency (`payment_orders`, `payment_charges`).
+-- Chat & voice transcripts are stored strictly on-device in localStorage (zero chat history in D1).
 
 CREATE TABLE IF NOT EXISTS users (
   chat_id TEXT PRIMARY KEY,
-  first_name TEXT,
-  language TEXT,
+  first_name TEXT NOT NULL DEFAULT '',
+  native_language TEXT NOT NULL DEFAULT 'en',
+  practice_language TEXT NOT NULL DEFAULT 'en-US',
   registered_at TEXT NOT NULL,
   purchased_seconds INTEGER NOT NULL DEFAULT 0,
   daily_used_seconds INTEGER NOT NULL DEFAULT 0,
-  last_usage_date TEXT NOT NULL,
-  last_topic TEXT,
-  last_reminded_date TEXT,
-  blocked INTEGER NOT NULL DEFAULT 0,
-  today_messages TEXT NOT NULL DEFAULT '[]',
-  last_active_at INTEGER NOT NULL DEFAULT 0,
-  active_session_start INTEGER,
-  settings_json TEXT NOT NULL DEFAULT '{}',
-  memories_json TEXT NOT NULL DEFAULT '[]',
-  payments_json TEXT NOT NULL DEFAULT '[]',
-  minute_ledger_json TEXT NOT NULL DEFAULT '[]',
-  updated_at INTEGER NOT NULL DEFAULT 0
+  last_usage_date TEXT NOT NULL DEFAULT '',
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  blocked INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_daily_cron

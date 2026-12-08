@@ -99,6 +99,9 @@ export async function callGroqChatFallback(params: {
   preDetectedLanguage?: string | null;
   audioBase64?: string;
   audioMimeType?: string;
+  firstName?: string | null;
+  nativeLanguage?: string | null;
+  practiceLanguage?: string | null;
   lockedLanguage?: string | null;
   hintLanguage?: string | null;
   nativeCheckTargetLanguage?: string | null;
@@ -139,7 +142,10 @@ export async function callGroqChatFallback(params: {
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
     recentMessages: recentList,
+    firstName: params.firstName,
     lastTopic: params.lastTopic,
+    nativeLanguage: params.nativeLanguage,
+    practiceLanguage: params.practiceLanguage,
     lockedLanguage: params.lockedLanguage,
     hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
@@ -147,13 +153,13 @@ export async function callGroqChatFallback(params: {
     isLiveVoice: false,
   })}
 
-Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-2 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-3 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
 
   let userPrompt = userText;
   if (!userPrompt) {
     const greetLang = params.lockedLanguage || params.hintLanguage || 'en-US';
     const greetSpec = getLanguageSpec(greetLang);
-    const knownName = extractKnownUserName(memoriesList);
+    const knownName = extractKnownUserName(memoriesList) || params.firstName?.trim() || null;
     userPrompt = `The user just tapped the microphone to start talking with you in ${
       greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
     }. Greet them warmly in their national cultural spirit, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ${

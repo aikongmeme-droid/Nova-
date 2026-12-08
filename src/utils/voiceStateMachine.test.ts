@@ -62,3 +62,33 @@ test('voiceStateMachine stays in LISTENING on AI_TURN_FAILED and only returns to
     'IDLE'
   );
 });
+
+test('voiceStateMachine supports MUTED and PAUSED transitions without ending the call', () => {
+  let state: VoiceLoopState = 'LISTENING';
+
+  state = transitionVoiceLoopState(state, { type: 'MUTE_MIC' }, { totalSecondsRemaining: 600 });
+  assert.equal(state, 'MUTED');
+  assert.equal(mapVoiceStateToUiStatus(state), 'muted');
+  assert.equal(isVoiceStateActive(state), true);
+
+  state = transitionVoiceLoopState(state, { type: 'UNMUTE_MIC', totalSecondsRemaining: 600 });
+  assert.equal(state, 'LISTENING');
+
+  state = transitionVoiceLoopState(state, { type: 'PAUSE_MIC' }, { totalSecondsRemaining: 500 });
+  assert.equal(state, 'PAUSED');
+  assert.equal(mapVoiceStateToUiStatus(state), 'paused');
+  assert.equal(isVoiceStateActive(state), true);
+
+  state = transitionVoiceLoopState(state, { type: 'RESUME_MIC', totalSecondsRemaining: 500 });
+  assert.equal(state, 'LISTENING');
+
+  // Stop while muted or paused returns cleanly to IDLE
+  assert.equal(
+    transitionVoiceLoopState('MUTED', { type: 'STOP_SESSION' }),
+    'IDLE'
+  );
+  assert.equal(
+    transitionVoiceLoopState('PAUSED', { type: 'STOP_SESSION' }),
+    'IDLE'
+  );
+});
