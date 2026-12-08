@@ -137,13 +137,49 @@ export function selectBestCompatibleVoice<T extends VoiceLike>(
 }
 
 export function selectNativeFemaleVoice(
-  bcp47: string
+  bcp47: string,
+  preloadedVoices?: readonly SpeechSynthesisVoice[]
 ): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return null;
   }
-  const voices = window.speechSynthesis.getVoices();
+  const liveVoices = window.speechSynthesis.getVoices();
+  const voices = liveVoices.length > 0 ? liveVoices : (preloadedVoices ?? []);
   return selectBestCompatibleVoice(voices, bcp47);
+}
+
+export interface SpeechSpeakResult {
+  completed: boolean;
+  didStart: boolean;
+  reason: 'ended' | 'error' | 'start-timeout' | 'cancelled' | 'unsupported';
+}
+
+export const DEFAULT_TTS_START_TIMEOUT_MS = 1500;
+
+/**
+ * Unlocks mobile WebView / iOS / Android Telegram speechSynthesis inside a synchronous
+ * user click handler by cancelling stale queues, speaking a silent empty utterance,
+ * and preloading voices.
+ */
+export function unlockMobileSpeechSynthesis(): void {
+  if (
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window) ||
+    typeof SpeechSynthesisUtterance === 'undefined'
+  ) {
+    return;
+  }
+  try {
+    window.speechSynthesis.cancel();
+    const silentUnlock = new SpeechSynthesisUtterance('');
+    silentUnlock.volume = 0;
+    silentUnlock.rate = 1;
+    silentUnlock.pitch = 1;
+    window.speechSynthesis.speak(silentUnlock);
+    window.speechSynthesis.getVoices();
+  } catch {
+    // ignore WebView synthesis warmup errors
+  }
 }
 
 export type SpeechRecognitionErrorKind =
@@ -286,18 +322,50 @@ export class SpeechSyncController {
   private lastSpawnStartedAtMs = 0;
   private permissionState: MicPermissionState = 'unknown';
 
+  private cachedVoices: SpeechSynthesisVoice[] = [];
+  private voicesListenerAttached = false;
+
   constructor(initialLang = 'en-US') {
-    this.currentLang = initialLang;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.getVoices();
-        window.speechSynthesis.addEventListener?.('voiceschanged', () => {
-          window.speechSynthesis.getVoices();
-        });
-      } catch {
-        // ignore synthesis warmup errors
-      }
+    this.currentLang = initialLang || 'en-US';
+    this.ensureVoicesPreloaded();
+  }
+
+  public ensureVoicesPreloaded(): SpeechSynthesisVoice[] {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return this.cachedVoices;
     }
+    try {
+      const syncVoices = () => {
+        try {
+          const loaded = window.speechSynthesis.getVoices();
+          if (Array.isArray(loaded) && loaded.length > 0) {
+            this.cachedVoices = loaded;
+          }
+        } catch {
+          // ignore voice read errors
+        }
+      };
+      syncVoices();
+      if (!this.voicesListenerAttached) {
+        this.voicesListenerAttached = true;
+        window.speechSynthesis.addEventListener?.('voiceschanged', syncVoices);
+        const existingHandler = window.speechSynthesis.onvoiceschanged;
+        window.speechSynthesis.onvoiceschanged = (ev) => {
+          syncVoices();
+          if (typeof existingHandler === 'function') {
+            existingHandler.call(window.speechSynthesis, ev);
+          }
+        };
+      }
+    } catch {
+      // ignore synthesis warmup errors
+    }
+    return this.cachedVoices;
+  }
+
+  public unlockAudioOnTap(): void {
+    this.ensureVoicesPreloaded();
+    unlockMobileSpeechSynthesis();
   }
 
   public getLanguage(): string {
@@ -590,18 +658,26 @@ export class SpeechSyncController {
       pitch?: number;
       volume?: number;
       maxDurationMs?: number;
+      startTimeoutMs?: number;
+      onStart?: () => void;
+      onStartTimeout?: () => void;
       onProgress?: (progress: number) => void;
     }
-  ): Promise<void> {
+  ): Promise<SpeechSpeakResult> {
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
       typeof SpeechSynthesisUtterance === 'undefined' ||
       !text.trim()
     ) {
-      return Promise.resolve();
+      return Promise.resolve({
+        completed: false,
+        didStart: false,
+        reason: 'unsupported',
+      });
     }
 
+    this.ensureVoicesPreloaded();
     const targetLang = langOverride || this.currentLang || 'en-US';
     if (this.recognitionActive && !this.recognitionPaused) {
       this.pauseRecognition();
@@ -612,9 +688,11 @@ export class SpeechSyncController {
     const pitch = Math.max(0.88, Math.min(1.15, options?.pitch ?? 1.04));
     const volume = Math.max(0.2, Math.min(1, options?.volume ?? 1));
     const maxTimeoutMs = Math.max(1500, Math.min(30000, options?.maxDurationMs ?? 25000));
+    const startTimeoutMs = Math.max(300, Math.min(5000, options?.startTimeoutMs ?? DEFAULT_TTS_START_TIMEOUT_MS));
 
     return new Promise((resolve) => {
       let settled = false;
+      let didStart = false;
       const estimatedMs = Math.min(
         maxTimeoutMs,
         Math.max(1400, Math.round((text.length * 88) / rate))
@@ -637,26 +715,50 @@ export class SpeechSyncController {
         : null;
 
       let safetyTimer = 0;
+      let startWatchdogTimer = 0;
 
-      const finish = (fromCancel: boolean) => {
+      const finish = (
+        fromCancel: boolean,
+        reason: SpeechSpeakResult['reason'] = fromCancel ? 'cancelled' : 'ended'
+      ) => {
         if (settled) return;
         settled = true;
-        if (this.activeSynthCleanup === finish) {
+        if (this.activeSynthCleanup === cleanupProxy) {
           this.activeSynthCleanup = null;
         }
         window.clearTimeout(safetyTimer);
+        window.clearTimeout(startWatchdogTimer);
         if (progressTimer !== null) window.clearInterval(progressTimer);
+        utterance.onstart = null;
         utterance.onend = null;
         utterance.onerror = null;
         utterance.onboundary = null;
-        if (!fromCancel) {
+        if (!fromCancel && reason === 'ended') {
           options?.onProgress?.(1);
         }
-        resolve();
+        resolve({
+          completed: reason === 'ended',
+          didStart,
+          reason,
+        });
       };
 
-      this.activeSynthCleanup = finish;
-      safetyTimer = window.setTimeout(() => finish(false), estimatedMs);
+      const cleanupProxy = (fromCancel: boolean) => {
+        finish(fromCancel, fromCancel ? 'cancelled' : 'ended');
+      };
+
+      this.activeSynthCleanup = cleanupProxy;
+      safetyTimer = window.setTimeout(() => finish(false, 'ended'), estimatedMs);
+      startWatchdogTimer = window.setTimeout(() => {
+        if (settled || didStart) return;
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        options?.onStartTimeout?.();
+        finish(false, 'start-timeout');
+      }, startTimeoutMs);
 
       if (options?.onProgress) {
         utterance.onboundary = (ev) => {
@@ -666,11 +768,18 @@ export class SpeechSyncController {
         };
       }
 
-      utterance.onend = () => finish(false);
-      utterance.onerror = () => finish(false);
+      utterance.onstart = () => {
+        if (settled) return;
+        didStart = true;
+        window.clearTimeout(startWatchdogTimer);
+        options?.onStart?.();
+      };
+      utterance.onend = () => finish(false, 'ended');
+      utterance.onerror = () => finish(false, 'error');
+
       try {
         try {
-          const voice = selectNativeFemaleVoice(targetLang);
+          const voice = selectNativeFemaleVoice(targetLang, this.cachedVoices);
           if (voice) {
             utterance.voice = voice;
             utterance.lang = voice.lang || targetLang;
@@ -678,9 +787,10 @@ export class SpeechSyncController {
         } catch {
           // fall back to utterance.lang default voice
         }
+        window.speechSynthesis.cancel();
         window.speechSynthesis.speak(utterance);
       } catch {
-        finish(false);
+        finish(false, 'error');
       }
     });
   }

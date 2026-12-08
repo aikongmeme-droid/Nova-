@@ -672,12 +672,12 @@ export function getUserSettings(userId: string): UserSettings {
     const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
     db.prepare(
       `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
-       VALUES (?, 1, 1, NULL, 'adaptive', ?, ?)`
+       VALUES (?, 1, 1, 'en-US', 'adaptive', ?, ?)`
     ).run(userId, defaultTraitsJson, Date.now());
     return {
       memoryEnabled: true,
       subtitlesEnabled: true,
-      lockedLanguage: null,
+      lockedLanguage: 'en-US',
       personalityArchetype: 'adaptive',
       personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
     };
@@ -686,7 +686,7 @@ export function getUserSettings(userId: string): UserSettings {
   return {
     memoryEnabled: row.memory_enabled === 1,
     subtitlesEnabled: row.subtitles_enabled === 1,
-    lockedLanguage: row.locked_language ?? null,
+    lockedLanguage: row.locked_language ?? 'en-US',
     personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
     personalityTraits: parsePersonalityTraits(row.personality_traits),
   };
@@ -826,9 +826,6 @@ export function clearUserHistoryAndMemory(userId: string): void {
   try {
     db.prepare(`DELETE FROM messages WHERE user_id = ?`).run(userId);
     db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId);
-    db.prepare(`UPDATE user_settings SET locked_language = NULL WHERE user_id = ?`).run(
-      userId
-    );
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');

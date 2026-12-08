@@ -49,6 +49,18 @@ export interface Env {
   WEBAPP_URL?: string;
 }
 
+function withWorkerPermissionsPolicy(response: Response): Response {
+  const headers = new Headers(response.headers);
+  if (!headers.has('Permissions-Policy')) {
+    headers.set('Permissions-Policy', 'microphone=(self)');
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
@@ -57,27 +69,31 @@ export default {
         runtimeName: 'cloudflare-worker',
       });
       if (apiResponse) {
-        return apiResponse;
+        return withWorkerPermissionsPolicy(apiResponse);
       }
 
       // Serve static dist/ assets and SPA index.html
-      return env.ASSETS.fetch(request);
+      const assetResponse = await env.ASSETS.fetch(request);
+      return withWorkerPermissionsPolicy(assetResponse);
     } catch (err) {
       const url = new URL(request.url);
       if (url.pathname.startsWith('/api/')) {
-        return new Response(
-          JSON.stringify({
-            ok: false,
-            error: err instanceof Error ? err.message : 'Unexpected server error',
-            minutesDeducted: false,
-          }),
-          {
-            status: url.pathname === '/api/chat' || url.pathname === '/api/chat/turn' ? 200 : 500,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          }
+        return withWorkerPermissionsPolicy(
+          new Response(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Unexpected server error',
+              minutesDeducted: false,
+            }),
+            {
+              status: url.pathname === '/api/chat' || url.pathname === '/api/chat/turn' ? 200 : 500,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            }
+          )
         );
       }
-      return env.ASSETS.fetch(request);
+      const assetResponse = await env.ASSETS.fetch(request);
+      return withWorkerPermissionsPolicy(assetResponse);
     }
   },
 

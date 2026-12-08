@@ -21,13 +21,13 @@ export const GROQ_CHAT_MODELS = [
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 3500;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 8000;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 8000;
+export const GROQ_FAST_TIMEOUT_MS = 6000;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 6000;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 6000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
 export const HISTORY_CONTEXT_LIMIT = 8;
-export const AI_MAX_OUTPUT_TOKENS = 130;
+export const AI_MAX_OUTPUT_TOKENS = 100;
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;

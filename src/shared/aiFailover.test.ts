@@ -30,7 +30,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   });
 
   assert.equal(HISTORY_CONTEXT_LIMIT, 8);
-  assert.equal(AI_MAX_OUTPUT_TOKENS, 130);
+  assert.equal(AI_MAX_OUTPUT_TOKENS, 100);
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
@@ -47,7 +47,8 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 3500);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 6000);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 6000);
   assert.equal(attempts.length, 10);
 
   // First 5 attempts: single-key Gemini free-tier cascade
@@ -56,7 +57,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, PRIMARY_GEMINI_TIMEOUT_MS);
+  assert.equal(attempts[0].timeoutMs, 6000);
 
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].usedKey, 'key1');
@@ -81,7 +82,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[5].apiKey, 'single-groq-key');
   assert.equal(attempts[5].label, 'groq_primary');
   assert.equal(attempts[5].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[5].timeoutMs, 3500);
+  assert.equal(attempts[5].timeoutMs, 6000);
 
   assert.equal(attempts[6].provider, 'groq');
   assert.equal(attempts[6].label, 'groq_secondary');
@@ -170,13 +171,13 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
     isLiveVoice: true,
   });
 
-  assert.ok(voicePrompt.includes('1–3 natural spoken sentences'));
+  assert.ok(voicePrompt.includes('1–2 short natural spoken sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
   assert.ok(!voicePrompt.includes('MSG_02'));
   assert.ok(voicePrompt.includes('MSG_03'));
   assert.ok(voicePrompt.includes('MSG_10'));
-  assert.ok(livePrompt.includes('1–3 natural spoken sentences'));
+  assert.ok(livePrompt.includes('1–2 short natural spoken sentences'));
   assert.ok(livePrompt.includes('I am Nova, your friend'));
   assert.ok(livePrompt.includes('practice any language'));
   assert.ok(livePrompt.includes('What is your name?'));
@@ -196,6 +197,18 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
   assert.ok(personalizedPrompt.includes('USER NAME: Alisher'));
   assert.ok(personalizedPrompt.includes('NATIVE LANGUAGE: uz'));
   assert.ok(personalizedPrompt.includes('PRACTICE LANGUAGE: en-US'));
+  assert.ok(personalizedPrompt.includes('NEVER switch replies into their native language'));
+
+  const ruNativePracticeEn = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [],
+    firstName: 'Oleg',
+    nativeLanguage: 'ru',
+    practiceLanguage: 'en-US',
+    isLiveVoice: false,
+  });
+  assert.ok(ruNativePracticeEn.includes('STRICT LOCKED LANGUAGE (English (en-US)'));
+  assert.ok(ruNativePracticeEn.includes('NEVER switch replies into their native language'));
 
   const knownNameFollowup = buildNovaSystemInstruction({
     memories: [{ fact: "User's name is Timur" }],

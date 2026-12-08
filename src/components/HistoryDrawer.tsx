@@ -73,7 +73,6 @@ interface HistoryDrawerProps {
 }
 
 const PRACTICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'Auto-detect from first voice' },
   { value: 'en-US', label: 'English (US)' },
   { value: 'ru-RU', label: 'Russian (Русский)' },
   { value: 'uz-UZ', label: 'Uzbek (Oʻzbekcha)' },
@@ -364,12 +363,12 @@ export function HistoryDrawer({
                 <select
                   id="practice-language-select"
                   data-testid="practice-language-select"
-                  value={lockedLanguage || ''}
-                  onChange={(e) => onChangePracticeLanguage(e.target.value ? e.target.value : null)}
+                  value={lockedLanguage || 'en-US'}
+                  onChange={(e) => onChangePracticeLanguage(e.target.value || 'en-US')}
                   className="w-full min-h-[36px] rounded-xl bg-[#242f3d] border border-white/10 px-3 text-xs sm:text-sm text-white focus:outline-none focus:border-[#24ff82]/70 cursor-pointer"
                 >
                   {PRACTICE_LANGUAGE_OPTIONS.map((opt) => (
-                    <option key={opt.value || 'auto'} value={opt.value}>
+                    <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
                   ))}

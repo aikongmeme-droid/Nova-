@@ -254,6 +254,10 @@ function buildNodeUnifiedUserState(
 
 async function startServer() {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'microphone=(self)');
+    next();
+  });
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -693,12 +697,22 @@ async function startServer() {
         : undefined;
       const isDeferred = Boolean(deferPersistence);
 
+      const requestedPracticeLang =
+        typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
+          ? body.lockedLanguage.trim()
+          : typeof body.practiceLanguage === 'string' && body.practiceLanguage.trim()
+            ? body.practiceLanguage.trim()
+            : typeof body.practice_language === 'string' && body.practice_language.trim()
+              ? body.practice_language.trim()
+              : undefined;
+
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
         hintLanguage: typeof hintLanguage === 'string' ? hintLanguage : undefined,
+        practiceLanguage: requestedPracticeLang,
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
@@ -830,13 +844,14 @@ async function startServer() {
       return;
     }
     clearUserHistoryAndMemory(userId);
+    const currentSettings = getUserSettings(userId);
     res.json({
       ok: true,
       history: [],
       memories: [],
       payments: getAllPaymentOrdersForUser(userId, 300),
       minuteLedger: getMinuteLedger(userId, 500),
-      lockedLanguage: null,
+      lockedLanguage: currentSettings.lockedLanguage || 'en-US',
     });
   });
 

@@ -153,7 +153,7 @@ export async function callGroqChatFallback(params: {
     isLiveVoice: false,
   })}
 
-Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-3 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-2 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
 
   let userPrompt = userText;
   if (!userPrompt) {

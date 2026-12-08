@@ -507,16 +507,13 @@ function d1RowToUserRecord(
     : null;
   const cleanNativeLanguage =
     (row.native_language ?? row.language)?.trim() || 'en';
-  const rawPracticeLang = (row.practice_language ?? row.language)?.trim() || 'en-US';
-  const cleanPracticeFallback =
-    rawPracticeLang && rawPracticeLang !== 'en' && rawPracticeLang !== 'en-US'
-      ? rawPracticeLang
-      : null;
+  const rawPracticeLang =
+    normalizeToBcp47(row.practice_language?.trim()) || 'en-US';
 
   const settings: EdgeUserRecord['settings'] = {
     memoryEnabled: true,
     subtitlesEnabled: true,
-    lockedLanguage: cleanPracticeFallback,
+    lockedLanguage: rawPracticeLang,
     personalityArchetype: 'adaptive',
     personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
   };
@@ -1421,6 +1418,7 @@ export function edgeJsonResponse(data: unknown, status = 200): Response {
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Permissions-Policy': 'microphone=(self)',
     },
   });
 }
@@ -3020,7 +3018,8 @@ export async function handleEdgeApiRequest(
     if (request.method === 'DELETE') {
       record.history = [];
       record.memories = [];
-      record.settings.lockedLanguage = null;
+      const preservedD1Lang = kv.isD1 ? record.practice_language || 'en-US' : null;
+      record.settings.lockedLanguage = preservedD1Lang;
       record.updatedAt = Date.now();
       await persistUserRecord(kv, record);
       return edgeJsonResponse({
@@ -3029,7 +3028,7 @@ export async function handleEdgeApiRequest(
         memories: [],
         payments: record.payments,
         minuteLedger: record.minuteLedger,
-        lockedLanguage: null,
+        lockedLanguage: preservedD1Lang,
       });
     }
 
@@ -3763,6 +3762,8 @@ export async function handleEdgeApiRequest(
         audioMimeType?: string;
         hintLanguage?: string;
         lockedLanguage?: string | null;
+        practiceLanguage?: string | null;
+        practice_language?: string | null;
         personalityArchetype?: string;
         personalityTraits?: PersonalityTraits;
         clientHistory?: Array<{
@@ -3846,8 +3847,22 @@ export async function handleEdgeApiRequest(
         body.personalityArchetype ?? record.settings?.personalityArchetype
       );
       const archetypeSpec = getPersonalityArchetypeSpec(archetypeId);
+      const explicitBodyPractice =
+        typeof body.practiceLanguage === 'string' && body.practiceLanguage.trim()
+          ? body.practiceLanguage.trim()
+          : typeof body.practice_language === 'string' && body.practice_language.trim()
+            ? body.practice_language.trim()
+            : null;
       const effectiveLockedLang =
-        body.lockedLanguage !== undefined ? body.lockedLanguage : record.settings?.lockedLanguage;
+        typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
+          ? body.lockedLanguage.trim()
+          : explicitBodyPractice ??
+            (body.lockedLanguage === null
+              ? kv.isD1
+                ? record.settings?.lockedLanguage || record.practice_language || 'en-US'
+                : null
+              : record.settings?.lockedLanguage ??
+                (kv.isD1 ? record.practice_language || 'en-US' : null));
 
       if (!hasAnyAiProviderConfigured(env)) {
         return edgeJsonResponse(
@@ -3887,7 +3902,7 @@ export async function handleEdgeApiRequest(
         recentMessages: priorHistory,
         firstName: record.first_name ?? record.firstName,
         nativeLanguage: record.native_language ?? record.nativeLanguage ?? record.language,
-        practiceLanguage: effectiveLockedLang ?? record.practice_language,
+        practiceLanguage: effectiveLockedLang ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
         lastTopic: incomingLastTopic,
       });
       const ai = chatTurnResult.output;

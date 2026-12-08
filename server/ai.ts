@@ -172,6 +172,7 @@ export async function runNovaChatTurn(params: {
   audioBase64?: string;
   audioMimeType?: string;
   hintLanguage?: string;
+  practiceLanguage?: string;
   generateVoice?: boolean;
   tzOffsetMinutes?: number;
   clientHistory?: Array<{ role: string; content: string }>;
@@ -211,12 +212,16 @@ export async function runNovaChatTurn(params: {
       ? clientHist.slice(-HISTORY_CONTEXT_LIMIT)
       : dbRecent.slice(-HISTORY_CONTEXT_LIMIT);
 
+  const activeBaseLang =
+    normalizeToBcp47(params.practiceLanguage) ||
+    settings.lockedLanguage ||
+    'en-US';
   const preResolvedLang = params.textInput?.trim()
     ? resolveNextConversationLanguage({
-        currentLanguage: settings.lockedLanguage,
+        currentLanguage: activeBaseLang,
         userText: params.textInput,
       }).language
-    : settings.lockedLanguage;
+    : activeBaseLang;
   const hintLang = normalizeToBcp47(params.hintLanguage);
   const nativeCheckTargetLanguage = params.textInput?.trim()
     ? detectNativeCheckRequest(params.textInput)
@@ -234,6 +239,7 @@ export async function runNovaChatTurn(params: {
     memories,
     recentMessages,
     lastTopic: params.lastTopic,
+    practiceLanguage: preResolvedLang,
     lockedLanguage: preResolvedLang,
     hintLanguage: preResolvedLang ? hintLang : undefined,
     nativeCheckTargetLanguage,
@@ -489,6 +495,7 @@ export async function runNovaChatTurn(params: {
           audioBase64: groqPreText ? undefined : params.audioBase64,
           audioMimeType: groqPreText ? undefined : params.audioMimeType,
           lockedLanguage: preResolvedLang,
+          practiceLanguage: preResolvedLang,
           hintLanguage: preResolvedLang ? hintLang : undefined,
           nativeCheckTargetLanguage,
           memories,
@@ -535,18 +542,18 @@ export async function runNovaChatTurn(params: {
     };
   }
 
-  // Strict first-language lock + command-only switching across ALL world languages
+  // Strict practice-language lock + command-only switching across ALL world languages
   const finalLang = transcriptCheck.valid
     ? resolveNextConversationLanguage({
-        currentLanguage: settings.lockedLanguage,
+        currentLanguage: activeBaseLang,
         userText: transcriptCheck.cleanText,
         modelDetectedLanguage: parsed.detectedLanguage,
         modelExplicitSwitchLanguage: parsed.explicitLanguageSwitch,
         allowModelSwitchWithoutRegex: Boolean(parsed.explicitLanguageSwitch?.trim()),
       })
     : {
-        language: settings.lockedLanguage,
-        lockedLanguage: settings.lockedLanguage,
+        language: activeBaseLang,
+        lockedLanguage: activeBaseLang,
         didSwitch: false,
         shouldIgnoreForeignSpeech: false,
       };
@@ -559,8 +566,8 @@ export async function runNovaChatTurn(params: {
       reply: '',
       emotionId: preTurnMoodProfile.listeningEmotion,
       emotionFile: getEmotionSpec(preTurnMoodProfile.listeningEmotion).file,
-      detectedLanguage: settings.lockedLanguage || hintLang || 'en-US',
-      lockedLanguage: settings.lockedLanguage,
+      detectedLanguage: activeBaseLang,
+      lockedLanguage: activeBaseLang,
       languageSwitched: false,
     };
   }
@@ -568,7 +575,7 @@ export async function runNovaChatTurn(params: {
   const effectiveLang =
     finalLang.language ||
     normalizeToBcp47(parsed.detectedLanguage) ||
-    settings.lockedLanguage ||
+    activeBaseLang ||
     'en-US';
 
   // Execute explicit personality style change command if user asked for one

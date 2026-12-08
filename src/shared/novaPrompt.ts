@@ -42,21 +42,21 @@ export function buildNovaSystemInstruction(params: {
       : '';
 
   const paletteGuide = formatEmotionPaletteForPrompt();
-  const langSpec = getLanguageSpec(params.lockedLanguage);
+  const effectivePracticeLang =
+    params.lockedLanguage ||
+    (typeof params.practiceLanguage === 'string' && params.practiceLanguage.trim()
+      ? params.practiceLanguage.trim()
+      : null);
+  const langSpec = getLanguageSpec(effectivePracticeLang);
   const lockedLabel = langSpec
     ? `${langSpec.englishName} (${langSpec.bcp47})`
-    : params.lockedLanguage || null;
+    : effectivePracticeLang || null;
 
   const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
   const userNameLine = knownUserName ? `\nUSER NAME: ${knownUserName}` : '';
   const nativeLangLine = params.nativeLanguage?.trim()
     ? `\nNATIVE LANGUAGE: ${params.nativeLanguage.trim()}`
     : '';
-  const effectivePracticeLang =
-    params.lockedLanguage ||
-    (typeof params.practiceLanguage === 'string' && params.practiceLanguage.trim()
-      ? params.practiceLanguage.trim()
-      : null);
   const practiceLangLine = effectivePracticeLang
     ? `\nPRACTICE LANGUAGE: ${effectivePracticeLang}`
     : '';
@@ -85,10 +85,18 @@ export function buildNovaSystemInstruction(params: {
     ? `GREETING & ONBOARDING (${langSpec.englishName}):\n${onboardingSteps}`
     : `FIRST-VOICE LISTEN & ONBOARDING:\n- Listen to user's first voice/message first before choosing any language (never default to Russian or English).\n${onboardingSteps}`;
 
+  const nativeBase = params.nativeLanguage?.trim().toLowerCase().split(/[-_]/)[0] || '';
+  const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';
+  const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
+
   const languageRuleBlock = lockedLabel
     ? `STRICT LOCKED LANGUAGE (${lockedLabel} — COMMAND-ONLY SWITCH):
-- Always speak natively in ${lockedLabel} as the active PRACTICE LANGUAGE.
-- If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully while keeping ${lockedLabel} active — do NOT switch away from ${lockedLabel}.
+- Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${
+        nativeDiffersFromPractice
+          ? ` — even if the user's NATIVE LANGUAGE is "${params.nativeLanguage?.trim()}", NEVER switch replies into their native language unless they explicitly command changing practice language`
+          : ''
+      }.
+- If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully IN ${lockedLabel} while keeping ${lockedLabel} active — do NOT switch away from ${lockedLabel}.
 - Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
 - Switch ONLY when user explicitly commands switching to another world language${
         params.isLiveVoice
@@ -127,7 +135,7 @@ ${languageRuleBlock}
 ${nativeCoachBlock}
 ${personalityBlock}
 SPOKEN BREVITY:
-- Keep every reply crisp (1–3 natural spoken sentences, ideally 1–2 short sentences). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
+- Keep every reply crisp (1–2 short natural spoken sentences, max 100 tokens). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
 
 EMOTIONS:
 ${paletteGuide}

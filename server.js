@@ -21,20 +21,20 @@ var GEMINI_LIVE_MODEL = "models/gemini-4-live";
 var GEMINI_LIVE_VOICE_NAME = "Aoede";
 var GROQ_CHAT_MODELS = [
   "llama-3.1-8b-instant",
-  "llama-3.3-70b-versatile",
   "openai/gpt-oss-20b",
+  "llama-3.3-70b-versatile",
   "openai/gpt-oss-120b",
   "qwen/qwen3.8-27b"
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 3500;
-var PRIMARY_GEMINI_TIMEOUT_MS = 8e3;
-var FALLBACK_GEMINI_TIMEOUT_MS = 8e3;
+var GROQ_FAST_TIMEOUT_MS = 6e3;
+var PRIMARY_GEMINI_TIMEOUT_MS = 6e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 6e3;
 var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
 var HISTORY_CONTEXT_LIMIT = 8;
-var AI_MAX_OUTPUT_TOKENS = 150;
+var AI_MAX_OUTPUT_TOKENS = 100;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -3929,12 +3929,12 @@ function getUserSettings(userId) {
     const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
     db.prepare(
       `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, personality_archetype, personality_traits, updated_at)
-       VALUES (?, 1, 1, NULL, 'adaptive', ?, ?)`
+       VALUES (?, 1, 1, 'en-US', 'adaptive', ?, ?)`
     ).run(userId, defaultTraitsJson, Date.now());
     return {
       memoryEnabled: true,
       subtitlesEnabled: true,
-      lockedLanguage: null,
+      lockedLanguage: "en-US",
       personalityArchetype: "adaptive",
       personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS }
     };
@@ -3942,7 +3942,7 @@ function getUserSettings(userId) {
   return {
     memoryEnabled: row.memory_enabled === 1,
     subtitlesEnabled: row.subtitles_enabled === 1,
-    lockedLanguage: row.locked_language ?? null,
+    lockedLanguage: row.locked_language ?? "en-US",
     personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
     personalityTraits: parsePersonalityTraits(row.personality_traits)
   };
@@ -4037,9 +4037,6 @@ function clearUserHistoryAndMemory(userId) {
   try {
     db.prepare(`DELETE FROM messages WHERE user_id = ?`).run(userId);
     db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId);
-    db.prepare(`UPDATE user_settings SET locked_language = NULL WHERE user_id = ?`).run(
-      userId
-    );
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
@@ -4444,14 +4441,14 @@ LAST TOPIC: ${params.lastTopic.trim()}` : "";
 RECENT CHAT (last ${contextMessages.length}):
 ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
   const paletteGuide = formatEmotionPaletteForPrompt();
-  const langSpec = getLanguageSpec(params.lockedLanguage);
-  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : params.lockedLanguage || null;
+  const effectivePracticeLang = params.lockedLanguage || (typeof params.practiceLanguage === "string" && params.practiceLanguage.trim() ? params.practiceLanguage.trim() : null);
+  const langSpec = getLanguageSpec(effectivePracticeLang);
+  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : effectivePracticeLang || null;
   const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
   const userNameLine = knownUserName ? `
 USER NAME: ${knownUserName}` : "";
   const nativeLangLine = params.nativeLanguage?.trim() ? `
 NATIVE LANGUAGE: ${params.nativeLanguage.trim()}` : "";
-  const effectivePracticeLang = params.lockedLanguage || (typeof params.practiceLanguage === "string" && params.practiceLanguage.trim() ? params.practiceLanguage.trim() : null);
   const practiceLangLine = effectivePracticeLang ? `
 PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
   const profileBlock = `${nativeLangLine}${practiceLangLine}`;
@@ -4464,11 +4461,16 @@ PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
 ${onboardingSteps}` : `FIRST-VOICE LISTEN & ONBOARDING:
 - Listen to user's first voice/message first before choosing any language (never default to Russian or English).
 ${onboardingSteps}`;
+  const nativeBase = params.nativeLanguage?.trim().toLowerCase().split(/[-_]/)[0] || "";
+  const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
+  const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
   const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
-- Always speak 100% natively in ${lockedLabel}.
+- Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${nativeDiffersFromPractice ? ` \u2014 even if the user's NATIVE LANGUAGE is "${params.nativeLanguage?.trim()}", NEVER switch replies into their native language unless they explicitly command changing practice language` : ""}.
+- If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully IN ${lockedLabel} while keeping ${lockedLabel} active \u2014 do NOT switch away from ${lockedLabel}.
 - Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
 - Switch ONLY when user explicitly commands switching to another world language${params.isLiveVoice ? " (call `switch_language` with BCP-47 tag)." : " (set `explicitLanguageSwitch` to BCP-47 tag)."}` : `AUTO-DETECT & STRICT LOCK (ANY WORLD LANGUAGE):
 - Detect user's first spoken/written language (180+ world languages), reply natively in THAT language, and lock onto it.
+- If the user mixes in their NATIVE LANGUAGE asking for help or translation, answer helpfully without losing their locked practice language.
 - Once locked, ignore unrelated foreign speech and switch strictly on explicit user command.${params.isLiveVoice ? " Call `switch_language` immediately." : " Return BCP-47 tag in `detectedLanguage`."}`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const nativeCoachBlock = `ALL-LANGUAGE FRIEND & PRACTICE: Talk naturally about any topic; if practicing${checkTargetSpec ? ` ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47})` : " any language"}, praise what sounds natural and gently refine phrasing like a native speaker.`;
@@ -4489,7 +4491,7 @@ ${languageRuleBlock}
 ${nativeCoachBlock}
 ${personalityBlock}
 SPOKEN BREVITY:
-- Keep every reply crisp (**1\u20132 natural spoken sentences**, 2\u20133 short sentences only for Step 1 friend intro). Plain spoken text only \u2014 zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
+- Keep every reply crisp (1\u20132 short natural spoken sentences, max 100 tokens). Plain spoken text only \u2014 zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
 
 EMOTIONS:
 ${paletteGuide}
@@ -5352,10 +5354,11 @@ async function runNovaChatTurn(params) {
   const dbRecent = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
   const clientHist = Array.isArray(params.clientHistory) ? params.clientHistory : [];
   const recentMessages = clientHist.length >= dbRecent.length ? clientHist.slice(-HISTORY_CONTEXT_LIMIT) : dbRecent.slice(-HISTORY_CONTEXT_LIMIT);
+  const activeBaseLang = normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || "en-US";
   const preResolvedLang = params.textInput?.trim() ? resolveNextConversationLanguage({
-    currentLanguage: settings.lockedLanguage,
+    currentLanguage: activeBaseLang,
     userText: params.textInput
-  }).language : settings.lockedLanguage;
+  }).language : activeBaseLang;
   const hintLang = normalizeToBcp47(params.hintLanguage);
   const nativeCheckTargetLanguage = params.textInput?.trim() ? detectNativeCheckRequest(params.textInput) : null;
   const preTurnMoodProfile = analyzeConversationMoodProfile({
@@ -5369,6 +5372,7 @@ async function runNovaChatTurn(params) {
     memories,
     recentMessages,
     lastTopic: params.lastTopic,
+    practiceLanguage: preResolvedLang,
     lockedLanguage: preResolvedLang,
     hintLanguage: preResolvedLang ? hintLang : void 0,
     nativeCheckTargetLanguage,
@@ -5582,6 +5586,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
           audioBase64: groqPreText ? void 0 : params.audioBase64,
           audioMimeType: groqPreText ? void 0 : params.audioMimeType,
           lockedLanguage: preResolvedLang,
+          practiceLanguage: preResolvedLang,
           hintLanguage: preResolvedLang ? hintLang : void 0,
           nativeCheckTargetLanguage,
           memories,
@@ -5624,14 +5629,14 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
     };
   }
   const finalLang = transcriptCheck.valid ? resolveNextConversationLanguage({
-    currentLanguage: settings.lockedLanguage,
+    currentLanguage: activeBaseLang,
     userText: transcriptCheck.cleanText,
     modelDetectedLanguage: parsed.detectedLanguage,
     modelExplicitSwitchLanguage: parsed.explicitLanguageSwitch,
     allowModelSwitchWithoutRegex: Boolean(parsed.explicitLanguageSwitch?.trim())
   }) : {
-    language: settings.lockedLanguage,
-    lockedLanguage: settings.lockedLanguage,
+    language: activeBaseLang,
+    lockedLanguage: activeBaseLang,
     didSwitch: false,
     shouldIgnoreForeignSpeech: false
   };
@@ -5643,12 +5648,12 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       reply: "",
       emotionId: preTurnMoodProfile.listeningEmotion,
       emotionFile: getEmotionSpec(preTurnMoodProfile.listeningEmotion).file,
-      detectedLanguage: settings.lockedLanguage || hintLang || "en-US",
-      lockedLanguage: settings.lockedLanguage,
+      detectedLanguage: activeBaseLang,
+      lockedLanguage: activeBaseLang,
       languageSwitched: false
     };
   }
-  const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || settings.lockedLanguage || "en-US";
+  const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || activeBaseLang || "en-US";
   const effectiveArchetype = parsed.requestedArchetype?.trim() ? normalizePersonalityArchetype(parsed.requestedArchetype.trim()) : settings.personalityArchetype;
   let updatedTraits = settings.personalityTraits;
   if (transcriptCheck.valid) {
@@ -6843,6 +6848,10 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
 }
 async function startServer() {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader("Permissions-Policy", "microphone=(self)");
+    next();
+  });
   app.use(express.json({ limit: "15mb" }));
   app.get("/api/health", (_req, res) => {
     res.json({
@@ -7209,12 +7218,14 @@ async function startServer() {
       const effectiveGenerateVoice = balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
       const trimmedClientHistory = Array.isArray(clientHistory) ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : void 0;
       const isDeferred = Boolean(deferPersistence);
+      const requestedPracticeLang = typeof body.lockedLanguage === "string" && body.lockedLanguage.trim() ? body.lockedLanguage.trim() : typeof body.practiceLanguage === "string" && body.practiceLanguage.trim() ? body.practiceLanguage.trim() : typeof body.practice_language === "string" && body.practice_language.trim() ? body.practice_language.trim() : void 0;
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
         hintLanguage: typeof hintLanguage === "string" ? hintLanguage : void 0,
+        practiceLanguage: requestedPracticeLang,
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
@@ -7326,13 +7337,14 @@ async function startServer() {
       return;
     }
     clearUserHistoryAndMemory(userId);
+    const currentSettings = getUserSettings(userId);
     res.json({
       ok: true,
       history: [],
       memories: [],
       payments: getAllPaymentOrdersForUser(userId, 300),
       minuteLedger: getMinuteLedger(userId, 500),
-      lockedLanguage: null
+      lockedLanguage: currentSettings.lockedLanguage || "en-US"
     });
   });
   app.post("/api/settings", (req, res) => {

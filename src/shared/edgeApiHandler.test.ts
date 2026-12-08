@@ -331,10 +331,32 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, undefined);
     assert.equal(genCfg.thinkingConfig, undefined);
-    assert.equal(genCfg.maxOutputTokens, 130);
+    assert.equal(genCfg.maxOutputTokens, 100);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('edgeApiHandler and Cloudflare worker set Permissions-Policy: microphone=(self) on API and static HTML responses', async () => {
+  const { default: worker } = await import('../../worker');
+  const env = {
+    NOVA_KV: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-123',
+    ASSETS: {
+      async fetch() {
+        return new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      },
+    },
+  };
+
+  const healthRes = await worker.fetch(new Request('https://nova.example.com/api/health'), env);
+  assert.equal(healthRes.headers.get('Permissions-Policy'), 'microphone=(self)');
+
+  const htmlRes = await worker.fetch(new Request('https://nova.example.com/'), env);
+  assert.equal(htmlRes.headers.get('Permissions-Policy'), 'microphone=(self)');
 });
 
 test('POST /api/user-state liveTurn persists full live transcript history and memories into KV', async () => {
@@ -366,6 +388,7 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
   );
   assert.ok(res);
   assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Permissions-Policy'), 'microphone=(self)');
   const data = (await res.json()) as {
     history: Array<{ role: string; content: string }>;
     memories: Array<{ fact: string }>;

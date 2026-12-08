@@ -661,3 +661,109 @@ test('D1 daily Cron job skips active users, sends photo reminder in native_langu
     globalThis.fetch = originalFetch;
   }
 });
+
+test('D1 user with Russian native_language defaults practice_language to en-US and keeps replies locked to English', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const d1 = createSqliteD1(sqlite);
+  await ensureD1Schema(d1);
+
+  const botToken = '999888:TEST_RU_EN_LOCK';
+  const tgUserId = 445566;
+  const crypto = await import('node:crypto');
+  const userJson = JSON.stringify({
+    id: tgUserId,
+    first_name: 'Ivan',
+    language_code: 'ru',
+  });
+  const authDate = Math.floor(Date.now() / 1000);
+  const dataCheckString = [`auth_date=${authDate}`, `user=${userJson}`].sort().join('\n');
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+  const initData = new URLSearchParams({
+    auth_date: String(authDate),
+    user: userJson,
+    hash,
+  }).toString();
+
+  const env = {
+    DB: d1,
+    GEMINI_API_KEY: 'test-gemini-key',
+    TELEGRAM_BOT_TOKEN: botToken,
+  };
+
+  let capturedSysPrompt = '';
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const parsedBody = JSON.parse(String(init?.body || '{}')) as {
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+    };
+    capturedSysPrompt = parsedBody.systemInstruction?.parts?.[0]?.text || '';
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: 'Привет, помоги с английским',
+                    reply: 'Sure Ivan! Let us practice English together today.',
+                    emotionId: 'warmwelcome',
+                    detectedLanguage: 'en-US',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const sessRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tgInitData: initData }),
+      }),
+      env
+    );
+    const sessJson = (await sessRes!.json()) as {
+      nativeLanguage: string;
+      practiceLanguage: string;
+      settings: { lockedLanguage: string | null };
+      sessionToken: string;
+    };
+    assert.equal(sessJson.nativeLanguage, 'ru');
+    assert.equal(sessJson.practiceLanguage, 'en-US');
+    assert.equal(sessJson.settings.lockedLanguage, 'en-US');
+
+    const chatRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessJson.sessionToken,
+        },
+        body: JSON.stringify({
+          textInput: 'Привет, помоги с английским',
+        }),
+      }),
+      env
+    );
+    const chatJson = (await chatRes!.json()) as {
+      ok: boolean;
+      lockedLanguage: string;
+      reply: string;
+    };
+    assert.equal(chatJson.ok, true);
+    assert.equal(chatJson.lockedLanguage, 'en-US');
+    assert.ok(capturedSysPrompt.includes('STRICT LOCKED LANGUAGE (English (en-US)'));
+    assert.ok(capturedSysPrompt.includes('NEVER switch replies into their native language'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

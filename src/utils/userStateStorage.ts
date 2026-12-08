@@ -69,19 +69,24 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
       memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
       payments: Array.isArray(parsed.payments) ? parsed.payments.slice(0, 300) : [],
       minuteLedger: Array.isArray(parsed.minuteLedger) ? parsed.minuteLedger.slice(0, 500) : [],
-      settings: parsed.settings ?? {
-        memoryEnabled: true,
-        subtitlesEnabled: true,
-        lockedLanguage: null,
-        personalityArchetype: 'adaptive',
-        personalityTraits: {
-          warmth: 65,
-          playfulness: 55,
-          curiosity: 70,
-          energy: 60,
-          interactionsCount: 0,
-        },
-      },
+      settings: parsed.settings
+        ? {
+            ...parsed.settings,
+            lockedLanguage: parsed.settings.lockedLanguage || 'en-US',
+          }
+        : {
+            memoryEnabled: true,
+            subtitlesEnabled: true,
+            lockedLanguage: 'en-US',
+            personalityArchetype: 'adaptive',
+            personalityTraits: {
+              warmth: 65,
+              playfulness: 55,
+              curiosity: 70,
+              energy: 60,
+              interactionsCount: 0,
+            },
+          },
       lastTopic: typeof parsed.lastTopic === 'string' ? parsed.lastTopic : null,
       updatedAt: Number(parsed.updatedAt) || Date.now(),
     };

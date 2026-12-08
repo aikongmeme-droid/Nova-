@@ -1,4 +1,4 @@
-import { Mic, MicOff, Square } from 'lucide-react';
+import { Mic, MicOff, Square, Volume2 } from 'lucide-react';
 import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
 
 export type NovaVoiceStatus =
@@ -17,6 +17,9 @@ interface MicControllerProps {
   audioLevel: number;
   subtitleText: string;
   showSubtitles: boolean;
+  needsTapToHear?: boolean;
+  canReplaySubtitle?: boolean;
+  onReplaySubtitle?: () => void;
   disabled: boolean;
   onToggleMic: () => void;
   onToggleMute?: () => void;
@@ -28,6 +31,9 @@ export function MicController({
   audioLevel,
   subtitleText,
   showSubtitles,
+  needsTapToHear = false,
+  canReplaySubtitle = false,
+  onReplaySubtitle,
   disabled,
   onToggleMic,
   onToggleMute,
@@ -44,15 +50,43 @@ export function MicController({
   const haloScale = 1 + Math.min(0.45, audioLevel * 0.45);
   const buttonLabel = isActive ? 'Stop Mic' : 'Mic';
   const muteButtonLabel = isMutedOrPaused ? 'Resume' : 'Mute';
+  const showSubtitleBubble =
+    (showSubtitles || needsTapToHear) && subtitleText.trim().length > 0;
+  const showReplayAction =
+    Boolean(onReplaySubtitle) &&
+    status !== 'thinking' &&
+    status !== 'speaking' &&
+    (needsTapToHear || canReplaySubtitle);
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] pointer-events-none">
-      {/* Subtle floating live transcript only when enabled and active */}
-      {showSubtitles && subtitleText.trim().length > 0 && (
-        <div className="pointer-events-auto mb-5 max-w-md w-full text-center px-4 py-2.5 rounded-2xl bg-black/55 backdrop-blur-xl border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
+      {/* Instant full-reply subtitle card with 1-tap audio fallback if WebView blocks auto-TTS */}
+      {showSubtitleBubble && (
+        <div
+          data-testid="subtitle-bubble"
+          className="pointer-events-auto mb-5 max-w-md w-full text-center px-4 py-2.5 rounded-2xl bg-black/65 backdrop-blur-xl border border-white/15 shadow-[0_8px_32px_rgba(0,0,0,0.5)]"
+        >
           <p className="text-sm sm:text-base text-white/95 leading-snug line-clamp-3">
             {subtitleText}
           </p>
+          {showReplayAction && (
+            <div className="mt-2 flex justify-center">
+              <button
+                type="button"
+                onClick={onReplaySubtitle}
+                data-testid="subtitle-replay-button"
+                data-tap-to-hear={String(needsTapToHear)}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82] ${
+                  needsTapToHear
+                    ? 'bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] shadow-[0_6px_20px_rgba(36,255,130,0.35)]'
+                    : 'bg-white/10 hover:bg-white/20 text-white border border-white/20'
+                }`}
+              >
+                <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{needsTapToHear ? 'Tap to hear' : 'Listen'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
