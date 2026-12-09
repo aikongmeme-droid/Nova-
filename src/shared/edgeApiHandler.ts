@@ -55,13 +55,16 @@ import {
 } from './telegramStars';
 import {
   AI_MAX_OUTPUT_TOKENS,
+  type CloudflareAiBinding,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
+  FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
   HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
+  buildAiVisionAttempts,
   fetchWithTimeout,
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
@@ -70,6 +73,11 @@ import {
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
 } from './aiFailover';
+import {
+  callCloudflareAI,
+  callCohereChat,
+  callOpenAICompat,
+} from './aiCascade';
 import {
   callGroqChatFallback,
   transcribeWithGroqWhisper,
@@ -135,6 +143,15 @@ export interface EdgeApiEnv {
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
+  MISTRAL_API_KEY?: string;
+  MISTRAL_MODEL?: string;
+  MISTRAL_VISION_MODEL?: string;
+  AI?: CloudflareAiBinding;
+  CLOUDFLARE_AI_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_MODEL?: string;
+  COHERE_API_KEY?: string;
+  COHERE_MODEL?: string;
   SESSION_SECRET?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELE_BOT_TOKEN?: string;
@@ -2129,12 +2146,17 @@ async function callSingleGeminiChatEdge(params: {
   parts: Array<Record<string, unknown>>;
   textInput?: string;
   audioBase64?: string;
+  hasImage?: boolean;
+  maxOutputTokens?: number;
   lockedLanguage?: string | null;
 }): Promise<EdgeChatTurnOutput> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     params.model
   )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
   const isGemma = params.model.toLowerCase().startsWith('gemma-');
+  const maxOutputTokens =
+    params.maxOutputTokens ??
+    (params.hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
 
   const requestPayload = isGemma
     ? {
@@ -2150,7 +2172,7 @@ async function callSingleGeminiChatEdge(params: {
           },
         ],
         generationConfig: {
-          maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+          maxOutputTokens,
           temperature: 0.65,
         },
       }
@@ -2174,7 +2196,7 @@ async function callSingleGeminiChatEdge(params: {
             },
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
-          maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+          maxOutputTokens,
           ...(params.model.startsWith('gemini-3.1-')
             ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
             : params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
@@ -2242,11 +2264,47 @@ async function callSingleGeminiChatEdge(params: {
   };
 }
 
+function buildStructuredCascadeTurnOutput(
+  rawText: string,
+  fallbackUserText: string,
+  fallbackLang: string | null | undefined
+): EdgeChatTurnOutput {
+  const parsed = parseAiJsonTurnPayload(rawText);
+  const reply = (parsed.reply || '').trim();
+  if (!reply) {
+    throw new Error('Provider returned empty reply');
+  }
+  const emotionId = parsed.emotionId
+    ? getEmotionSpec(parsed.emotionId).id
+    : inferEmotionFromText(reply, 'assistant').id;
+  const detectedLanguage =
+    normalizeToBcp47(parsed.detectedLanguage) ||
+    normalizeToBcp47(fallbackLang) ||
+    'en-US';
+  return {
+    transcript: (parsed.transcript || fallbackUserText || '').trim(),
+    reply,
+    emotionId,
+    secondaryEmotionId: parsed.secondaryEmotionId
+      ? getEmotionSpec(parsed.secondaryEmotionId).id
+      : undefined,
+    detectedLanguage,
+    explicitLanguageSwitch: parsed.explicitLanguageSwitch
+      ? normalizeToBcp47(parsed.explicitLanguageSwitch)
+      : null,
+    requestedArchetype: parsed.requestedArchetype?.trim() || null,
+    memoryFact: parsed.memoryFact?.trim() || null,
+    userMood: parsed.userMood?.trim() || null,
+  };
+}
+
 async function callAiChatWithFallbackEdge(params: {
   env: EdgeApiEnv;
   textInput?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
   lockedLanguage?: string | null;
   hintLanguage?: string | null;
   nativeCheckTargetLanguage?: string | null;
@@ -2259,10 +2317,20 @@ async function callAiChatWithFallbackEdge(params: {
   practiceLanguage?: string | null;
   lastTopic?: string | null;
   includeFullRecentContext?: boolean;
-}): Promise<{ output: EdgeChatTurnOutput; usedProvider: 'gemini' | 'groq'; usedKey: 'key1' | 'key2' }> {
+}): Promise<{
+  output: EdgeChatTurnOutput;
+  usedProvider: 'gemini' | 'groq' | 'mistral' | 'cloudflare-ai' | 'openrouter' | 'cohere';
+  usedKey: 'key1' | 'key2';
+}> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
   const memoriesList = params.memories || [];
+  const cleanImageBase64 = params.imageBase64
+    ? params.imageBase64.replace(/^data:[^;]+;base64,/, '').trim()
+    : '';
+  const hasImage = Boolean(cleanImageBase64);
+  const imageMimeType = (params.imageMimeType || 'image/jpeg').trim() || 'image/jpeg';
+
   const sysPrompt = `${buildNovaSystemInstruction({
     memories: memoriesList,
     recentMessages: recentList,
@@ -2275,12 +2343,20 @@ async function callAiChatWithFallbackEdge(params: {
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
     isLiveVoice: false,
+    hasImage,
   })}
 
 Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
 
   const parts: Array<Record<string, unknown>> = [];
-  if (params.audioBase64 && params.audioMimeType) {
+  const foodUserPrompt = params.textInput?.trim()
+    ? `${params.textInput.trim()}\n\nAnalyze the food in this image: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${params.nativeLanguage || 'native language'}), and note briefly that estimates are approximate.`
+    : `Analyze the food in this photo: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${params.nativeLanguage || 'native language'}), and note briefly that photo estimates are approximate unless exact weight is provided.`;
+
+  if (hasImage) {
+    parts.push({ inlineData: { data: cleanImageBase64, mimeType: imageMimeType } });
+    parts.push({ text: foodUserPrompt });
+  } else if (params.audioBase64 && params.audioMimeType) {
     parts.push({ inlineData: { data: params.audioBase64, mimeType: params.audioMimeType } });
     parts.push({
       text:
@@ -2310,9 +2386,15 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     });
   }
 
-  const attempts = buildAiChatAttempts(params.env);
+  const attempts = hasImage
+    ? buildAiVisionAttempts(params.env)
+    : buildAiChatAttempts(params.env);
   if (attempts.length === 0) {
-    throw new Error('AI keys are not configured on the server.');
+    throw new Error(
+      hasImage
+        ? 'No vision AI providers are configured on the server.'
+        : 'AI keys are not configured on the server.'
+    );
   }
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
@@ -2320,6 +2402,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   let groqWhisperFailed = false;
 
   if (
+    !hasImage &&
     !groqPreText &&
     params.audioBase64 &&
     params.audioMimeType &&
@@ -2359,6 +2442,20 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     throw new Error('AI transcription failed.');
   }
 
+  const cascadeMessages = [
+    ...recentList.map((m) => ({ role: m.role, content: m.content })),
+    {
+      role: 'user',
+      content: hasImage
+        ? foodUserPrompt
+        : groqPreText || params.textInput?.trim() || 'Greet me warmly as NOVA.',
+    },
+  ];
+  const fallbackLang = hasImage
+    ? params.nativeLanguage || params.lockedLanguage
+    : params.lockedLanguage;
+  const maxCascadeTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
+
   let lastError: unknown;
 
   for (let i = 0; i < effectiveAttempts.length; i++) {
@@ -2374,33 +2471,122 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           parts,
           textInput: params.textInput,
           audioBase64: params.audioBase64,
-          lockedLanguage: params.lockedLanguage,
+          hasImage,
+          maxOutputTokens: maxCascadeTokens,
+          lockedLanguage: fallbackLang,
         });
         return { output, usedProvider: 'gemini', usedKey: attempt.usedKey };
       }
 
-      const output = await callGroqChatFallback({
+      if (attempt.provider === 'groq') {
+        const output = await callGroqChatFallback({
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          whisperModel: attempt.whisperModel,
+          timeoutMs: attempt.timeoutMs,
+          textInput: groqPreText ?? params.textInput,
+          preDetectedLanguage: groqPreLang,
+          audioBase64: groqPreText ? undefined : params.audioBase64,
+          audioMimeType: groqPreText ? undefined : params.audioMimeType,
+          lockedLanguage: params.lockedLanguage,
+          hintLanguage: params.hintLanguage,
+          nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
+          memories: params.memories,
+          moodProfile: params.moodProfile,
+          archetypeId: params.archetypeId,
+          recentMessages: params.recentMessages,
+          firstName: params.firstName,
+          nativeLanguage: params.nativeLanguage,
+          practiceLanguage: params.practiceLanguage,
+          lastTopic: params.lastTopic,
+        });
+        return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
+      }
+
+      if (attempt.provider === 'mistral') {
+        const res = await callOpenAICompat({
+          name: attempt.label,
+          url: 'https://api.mistral.ai/v1/chat/completions',
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          systemPrompt: sysPrompt,
+          messages: cascadeMessages,
+          imageBase64: hasImage ? cleanImageBase64 : null,
+          mimeType: imageMimeType,
+          maxTokens: maxCascadeTokens,
+          timeoutMs: attempt.timeoutMs,
+        });
+        return {
+          output: buildStructuredCascadeTurnOutput(
+            res.text,
+            params.textInput || (hasImage ? 'Food photo' : ''),
+            fallbackLang
+          ),
+          usedProvider: 'mistral',
+          usedKey: attempt.usedKey,
+        };
+      }
+
+      if (attempt.provider === 'cloudflare-ai') {
+        const res = await callCloudflareAI({
+          ai: attempt.binding,
+          systemPrompt: sysPrompt,
+          messages: cascadeMessages,
+          model: attempt.model,
+          maxTokens: maxCascadeTokens,
+        });
+        return {
+          output: buildStructuredCascadeTurnOutput(
+            res.text,
+            params.textInput || '',
+            fallbackLang
+          ),
+          usedProvider: 'cloudflare-ai',
+          usedKey: attempt.usedKey,
+        };
+      }
+
+      if (attempt.provider === 'openrouter') {
+        const res = await callOpenAICompat({
+          name: attempt.label,
+          url: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey: attempt.apiKey,
+          model: attempt.model,
+          systemPrompt: sysPrompt,
+          messages: cascadeMessages,
+          imageBase64: hasImage ? cleanImageBase64 : null,
+          mimeType: imageMimeType,
+          maxTokens: maxCascadeTokens,
+          timeoutMs: attempt.timeoutMs,
+        });
+        return {
+          output: buildStructuredCascadeTurnOutput(
+            res.text,
+            params.textInput || (hasImage ? 'Food photo' : ''),
+            fallbackLang
+          ),
+          usedProvider: 'openrouter',
+          usedKey: attempt.usedKey,
+        };
+      }
+
+      const res = await callCohereChat({
         apiKey: attempt.apiKey,
+        systemPrompt: sysPrompt,
+        messages: cascadeMessages,
         model: attempt.model,
-        whisperModel: attempt.whisperModel,
+        maxTokens: maxCascadeTokens,
         timeoutMs: attempt.timeoutMs,
-        textInput: groqPreText ?? params.textInput,
-        preDetectedLanguage: groqPreLang,
-        audioBase64: groqPreText ? undefined : params.audioBase64,
-        audioMimeType: groqPreText ? undefined : params.audioMimeType,
-        lockedLanguage: params.lockedLanguage,
-        hintLanguage: params.hintLanguage,
-        nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
-        memories: params.memories,
-        moodProfile: params.moodProfile,
-        archetypeId: params.archetypeId,
-        recentMessages: params.recentMessages,
-        firstName: params.firstName,
-        nativeLanguage: params.nativeLanguage,
-        practiceLanguage: params.practiceLanguage,
-        lastTopic: params.lastTopic,
       });
-      return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
+      return {
+        output: buildStructuredCascadeTurnOutput(
+          res.text,
+          params.textInput || '',
+          fallbackLang
+        ),
+        usedProvider: 'cohere',
+        usedKey: attempt.usedKey,
+      };
     } catch (err) {
       lastError = err;
       if (!hasNext) {
@@ -2441,6 +2627,10 @@ export async function handleEdgeApiRequest(
       runtime: env.runtimeName || 'edge-worker',
       geminiConfigured: Boolean(env.GEMINI_API_KEY),
       fallbackConfigured: Boolean(env.GROQ_API_KEY),
+      mistralConfigured: Boolean(env.MISTRAL_API_KEY),
+      cloudflareAiConfigured: Boolean(env.AI && typeof env.AI.run === 'function'),
+      openrouterConfigured: Boolean(env.OPENROUTER_API_KEY),
+      cohereConfigured: Boolean(env.COHERE_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(env),
       telegramConfigured: Boolean(botToken),
       d1Bound: kv.isD1,
@@ -3760,10 +3950,15 @@ export async function handleEdgeApiRequest(
         transcript?: string;
         audioBase64?: string;
         audioMimeType?: string;
+        imageBase64?: string;
+        imageMimeType?: string;
+        mimeType?: string;
         hintLanguage?: string;
         lockedLanguage?: string | null;
         practiceLanguage?: string | null;
         practice_language?: string | null;
+        nativeLanguage?: string | null;
+        native_language?: string | null;
         personalityArchetype?: string;
         personalityTraits?: PersonalityTraits;
         clientHistory?: Array<{
@@ -3788,6 +3983,24 @@ export async function handleEdgeApiRequest(
               ? body.transcript
               : '';
 
+      const rawImageBase64 =
+        typeof body.imageBase64 === 'string'
+          ? body.imageBase64.replace(/^data:[^;]+;base64,/, '').trim()
+          : '';
+      const imageMimeType =
+        (typeof body.imageMimeType === 'string' && body.imageMimeType.trim()) ||
+        (typeof body.mimeType === 'string' && body.mimeType.trim()) ||
+        'image/jpeg';
+
+      if (rawImageBase64.length > 6_000_000) {
+        return edgeJsonResponse({
+          ok: false,
+          error: 'Photo is too large. Please pick a smaller image.',
+          minutesDeducted: false,
+        });
+      }
+      const hasImage = Boolean(rawImageBase64);
+
       const userId = await authenticateEdgeRequest(
         request,
         url,
@@ -3803,7 +4016,7 @@ export async function handleEdgeApiRequest(
       const { record } = await getOrCreateUserRecord(kv, userId, tz);
       recordForError = record;
 
-      const isTextOnlyTurn = Boolean(rawText) && !body.audioBase64;
+      const isTextOnlyTurn = (Boolean(rawText) || hasImage) && !body.audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
       const balanceNow = formatRecordBalance(record);
       if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
@@ -3820,7 +4033,7 @@ export async function handleEdgeApiRequest(
       }
 
       const cleanText = rawText ? sanitizeUserMessage(rawText).cleanText : '';
-      if (!cleanText && !body.audioBase64) {
+      if (!cleanText && !body.audioBase64 && !hasImage) {
         return edgeJsonResponse({
           ok: true,
           ignored: true,
@@ -3863,6 +4076,13 @@ export async function handleEdgeApiRequest(
                 : null
               : record.settings?.lockedLanguage ??
                 (kv.isD1 ? record.practice_language || 'en-US' : null));
+      const effectiveNativeLang =
+        (typeof body.nativeLanguage === 'string' && body.nativeLanguage.trim()) ||
+        (typeof body.native_language === 'string' && body.native_language.trim()) ||
+        record.native_language ||
+        record.nativeLanguage ||
+        record.language ||
+        null;
 
       if (!hasAnyAiProviderConfigured(env)) {
         return edgeJsonResponse(
@@ -3893,6 +4113,8 @@ export async function handleEdgeApiRequest(
         textInput: cleanText || undefined,
         audioBase64: body.audioBase64,
         audioMimeType: body.audioMimeType,
+        imageBase64: hasImage ? rawImageBase64 : undefined,
+        imageMimeType: hasImage ? imageMimeType : undefined,
         lockedLanguage: effectiveLockedLang,
         hintLanguage: effectiveLockedLang ? body.hintLanguage : undefined,
         nativeCheckTargetLanguage,
@@ -3901,14 +4123,14 @@ export async function handleEdgeApiRequest(
         archetypeId,
         recentMessages: priorHistory,
         firstName: record.first_name ?? record.firstName,
-        nativeLanguage: record.native_language ?? record.nativeLanguage ?? record.language,
+        nativeLanguage: effectiveNativeLang,
         practiceLanguage: effectiveLockedLang ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
         lastTopic: incomingLastTopic,
       });
       const ai = chatTurnResult.output;
 
-      const isAudioOnlyTurn = Boolean(body.audioBase64 && !cleanText);
-      const userMsgText = (cleanText || ai.transcript || '').trim();
+      const isAudioOnlyTurn = Boolean(body.audioBase64 && !cleanText && !hasImage);
+      const userMsgText = (cleanText || ai.transcript || (hasImage ? 'Food photo' : '')).trim();
       const transcriptCheck = sanitizeUserMessage(userMsgText);
       if (isAudioOnlyTurn && (!transcriptCheck.valid || !ai.reply)) {
         return edgeJsonResponse({
@@ -3925,20 +4147,28 @@ export async function handleEdgeApiRequest(
       }
 
       const explicitSwitch = detectExplicitLanguageSwitch(userMsgText);
-      const langState = transcriptCheck.valid
-        ? resolveNextConversationLanguage({
-            currentLanguage: effectiveLockedLang || null,
-            userText: transcriptCheck.cleanText,
-            modelDetectedLanguage: ai.detectedLanguage,
-            modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
-            allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
-          })
-        : {
-            language: effectiveLockedLang || null,
-            lockedLanguage: effectiveLockedLang || null,
-            didSwitch: false,
-            shouldIgnoreForeignSpeech: false,
-          };
+      const langState =
+        hasImage && !explicitSwitch && !ai.explicitLanguageSwitch
+          ? {
+              language: effectiveLockedLang || null,
+              lockedLanguage: effectiveLockedLang || null,
+              didSwitch: false,
+              shouldIgnoreForeignSpeech: false,
+            }
+          : transcriptCheck.valid
+            ? resolveNextConversationLanguage({
+                currentLanguage: effectiveLockedLang || null,
+                userText: transcriptCheck.cleanText,
+                modelDetectedLanguage: ai.detectedLanguage,
+                modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
+                allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
+              })
+            : {
+                language: effectiveLockedLang || null,
+                lockedLanguage: effectiveLockedLang || null,
+                didSwitch: false,
+                shouldIgnoreForeignSpeech: false,
+              };
 
       if (isAudioOnlyTurn && langState.shouldIgnoreForeignSpeech) {
         return edgeJsonResponse({
@@ -4038,6 +4268,10 @@ export async function handleEdgeApiRequest(
       const now = Date.now();
       const effectiveLang =
         langState.lockedLanguage || normalizeToBcp47(ai.detectedLanguage) || 'en-US';
+      const replyLang =
+        hasImage && !langState.didSwitch
+          ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(ai.detectedLanguage) || effectiveLang
+          : effectiveLang;
       record.settings.lockedLanguage = effectiveLang;
       record.practice_language = effectiveLang;
       record.practiceLanguage = effectiveLang;
@@ -4071,7 +4305,7 @@ export async function handleEdgeApiRequest(
           id: now + 1,
           role: 'assistant',
           content: ai.reply,
-          language: effectiveLang,
+          language: replyLang,
           emotion: chosenEmotion,
           createdAt: now + 1,
         });
@@ -4102,6 +4336,7 @@ export async function handleEdgeApiRequest(
           transcript: ai.transcript,
           userTranscript: userMsgText,
           reply: ai.reply,
+          replyLanguage: replyLang,
           emotionId: chosenEmotion,
           secondaryEmotionId: ai.secondaryEmotionId,
           detectedLanguage: ai.detectedLanguage,

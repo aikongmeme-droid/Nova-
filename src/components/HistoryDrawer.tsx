@@ -1,6 +1,7 @@
-import { FormEvent, Fragment, useEffect, useRef, useState } from 'react';
+import { type ChangeEvent, FormEvent, Fragment, useEffect, useRef, useState } from 'react';
 import {
   Brain,
+  Camera,
   CheckCheck,
   RotateCcw,
   Send,
@@ -20,6 +21,7 @@ import {
   type PersonalityTraits,
 } from '../shared/personality';
 import type { MinuteLedgerItem, PaymentHistoryItem } from '../shared/userStateTypes';
+import { type PreparedFoodPhoto, prepareFoodPhotoUpload } from '../utils/imageResize';
 
 const NOVA_AVATAR_URL =
   '/assets/aistudio/file_0000000042408246b32d4c2715a7b0d9_131fd149.png';
@@ -31,6 +33,7 @@ export interface HistoryMessage {
   language?: string | null;
   emotion?: string | null;
   createdAt: number;
+  imagePreviewUrl?: string;
 }
 
 export interface MemoryFact {
@@ -69,7 +72,10 @@ interface HistoryDrawerProps {
   onSelectArchetype: (archetypeId: PersonalityArchetypeId) => void;
   onResetPersonality: () => void;
   onDeleteHistory: () => Promise<void>;
-  onSendTextMessage: (text: string) => Promise<void>;
+  onSendTextMessage: (
+    text: string,
+    image?: { base64: string; mimeType: string; previewUrl?: string }
+  ) => Promise<void>;
   onListenMessage?: (msg: HistoryMessage) => void;
 }
 
@@ -174,11 +180,14 @@ export function HistoryDrawer({
   onListenMessage,
 }: HistoryDrawerProps) {
   const [draft, setDraft] = useState('');
+  const [stagedPhoto, setStagedPhoto] = useState<PreparedFoodPhoto | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const listRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -194,6 +203,7 @@ export function HistoryDrawer({
       setSettingsOpen(initialSettingsOpen);
     } else {
       setConfirmClear(false);
+      setPhotoError(null);
     }
   }, [open, initialSettingsOpen]);
 
@@ -224,14 +234,39 @@ export function HistoryDrawer({
       ? `Locked: ${lockedLanguage}`
       : 'Online · Auto-detects any world language';
 
+  const handlePhotoChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPhotoError(null);
+    try {
+      const prepared = await prepareFoodPhotoUpload(file);
+      setStagedPhoto(prepared);
+    } catch (err) {
+      setPhotoError(err instanceof Error ? err.message : 'Could not load image.');
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const { valid, cleanText } = sanitizeUserMessage(draft);
-    if (!valid || sendingText) {
+    const activePhoto = stagedPhoto;
+    if ((!valid && !activePhoto) || sendingText) {
       return;
     }
     setDraft('');
-    await onSendTextMessage(cleanText);
+    setStagedPhoto(null);
+    setPhotoError(null);
+    await onSendTextMessage(
+      valid ? cleanText : '',
+      activePhoto
+        ? {
+            base64: activePhoto.base64,
+            mimeType: activePhoto.mimeType,
+            previewUrl: activePhoto.previewUrl,
+          }
+        : undefined
+    );
   };
 
   const handleConfirmClear = async () => {
@@ -750,6 +785,13 @@ export function HistoryDrawer({
                       className="flex justify-end"
                     >
                       <div className="max-w-[82%] rounded-2xl rounded-br-[4px] px-3.5 py-2 text-[14px] leading-[1.45] bg-[#2b5278] text-white shadow-sm">
+                        {msg.imagePreviewUrl && (
+                          <img
+                            src={msg.imagePreviewUrl}
+                            alt="Uploaded food"
+                            className="mb-1.5 max-h-40 w-auto rounded-lg object-cover border border-white/15"
+                          />
+                        )}
                         <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                         <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-[#9ec7ec] tabular-nums">
                           {msg.language && <span>{msg.language} ·</span>}
@@ -772,19 +814,81 @@ export function HistoryDrawer({
               Daily {balance?.dailyFreeMinutes ?? 15}m voice ended — buy +50m / +100m Stars or wait for your 24h reset. Text chat stays open anytime.
             </p>
           )}
+          {photoError && (
+            <p role="status" className="text-[11px] font-medium text-amber-300">
+              {photoError}
+            </p>
+          )}
+          {stagedPhoto && (
+            <div
+              data-testid="staged-photo-preview"
+              className="flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl bg-[#242f3d] border border-white/10"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src={stagedPhoto.previewUrl}
+                  alt="Selected food preview"
+                  className="w-10 h-10 rounded-lg object-cover shrink-0 border border-white/15"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white truncate">Food photo ready</p>
+                  <p className="text-[11px] text-[#8aa4bc] truncate">
+                    NOVA will estimate grams, kcal &amp; macros
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStagedPhoto(null)}
+                aria-label="Remove food photo"
+                data-testid="remove-staged-photo"
+                className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           <form onSubmit={(e) => void handleSubmit(e)} className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handlePhotoChange(e)}
+              className="hidden"
+              data-testid="food-photo-input"
+              aria-label="Choose food photo"
+            />
+            <button
+              type="button"
+              disabled={sendingText}
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Attach food photo"
+              title="Analyze food photo calories"
+              data-testid="attach-photo-button"
+              className="min-h-[42px] min-w-[42px] rounded-xl bg-[#242f3d] hover:bg-[#2c3a4b] border border-white/[0.08] text-[#8ab4d8] hover:text-white flex items-center justify-center disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+            >
+              <Camera className="w-4 h-4" aria-hidden="true" />
+            </button>
             <input
               type="text"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               disabled={sendingText}
-              placeholder={sendingText ? 'NOVA is typing...' : 'Message...'}
+              placeholder={
+                sendingText
+                  ? stagedPhoto
+                    ? 'Analyzing food...'
+                    : 'NOVA is typing...'
+                  : stagedPhoto
+                    ? 'Optional caption (e.g. breakfast)...'
+                    : 'Message...'
+              }
               aria-label="Type a message"
               className="flex-1 min-w-0 min-h-[42px] rounded-xl bg-[#242f3d] border border-white/[0.08] px-3.5 text-sm text-white placeholder:text-[#7f95ab] focus:outline-none focus:border-[#64b5f6]"
             />
             <button
               type="submit"
-              disabled={!sanitizeUserMessage(draft).valid || sendingText}
+              disabled={(!sanitizeUserMessage(draft).valid && !stagedPhoto) || sendingText}
               aria-label="Send"
               className="min-h-[42px] px-3.5 rounded-xl bg-[#2b5278] hover:bg-[#356390] text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40 transition-all cursor-pointer shrink-0"
             >

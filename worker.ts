@@ -34,6 +34,24 @@ export interface Env {
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
+  MISTRAL_API_KEY?: string;
+  MISTRAL_MODEL?: string;
+  MISTRAL_VISION_MODEL?: string;
+  AI?: {
+    run: (
+      model: string,
+      input: {
+        messages: Array<{ role: string; content: string }>;
+        max_tokens?: number;
+        temperature?: number;
+      }
+    ) => Promise<{ response?: string }>;
+  };
+  CLOUDFLARE_AI_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_MODEL?: string;
+  COHERE_API_KEY?: string;
+  COHERE_MODEL?: string;
   SESSION_SECRET?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELE_BOT_TOKEN?: string;

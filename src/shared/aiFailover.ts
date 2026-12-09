@@ -28,6 +28,24 @@ export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
 export const HISTORY_CONTEXT_LIMIT = 8;
 export const AI_MAX_OUTPUT_TOKENS = 100;
+export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
+export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
+export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
+export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
+export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
+export const CASCADE_PROVIDER_TIMEOUT_MS = 8500;
+
+export interface CloudflareAiBinding {
+  run: (
+    model: string,
+    input: {
+      messages: Array<{ role: string; content: string }>;
+      max_tokens?: number;
+      temperature?: number;
+    }
+  ) => Promise<{ response?: string }>;
+}
 
 export interface AiFailoverEnvConfig {
   GEMINI_API_KEY?: string;
@@ -39,6 +57,15 @@ export interface AiFailoverEnvConfig {
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
+  MISTRAL_API_KEY?: string;
+  MISTRAL_MODEL?: string;
+  MISTRAL_VISION_MODEL?: string;
+  AI?: CloudflareAiBinding;
+  CLOUDFLARE_AI_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_MODEL?: string;
+  COHERE_API_KEY?: string;
+  COHERE_MODEL?: string;
 }
 
 export interface GeminiAttemptTarget {
@@ -71,7 +98,49 @@ export interface GroqAttemptTarget {
   timeoutMs: number;
 }
 
-export type ChatAttemptTarget = GeminiAttemptTarget | GroqAttemptTarget;
+export interface MistralAttemptTarget {
+  provider: 'mistral';
+  usedKey: 'key1' | 'key2';
+  label: 'mistral_primary' | 'mistral_vision';
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+}
+
+export interface CloudflareAiAttemptTarget {
+  provider: 'cloudflare-ai';
+  usedKey: 'key1' | 'key2';
+  label: 'cloudflare_ai';
+  binding: CloudflareAiBinding;
+  model: string;
+  timeoutMs: number;
+}
+
+export interface OpenRouterAttemptTarget {
+  provider: 'openrouter';
+  usedKey: 'key1' | 'key2';
+  label: 'openrouter_free' | 'openrouter_vision';
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+}
+
+export interface CohereAttemptTarget {
+  provider: 'cohere';
+  usedKey: 'key1' | 'key2';
+  label: 'cohere_primary';
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+}
+
+export type ChatAttemptTarget =
+  | GeminiAttemptTarget
+  | GroqAttemptTarget
+  | MistralAttemptTarget
+  | CloudflareAiAttemptTarget
+  | OpenRouterAttemptTarget
+  | CohereAttemptTarget;
 
 function cleanEnvValue(value: string | undefined | null): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -86,7 +155,14 @@ function resolvePrimaryGeminiTimeoutMs(env: AiFailoverEnvConfig): number {
 }
 
 export function hasAnyAiProviderConfigured(env: AiFailoverEnvConfig): boolean {
-  return Boolean(cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY));
+  return Boolean(
+    cleanEnvValue(env.GEMINI_API_KEY) ||
+      cleanEnvValue(env.GROQ_API_KEY) ||
+      cleanEnvValue(env.MISTRAL_API_KEY) ||
+      (env.AI && typeof env.AI.run === 'function') ||
+      cleanEnvValue(env.OPENROUTER_API_KEY) ||
+      cleanEnvValue(env.COHERE_API_KEY)
+  );
 }
 
 /**
@@ -231,6 +307,130 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
       });
       groqIdx += 1;
     }
+  }
+
+  // Step 3: Mistral free API (`mistral-small-latest`)
+  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
+  if (mistralKey) {
+    attempts.push({
+      provider: 'mistral',
+      usedKey: attempts.length > 0 ? 'key2' : 'key1',
+      label: 'mistral_primary',
+      apiKey: mistralKey,
+      model: cleanEnvValue(env.MISTRAL_MODEL) || DEFAULT_MISTRAL_CHAT_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  // Step 4: Cloudflare Workers AI binding (`env.AI`)
+  if (env.AI && typeof env.AI.run === 'function') {
+    attempts.push({
+      provider: 'cloudflare-ai',
+      usedKey: attempts.length > 0 ? 'key2' : 'key1',
+      label: 'cloudflare_ai',
+      binding: env.AI,
+      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  // Step 5: OpenRouter free router (`openrouter/free`)
+  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
+  if (openRouterKey) {
+    attempts.push({
+      provider: 'openrouter',
+      usedKey: attempts.length > 0 ? 'key2' : 'key1',
+      label: 'openrouter_free',
+      apiKey: openRouterKey,
+      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  // Step 6: Cohere v2 Chat API (`command-a-03-2025`)
+  const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
+  if (cohereKey) {
+    attempts.push({
+      provider: 'cohere',
+      usedKey: attempts.length > 0 ? 'key2' : 'key1',
+      label: 'cohere_primary',
+      apiKey: cohereKey,
+      model: cleanEnvValue(env.COHERE_MODEL) || DEFAULT_COHERE_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  return attempts;
+}
+
+/**
+ * Builds the 3-level Vision failover chain for food photo calorie & ingredient analysis:
+ * 1. Gemini Vision (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash`)
+ * 2. Mistral Vision (`pixtral-12b-latest`)
+ * 3. OpenRouter Vision (`openrouter/free`)
+ */
+export function buildAiVisionAttempts(
+  env: AiFailoverEnvConfig
+): Array<GeminiAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget> {
+  const attempts: Array<GeminiAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget> = [];
+  const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
+  const explicitGeminiModel = cleanEnvValue(env.GEMINI_MODEL);
+
+  if (geminiKey) {
+    const visionModels = [
+      ...(explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith('gemma-')
+        ? [explicitGeminiModel]
+        : []),
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemini-3.8-flash',
+    ];
+    const seen = new Set<string>();
+    const labels: Array<GeminiAttemptTarget['label']> = [
+      'primary',
+      'gemini_secondary',
+      'gemini_tertiary',
+      'gemini_quaternary',
+    ];
+    let idx = 0;
+    for (const model of visionModels) {
+      if (!model || seen.has(model)) continue;
+      seen.add(model);
+      attempts.push({
+        provider: 'gemini',
+        usedKey: 'key1',
+        label: labels[idx] ?? 'gemini_fallback',
+        apiKey: geminiKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      });
+      idx += 1;
+    }
+  }
+
+  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
+  if (mistralKey) {
+    attempts.push({
+      provider: 'mistral',
+      usedKey: geminiKey ? 'key2' : 'key1',
+      label: 'mistral_vision',
+      apiKey: mistralKey,
+      model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
+  if (openRouterKey) {
+    attempts.push({
+      provider: 'openrouter',
+      usedKey: geminiKey || mistralKey ? 'key2' : 'key1',
+      label: 'openrouter_vision',
+      apiKey: openRouterKey,
+      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
   }
 
   return attempts;

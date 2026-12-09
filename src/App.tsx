@@ -266,7 +266,7 @@ export default function App() {
       userId: identityRef.current.userId,
       telegram_user_id: identityRef.current.telegramUserId ?? null,
       balance: balanceRef.current,
-      history: historyRef.current,
+      history: historyRef.current.map(({ imagePreviewUrl: _omit, ...rest }) => rest),
       memories: memoriesRef.current,
       payments: paymentsRef.current,
       minuteLedger: minuteLedgerRef.current,
@@ -1099,6 +1099,9 @@ export default function App() {
   const runTurnRequest = useCallback(
     async (payload: {
       textInput?: string;
+      imageBase64?: string;
+      imageMimeType?: string;
+      imagePreviewUrl?: string;
       elapsedSeconds?: number;
       fromVoiceSession?: boolean;
       awaitPlayback?: boolean;
@@ -1157,7 +1160,7 @@ export default function App() {
               'Content-Type': 'application/json',
               ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
             },
-            signal: AbortSignal.timeout(20000),
+            signal: AbortSignal.timeout(payload.imageBase64 ? 26000 : 20000),
             body: JSON.stringify({
               userId,
               telegram_user_id: telegramUserId,
@@ -1168,11 +1171,19 @@ export default function App() {
               practiceLanguage: activePracticeLang,
               personalityArchetype: personalityArchetypeRef.current,
               personalityTraits: personalityTraitsRef.current,
-              clientHistory: historyRef.current.slice(-HISTORY_CONTEXT_LIMIT),
+              clientHistory: historyRef.current
+                .slice(-HISTORY_CONTEXT_LIMIT)
+                .map(({ imagePreviewUrl: _omit, ...rest }) => rest),
               lastTopic: lastTopicRef.current,
               deferPersistence: true,
               generateVoice: false,
               textInput: payload.textInput,
+              ...(payload.imageBase64
+                ? {
+                    imageBase64: payload.imageBase64,
+                    imageMimeType: payload.imageMimeType || 'image/jpeg',
+                  }
+                : {}),
               elapsedSeconds: payload.fromVoiceSession ? 0 : payload.elapsedSeconds,
             }),
           });
@@ -1257,10 +1268,20 @@ export default function App() {
         lastTopicRef.current = data.lastTopic;
       }
       if (Array.isArray(data.history) && data.history.length > 0) {
-        const merged = mergeChatHistoryLocally(
-          historyRef.current,
-          data.history as HistoryMessage[]
-        );
+        const incoming = data.history as HistoryMessage[];
+        const withPreview = payload.imagePreviewUrl
+          ? (() => {
+              const next = [...incoming];
+              for (let idx = next.length - 1; idx >= 0; idx -= 1) {
+                if (next[idx]?.role === 'user') {
+                  next[idx] = { ...next[idx], imagePreviewUrl: payload.imagePreviewUrl };
+                  break;
+                }
+              }
+              return next;
+            })()
+          : incoming;
+        const merged = mergeChatHistoryLocally(historyRef.current, withPreview);
         historyRef.current = merged;
         setHistory(merged);
       }
@@ -2182,17 +2203,27 @@ export default function App() {
     }
   };
 
-  const handleSendTextMessage = async (text: string) => {
+  const handleSendTextMessage = async (
+    text: string,
+    image?: { base64: string; mimeType: string; previewUrl?: string }
+  ) => {
     let acceptedText = '';
-    const ok = handleUserMessage(text, (clean) => {
-      acceptedText = clean;
-    });
-    if (!ok) return;
+    if (text.trim()) {
+      const ok = handleUserMessage(text, (clean) => {
+        acceptedText = clean;
+      });
+      if (!ok && !image?.base64) return;
+    } else if (!image?.base64) {
+      return;
+    }
 
     setSendingText(true);
     try {
       await runTurnRequest({
-        textInput: acceptedText,
+        textInput: acceptedText || undefined,
+        imageBase64: image?.base64,
+        imageMimeType: image?.mimeType,
+        imagePreviewUrl: image?.previewUrl,
         elapsedSeconds: 0,
         awaitPlayback: false,
       });

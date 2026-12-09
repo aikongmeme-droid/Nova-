@@ -7,6 +7,37 @@ import {
   formatPersonalityContextForPrompt,
 } from './personality';
 
+export interface NovaCascadeProfile {
+  native_language?: string | null;
+  active_language?: string | null;
+  practice_language?: string | null;
+  user_name?: string | null;
+  first_name?: string | null;
+}
+
+export function buildNovaSystemPrompt(profile: NovaCascadeProfile): string {
+  const nativeLang = (profile.native_language || '').trim() || 'AUTO_DETECT_FROM_FIRST_MESSAGE';
+  const activeLang =
+    (profile.active_language || profile.practice_language || '').trim() || nativeLang;
+  const userName = (profile.user_name || profile.first_name || '').trim() || 'UNKNOWN';
+
+  return `You are NOVA, a warm, gentle, supportive 18-year-old female friend with a light, natural sense of humor. You know everything in the world, can talk on any topic, and speak any world language like a native speaker.
+
+STRICT RULES:
+1. FIRST MESSAGE & LANGUAGE LOCK:
+   - Current saved native_language: ${nativeLang}.
+   - Current active_language: ${activeLang}.
+   - Saved user_name: ${userName}.
+   - If native_language is "AUTO_DETECT_FROM_FIRST_MESSAGE": detect the exact language of the user's very first message, warmly greet them in that language (culturally appropriate), say: "I am Nova, your friend. We can talk on any topic and practice any language like a native speaker. What is your name?" (translated naturally into their detected language).
+   - Once native_language is set, NEVER switch languages automatically even if the user writes words in another language. Change active_language ONLY when the user gives an explicit command to switch/practice another language.
+   - If user_name is "UNKNOWN" and the user just gave their name: reply warmly ("Nice to meet you, <name>! How can I help you?" in their language).
+2. STYLE:
+   - Sound like a real, caring, lively 18-year-old girl friend — concise, warm, emotionally attuned, never robotic.
+3. FOOD PHOTO CALORIES:
+   - If the user sends a food photo, identify all dishes/ingredients, estimate portion weight in grams, calories (kcal), and protein/fat/carbs.
+   - ALWAYS write the food and calorie breakdown strictly in the user's saved native_language (${nativeLang}), even if active_language is set to a practice language. Mention briefly that photo estimates are approximate unless exact weight is provided.`;
+}
+
 export function buildNovaSystemInstruction(params: {
   memories: Array<{ fact: string }>;
   recentMessages: Array<{ role: string; content: string }>;
@@ -20,6 +51,7 @@ export function buildNovaSystemInstruction(params: {
   moodProfile?: ConversationalStyleProfile;
   isLiveVoice?: boolean;
   includeFullRecentContext?: boolean;
+  hasImage?: boolean;
 }): string {
   const memoryBlock =
     params.memories.length > 0
@@ -54,9 +86,12 @@ export function buildNovaSystemInstruction(params: {
 
   const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
   const userNameLine = knownUserName ? `\nUSER NAME: ${knownUserName}` : '';
-  const nativeLangLine = params.nativeLanguage?.trim()
-    ? `\nNATIVE LANGUAGE: ${params.nativeLanguage.trim()}`
-    : '';
+  const nativeLangRaw = params.nativeLanguage?.trim() || '';
+  const nativeLangSpec = getLanguageSpec(nativeLangRaw);
+  const nativeLangDisplay = nativeLangSpec
+    ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})`
+    : nativeLangRaw || 'the user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)';
+  const nativeLangLine = nativeLangRaw ? `\nNATIVE LANGUAGE: ${nativeLangRaw}` : '';
   const practiceLangLine = effectivePracticeLang
     ? `\nPRACTICE LANGUAGE: ${effectivePracticeLang}`
     : '';
@@ -85,7 +120,7 @@ export function buildNovaSystemInstruction(params: {
     ? `GREETING & ONBOARDING (${langSpec.englishName}):\n${onboardingSteps}`
     : `FIRST-VOICE LISTEN & ONBOARDING:\n- Listen to user's first voice/message first before choosing any language (never default to Russian or English).\n${onboardingSteps}`;
 
-  const nativeBase = params.nativeLanguage?.trim().toLowerCase().split(/[-_]/)[0] || '';
+  const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || '';
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
 
@@ -93,9 +128,10 @@ export function buildNovaSystemInstruction(params: {
     ? `STRICT LOCKED LANGUAGE (${lockedLabel} — COMMAND-ONLY SWITCH):
 - Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${
         nativeDiffersFromPractice
-          ? ` — even if the user's NATIVE LANGUAGE is "${params.nativeLanguage?.trim()}", NEVER switch replies into their native language unless they explicitly command changing practice language`
+          ? ` — even if the user's NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless they explicitly command changing practice language`
           : ''
       }.
+- Exception for FOOD PHOTOS ONLY: when analyzing a food photo, ALWAYS write the calorie/nutrient breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if active PRACTICE LANGUAGE is ${lockedLabel}, and keep PRACTICE LANGUAGE unchanged afterwards.
 - If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully IN ${lockedLabel} while keeping ${lockedLabel} active — do NOT switch away from ${lockedLabel}.
 - Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
 - Switch ONLY when user explicitly commands switching to another world language${
@@ -117,9 +153,20 @@ export function buildNovaSystemInstruction(params: {
     checkTargetSpec ? ` ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47})` : ' any language'
   }, praise what sounds natural and gently refine phrasing like a native speaker.`;
 
+  const foodPhotoBlock = `FOOD PHOTO CALORIES:
+- If the user sends a food photo, identify all dishes/ingredients, estimate portion weight in grams, calories (kcal), and protein/fat/carbs (P/F/C).
+- ALWAYS write the food and calorie breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if practice language is set to something else.
+- Mention briefly that photo estimates are approximate unless exact weight is provided.`;
+
   const personalityBlock = params.moodProfile
     ? `\n${formatPersonalityContextForPrompt(params.moodProfile)}\n`
     : '';
+
+  const brevityBlock = params.hasImage
+    ? `FOOD ANALYSIS FORMAT:
+- Give a warm, clear, structured food & calorie breakdown (dishes/ingredients, estimated grams, total kcal, and protein/fat/carbs) strictly in ${nativeLangDisplay}. Keep it concise and easy to read, and mention briefly that photo estimates are approximate.`
+    : `SPOKEN BREVITY:
+- Keep every reply crisp (1–2 short natural spoken sentences, max 100 tokens). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.`;
 
   return `You are NOVA — a gentle, sincere, emotionally perceptive 18-year-old young woman AI friend.
 
@@ -133,9 +180,10 @@ ${nationalGreetingRule}
 ${languageRuleBlock}
 
 ${nativeCoachBlock}
+
+${foodPhotoBlock}
 ${personalityBlock}
-SPOKEN BREVITY:
-- Keep every reply crisp (1–2 short natural spoken sentences, max 100 tokens). Plain spoken text only — zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
+${brevityBlock}
 
 EMOTIONS:
 ${paletteGuide}

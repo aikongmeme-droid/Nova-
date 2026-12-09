@@ -265,6 +265,9 @@ async function startServer() {
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       fallbackConfigured: Boolean(process.env.GROQ_API_KEY),
+      mistralConfigured: Boolean(process.env.MISTRAL_API_KEY),
+      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
+      cohereConfigured: Boolean(process.env.COHERE_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(process.env),
       telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length,
@@ -653,10 +656,28 @@ async function startServer() {
               ? body.transcript
               : undefined;
 
+      const rawImageBase64 =
+        typeof body.imageBase64 === 'string'
+          ? body.imageBase64.replace(/^data:[^;]+;base64,/, '').trim()
+          : '';
+      const imageMimeType =
+        (typeof body.imageMimeType === 'string' && body.imageMimeType.trim()) ||
+        (typeof body.mimeType === 'string' && body.mimeType.trim()) ||
+        'image/jpeg';
+      if (rawImageBase64.length > 6_000_000) {
+        res.status(200).json({
+          ok: false,
+          error: 'Photo is too large. Please pick a smaller image.',
+          minutesDeducted: false,
+        });
+        return;
+      }
+      const hasImage = Boolean(rawImageBase64);
+
       const tz = Number(tzOffsetMinutes) || 0;
       let balance = getOrRefreshUserBalance(userId, tz);
 
-      const isTextOnlyTurn = typeof rawTextInput === 'string' && !audioBase64;
+      const isTextOnlyTurn = (typeof rawTextInput === 'string' || hasImage) && !audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
 
       if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
@@ -671,7 +692,7 @@ async function startServer() {
       }
 
       let cleanTextInput = rawTextInput;
-      if (typeof rawTextInput === 'string' && !audioBase64) {
+      if (typeof rawTextInput === 'string' && !audioBase64 && !hasImage) {
         const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
         if (!valid) {
           res.json({
@@ -705,14 +726,23 @@ async function startServer() {
             : typeof body.practice_language === 'string' && body.practice_language.trim()
               ? body.practice_language.trim()
               : undefined;
+      const requestedNativeLang =
+        typeof body.nativeLanguage === 'string' && body.nativeLanguage.trim()
+          ? body.nativeLanguage.trim()
+          : typeof body.native_language === 'string' && body.native_language.trim()
+            ? body.native_language.trim()
+            : undefined;
 
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
+        imageBase64: hasImage ? rawImageBase64 : undefined,
+        imageMimeType: hasImage ? imageMimeType : undefined,
         hintLanguage: typeof hintLanguage === 'string' ? hintLanguage : undefined,
         practiceLanguage: requestedPracticeLang,
+        nativeLanguage: requestedNativeLang,
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
@@ -755,7 +785,7 @@ async function startServer() {
                     id: now + 1,
                     role: 'assistant',
                     content: result.reply,
-                    language: result.lockedLanguage,
+                    language: result.replyLanguage || result.lockedLanguage,
                     emotion: result.emotionId,
                     createdAt: now + 1,
                   },

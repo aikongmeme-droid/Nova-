@@ -462,7 +462,7 @@ export async function generateDailyNotificationCaption(
             modelUsed: attempt.model,
           };
         }
-      } else {
+      } else if (attempt.provider === 'groq') {
         const res = await fetchWithTimeout(
           'https://api.groq.com/openai/v1/chat/completions',
           {

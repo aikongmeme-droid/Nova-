@@ -24,6 +24,9 @@
       "binding": "NOVA_KV"
     }
   ],
+  "ai": {
+    "binding": "AI"
+  },
   "triggers": {
     "crons": ["0 9 * * *"]
   }

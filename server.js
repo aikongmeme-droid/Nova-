@@ -35,6 +35,13 @@ var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
 var HISTORY_CONTEXT_LIMIT = 8;
 var AI_MAX_OUTPUT_TOKENS = 100;
+var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
+var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
+var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
+var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
+var DEFAULT_COHERE_MODEL = "command-a-03-2025";
+var CASCADE_PROVIDER_TIMEOUT_MS = 8500;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -46,7 +53,9 @@ function resolvePrimaryGeminiTimeoutMs(env) {
   return PRIMARY_GEMINI_TIMEOUT_MS;
 }
 function hasAnyAiProviderConfigured(env) {
-  return Boolean(cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY));
+  return Boolean(
+    cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY) || cleanEnvValue(env.MISTRAL_API_KEY) || env.AI && typeof env.AI.run === "function" || cleanEnvValue(env.OPENROUTER_API_KEY) || cleanEnvValue(env.COHERE_API_KEY)
+  );
 }
 function isRetryableAiStatus(status) {
   return status === 404 || status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
@@ -138,6 +147,107 @@ function buildAiChatAttempts(env) {
       });
       groqIdx += 1;
     }
+  }
+  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
+  if (mistralKey) {
+    attempts.push({
+      provider: "mistral",
+      usedKey: attempts.length > 0 ? "key2" : "key1",
+      label: "mistral_primary",
+      apiKey: mistralKey,
+      model: cleanEnvValue(env.MISTRAL_MODEL) || DEFAULT_MISTRAL_CHAT_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
+  if (env.AI && typeof env.AI.run === "function") {
+    attempts.push({
+      provider: "cloudflare-ai",
+      usedKey: attempts.length > 0 ? "key2" : "key1",
+      label: "cloudflare_ai",
+      binding: env.AI,
+      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
+  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
+  if (openRouterKey) {
+    attempts.push({
+      provider: "openrouter",
+      usedKey: attempts.length > 0 ? "key2" : "key1",
+      label: "openrouter_free",
+      apiKey: openRouterKey,
+      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
+  const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
+  if (cohereKey) {
+    attempts.push({
+      provider: "cohere",
+      usedKey: attempts.length > 0 ? "key2" : "key1",
+      label: "cohere_primary",
+      apiKey: cohereKey,
+      model: cleanEnvValue(env.COHERE_MODEL) || DEFAULT_COHERE_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
+  return attempts;
+}
+function buildAiVisionAttempts(env) {
+  const attempts = [];
+  const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
+  const explicitGeminiModel = cleanEnvValue(env.GEMINI_MODEL);
+  if (geminiKey) {
+    const visionModels = [
+      ...explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith("gemma-") ? [explicitGeminiModel] : [],
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-3.5-flash-lite",
+      "gemini-3.8-flash"
+    ];
+    const seen = /* @__PURE__ */ new Set();
+    const labels = [
+      "primary",
+      "gemini_secondary",
+      "gemini_tertiary",
+      "gemini_quaternary"
+    ];
+    let idx = 0;
+    for (const model of visionModels) {
+      if (!model || seen.has(model)) continue;
+      seen.add(model);
+      attempts.push({
+        provider: "gemini",
+        usedKey: "key1",
+        label: labels[idx] ?? "gemini_fallback",
+        apiKey: geminiKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      });
+      idx += 1;
+    }
+  }
+  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
+  if (mistralKey) {
+    attempts.push({
+      provider: "mistral",
+      usedKey: geminiKey ? "key2" : "key1",
+      label: "mistral_vision",
+      apiKey: mistralKey,
+      model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
+  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
+  if (openRouterKey) {
+    attempts.push({
+      provider: "openrouter",
+      usedKey: geminiKey || mistralKey ? "key2" : "key1",
+      label: "openrouter_vision",
+      apiKey: openRouterKey,
+      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
   }
   return attempts;
 }
@@ -4447,8 +4557,11 @@ ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.conten
   const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
   const userNameLine = knownUserName ? `
 USER NAME: ${knownUserName}` : "";
-  const nativeLangLine = params.nativeLanguage?.trim() ? `
-NATIVE LANGUAGE: ${params.nativeLanguage.trim()}` : "";
+  const nativeLangRaw = params.nativeLanguage?.trim() || "";
+  const nativeLangSpec = getLanguageSpec(nativeLangRaw);
+  const nativeLangDisplay = nativeLangSpec ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})` : nativeLangRaw || "the user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)";
+  const nativeLangLine = nativeLangRaw ? `
+NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const practiceLangLine = effectivePracticeLang ? `
 PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
   const profileBlock = `${nativeLangLine}${practiceLangLine}`;
@@ -4461,11 +4574,12 @@ PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
 ${onboardingSteps}` : `FIRST-VOICE LISTEN & ONBOARDING:
 - Listen to user's first voice/message first before choosing any language (never default to Russian or English).
 ${onboardingSteps}`;
-  const nativeBase = params.nativeLanguage?.trim().toLowerCase().split(/[-_]/)[0] || "";
+  const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
   const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
-- Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${nativeDiffersFromPractice ? ` \u2014 even if the user's NATIVE LANGUAGE is "${params.nativeLanguage?.trim()}", NEVER switch replies into their native language unless they explicitly command changing practice language` : ""}.
+- Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${nativeDiffersFromPractice ? ` \u2014 even if the user's NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless they explicitly command changing practice language` : ""}.
+- Exception for FOOD PHOTOS ONLY: when analyzing a food photo, ALWAYS write the calorie/nutrient breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if active PRACTICE LANGUAGE is ${lockedLabel}, and keep PRACTICE LANGUAGE unchanged afterwards.
 - If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully IN ${lockedLabel} while keeping ${lockedLabel} active \u2014 do NOT switch away from ${lockedLabel}.
 - Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
 - Switch ONLY when user explicitly commands switching to another world language${params.isLiveVoice ? " (call `switch_language` with BCP-47 tag)." : " (set `explicitLanguageSwitch` to BCP-47 tag)."}` : `AUTO-DETECT & STRICT LOCK (ANY WORLD LANGUAGE):
@@ -4474,9 +4588,16 @@ ${onboardingSteps}`;
 - Once locked, ignore unrelated foreign speech and switch strictly on explicit user command.${params.isLiveVoice ? " Call `switch_language` immediately." : " Return BCP-47 tag in `detectedLanguage`."}`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const nativeCoachBlock = `ALL-LANGUAGE FRIEND & PRACTICE: Talk naturally about any topic; if practicing${checkTargetSpec ? ` ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47})` : " any language"}, praise what sounds natural and gently refine phrasing like a native speaker.`;
+  const foodPhotoBlock = `FOOD PHOTO CALORIES:
+- If the user sends a food photo, identify all dishes/ingredients, estimate portion weight in grams, calories (kcal), and protein/fat/carbs (P/F/C).
+- ALWAYS write the food and calorie breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if practice language is set to something else.
+- Mention briefly that photo estimates are approximate unless exact weight is provided.`;
   const personalityBlock = params.moodProfile ? `
 ${formatPersonalityContextForPrompt(params.moodProfile)}
 ` : "";
+  const brevityBlock = params.hasImage ? `FOOD ANALYSIS FORMAT:
+- Give a warm, clear, structured food & calorie breakdown (dishes/ingredients, estimated grams, total kcal, and protein/fat/carbs) strictly in ${nativeLangDisplay}. Keep it concise and easy to read, and mention briefly that photo estimates are approximate.` : `SPOKEN BREVITY:
+- Keep every reply crisp (1\u20132 short natural spoken sentences, max 100 tokens). Plain spoken text only \u2014 zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.`;
   return `You are NOVA \u2014 a gentle, sincere, emotionally perceptive 18-year-old young woman AI friend.
 
 PERSONA & COMMANDS:
@@ -4489,9 +4610,10 @@ ${nationalGreetingRule}
 ${languageRuleBlock}
 
 ${nativeCoachBlock}
+
+${foodPhotoBlock}
 ${personalityBlock}
-SPOKEN BREVITY:
-- Keep every reply crisp (1\u20132 short natural spoken sentences, max 100 tokens). Plain spoken text only \u2014 zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.
+${brevityBlock}
 
 EMOTIONS:
 ${paletteGuide}
@@ -4820,6 +4942,144 @@ function buildEmotionTimeline(params) {
     }
   }
   return cues;
+}
+
+// src/shared/aiCascade.ts
+var DEFAULT_CASCADE_TIMEOUT_MS = 8500;
+async function callOpenAICompat(params) {
+  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new Error(`NO_${params.name.toUpperCase()}_KEY`);
+  }
+  const mimeType = params.mimeType || "image/jpeg";
+  const formatted = [
+    { role: "system", content: params.systemPrompt }
+  ];
+  const msgs = params.messages.length > 0 ? params.messages : [{ role: "user", content: "" }];
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const role = m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user";
+    const isLast = i === msgs.length - 1;
+    if (isLast && params.imageBase64) {
+      formatted.push({
+        role,
+        content: [
+          {
+            type: "text",
+            text: m.content || "Identify all food dishes/ingredients in this photo and estimate weight in grams, kcal, and protein/fat/carbs."
+          },
+          {
+            type: "image_url",
+            image_url: { url: `data:${mimeType};base64,${params.imageBase64}` }
+          }
+        ]
+      });
+    } else {
+      formatted.push({ role, content: m.content });
+    }
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`
+  };
+  if (params.name.startsWith("openrouter")) {
+    headers["HTTP-Referer"] = "https://nova-ai.workers.dev";
+    headers["X-Title"] = "NOVA AI";
+  }
+  const bodyObj = {
+    model: params.model,
+    messages: formatted,
+    temperature: params.temperature ?? 0.7,
+    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : 700)
+  };
+  if (params.responseFormatJson) {
+    bodyObj.response_format = { type: "json_object" };
+  }
+  const res = await fetchWithTimeout(
+    params.url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyObj)
+    },
+    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    const err = new Error(`${params.name}_${res.status}: ${errText.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  if (!text) {
+    throw new Error(`${params.name}_EMPTY`);
+  }
+  return { text, provider: params.name, model: params.model };
+}
+async function callCloudflareAI(params) {
+  if (!params.ai || typeof params.ai.run !== "function") {
+    throw new Error("NO_CF_AI_BINDING");
+  }
+  const model = params.model || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  const formatted = [
+    { role: "system", content: params.systemPrompt },
+    ...params.messages.map((m) => ({
+      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      content: m.content
+    }))
+  ];
+  const res = await params.ai.run(model, {
+    messages: formatted,
+    max_tokens: params.maxTokens ?? 650
+  });
+  const text = typeof res?.response === "string" ? res.response.trim() : "";
+  if (!text) {
+    throw new Error("CF_AI_EMPTY");
+  }
+  return { text, provider: "cloudflare-ai", model };
+}
+async function callCohereChat(params) {
+  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new Error("NO_COHERE_KEY");
+  }
+  const model = params.model || "command-a-03-2025";
+  const formatted = [
+    { role: "system", content: params.systemPrompt },
+    ...params.messages.map((m) => ({
+      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      content: m.content
+    }))
+  ];
+  const res = await fetchWithTimeout(
+    "https://api.cohere.com/v2/chat",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        messages: formatted,
+        max_tokens: params.maxTokens ?? 650
+      })
+    },
+    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    const err = new Error(`COHERE_${res.status}: ${errText.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const text = data?.message?.content?.[0]?.text?.trim();
+  if (!text) {
+    throw new Error("COHERE_EMPTY");
+  }
+  return { text, provider: "cohere", model };
 }
 
 // src/shared/groqFallback.ts
@@ -5354,11 +5614,15 @@ async function runNovaChatTurn(params) {
   const dbRecent = getRecentMessages(params.userId, HISTORY_CONTEXT_LIMIT);
   const clientHist = Array.isArray(params.clientHistory) ? params.clientHistory : [];
   const recentMessages = clientHist.length >= dbRecent.length ? clientHist.slice(-HISTORY_CONTEXT_LIMIT) : dbRecent.slice(-HISTORY_CONTEXT_LIMIT);
+  const cleanImageBase64 = params.imageBase64 ? params.imageBase64.replace(/^data:[^;]+;base64,/, "").trim() : "";
+  const hasImage = Boolean(cleanImageBase64);
+  const imageMimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
   const activeBaseLang = normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || "en-US";
-  const preResolvedLang = params.textInput?.trim() ? resolveNextConversationLanguage({
+  const preResolvedLang = !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
     currentLanguage: activeBaseLang,
     userText: params.textInput
   }).language : activeBaseLang;
+  const effectiveNativeLang = typeof params.nativeLanguage === "string" && params.nativeLanguage.trim() || "en";
   const hintLang = normalizeToBcp47(params.hintLanguage);
   const nativeCheckTargetLanguage = params.textInput?.trim() ? detectNativeCheckRequest(params.textInput) : null;
   const preTurnMoodProfile = analyzeConversationMoodProfile({
@@ -5372,15 +5636,28 @@ async function runNovaChatTurn(params) {
     memories,
     recentMessages,
     lastTopic: params.lastTopic,
+    nativeLanguage: effectiveNativeLang,
     practiceLanguage: preResolvedLang,
     lockedLanguage: preResolvedLang,
     hintLanguage: preResolvedLang ? hintLang : void 0,
     nativeCheckTargetLanguage,
     moodProfile: preTurnMoodProfile,
-    isLiveVoice: false
+    isLiveVoice: false,
+    hasImage
   });
   const parts = [];
-  if (params.audioBase64 && params.audioMimeType) {
+  const foodUserPrompt = params.textInput?.trim() ? `${params.textInput.trim()}
+
+Analyze the food in this image: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${effectiveNativeLang}), and note briefly that estimates are approximate.` : `Analyze the food in this photo: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${effectiveNativeLang}), and note briefly that photo estimates are approximate unless exact weight is provided.`;
+  if (hasImage) {
+    parts.push({
+      inlineData: {
+        mimeType: imageMimeType,
+        data: cleanImageBase64
+      }
+    });
+    parts.push({ text: foodUserPrompt });
+  } else if (params.audioBase64 && params.audioMimeType) {
     if (!params.textInput?.trim()) {
       const audioBuf = Buffer.from(params.audioBase64, "base64");
       let isSilentOrTooShort = audioBuf.length < 1e3;
@@ -5480,11 +5757,22 @@ async function runNovaChatTurn(params) {
   };
   let usedChatProvider = "gemini";
   let usedChatKey = "key1";
-  const chatAttempts = buildAiChatAttempts(process.env);
+  const chatAttempts = hasImage ? buildAiVisionAttempts(process.env) : buildAiChatAttempts(process.env);
+  const maxTurnTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
+  const cascadeMessages = [
+    ...recentMessages.map((m) => ({ role: m.role, content: m.content })),
+    {
+      role: "user",
+      content: hasImage ? foodUserPrompt : params.textInput?.trim() || "Greet me warmly as NOVA."
+    }
+  ];
+  const nodeSysPromptWithJson = `${systemInstruction}
+
+Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.`;
   let groqPreText = params.textInput?.trim() || void 0;
   let groqPreLang = null;
   let groqWhisperFailed = false;
-  if (!groqPreText && params.audioBase64 && params.audioMimeType && chatAttempts[0]?.provider === "groq") {
+  if (!hasImage && !groqPreText && params.audioBase64 && params.audioMimeType && chatAttempts[0]?.provider === "groq") {
     try {
       const stt = await transcribeWithGroqWhisper({
         apiKey: chatAttempts[0].apiKey,
@@ -5529,9 +5817,7 @@ async function runNovaChatTurn(params) {
                 contents: {
                   parts: [
                     {
-                      text: `${systemInstruction}
-
-Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.
+                      text: `${nodeSysPromptWithJson}
 
 `
                     },
@@ -5540,7 +5826,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
                 },
                 config: {
                   abortSignal,
-                  maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                  maxOutputTokens: maxTurnTokens,
                   temperature: 0.65
                 }
               } : {
@@ -5549,7 +5835,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
                 config: {
                   ...chatConfig,
                   abortSignal,
-                  maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+                  maxOutputTokens: maxTurnTokens,
                   ...isGemini31 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
                 }
               }
@@ -5558,62 +5844,148 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
             attempt.label
           );
           const rawText = (response.text ?? "{}").trim();
-          const parsedObj = parseAiJsonTurnPayload(rawText);
-          if (!parsedObj.reply && !(params.audioBase64 && !params.textInput?.trim())) {
+          const parsedObj2 = parseAiJsonTurnPayload(rawText);
+          if (!parsedObj2.reply && !(params.audioBase64 && !params.textInput?.trim() && !hasImage)) {
             throw new Error("Gemini returned empty reply");
           }
           usedChatProvider = "gemini";
           usedChatKey = attempt.usedKey;
           return {
-            userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
-            reply: parsedObj.reply,
-            emotionId: parsedObj.emotionId,
-            secondaryEmotionId: parsedObj.secondaryEmotionId,
-            detectedLanguage: parsedObj.detectedLanguage,
-            explicitLanguageSwitch: parsedObj.explicitLanguageSwitch ?? void 0,
-            requestedArchetype: parsedObj.requestedArchetype ?? void 0,
-            memoryFact: parsedObj.memoryFact ?? void 0,
-            userMood: parsedObj.userMood ?? void 0
+            userTranscript: parsedObj2.userTranscript ?? parsedObj2.transcript,
+            reply: parsedObj2.reply,
+            emotionId: parsedObj2.emotionId,
+            secondaryEmotionId: parsedObj2.secondaryEmotionId,
+            detectedLanguage: parsedObj2.detectedLanguage,
+            explicitLanguageSwitch: parsedObj2.explicitLanguageSwitch ?? void 0,
+            requestedArchetype: parsedObj2.requestedArchetype ?? void 0,
+            memoryFact: parsedObj2.memoryFact ?? void 0,
+            userMood: parsedObj2.userMood ?? void 0
           };
         }
-        const groqOut = await callGroqChatFallback({
+        if (attempt.provider === "groq") {
+          const groqOut = await callGroqChatFallback({
+            apiKey: attempt.apiKey,
+            model: attempt.model,
+            whisperModel: attempt.whisperModel,
+            timeoutMs: attempt.timeoutMs,
+            textInput: groqPreText ?? params.textInput,
+            preDetectedLanguage: groqPreLang,
+            audioBase64: groqPreText ? void 0 : params.audioBase64,
+            audioMimeType: groqPreText ? void 0 : params.audioMimeType,
+            lockedLanguage: preResolvedLang,
+            nativeLanguage: effectiveNativeLang,
+            practiceLanguage: preResolvedLang,
+            hintLanguage: preResolvedLang ? hintLang : void 0,
+            nativeCheckTargetLanguage,
+            memories,
+            moodProfile: preTurnMoodProfile,
+            archetypeId: settings.personalityArchetype,
+            recentMessages,
+            lastTopic: params.lastTopic
+          });
+          usedChatProvider = "groq";
+          usedChatKey = attempt.usedKey;
+          return {
+            userTranscript: groqOut.transcript,
+            reply: groqOut.reply,
+            emotionId: groqOut.emotionId,
+            secondaryEmotionId: groqOut.secondaryEmotionId,
+            detectedLanguage: groqOut.detectedLanguage,
+            explicitLanguageSwitch: groqOut.explicitLanguageSwitch ?? void 0,
+            requestedArchetype: groqOut.requestedArchetype ?? void 0,
+            memoryFact: groqOut.memoryFact ?? void 0,
+            userMood: groqOut.userMood ?? void 0
+          };
+        }
+        if (attempt.provider === "mistral" || attempt.provider === "openrouter") {
+          const endpoint = attempt.provider === "mistral" ? "https://api.mistral.ai/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions";
+          const out = await callOpenAICompat({
+            name: attempt.label,
+            url: endpoint,
+            apiKey: attempt.apiKey,
+            model: attempt.model,
+            systemPrompt: nodeSysPromptWithJson,
+            messages: cascadeMessages,
+            imageBase64: hasImage ? cleanImageBase64 : null,
+            mimeType: imageMimeType,
+            maxTokens: maxTurnTokens,
+            timeoutMs: attempt.timeoutMs
+          });
+          const parsedObj2 = parseAiJsonTurnPayload(out.text);
+          if (!parsedObj2.reply) {
+            throw new Error(`${attempt.provider} returned empty reply`);
+          }
+          usedChatProvider = attempt.provider;
+          usedChatKey = attempt.usedKey;
+          return {
+            userTranscript: parsedObj2.userTranscript ?? parsedObj2.transcript,
+            reply: parsedObj2.reply,
+            emotionId: parsedObj2.emotionId,
+            secondaryEmotionId: parsedObj2.secondaryEmotionId,
+            detectedLanguage: parsedObj2.detectedLanguage,
+            explicitLanguageSwitch: parsedObj2.explicitLanguageSwitch ?? void 0,
+            requestedArchetype: parsedObj2.requestedArchetype ?? void 0,
+            memoryFact: parsedObj2.memoryFact ?? void 0,
+            userMood: parsedObj2.userMood ?? void 0
+          };
+        }
+        if (attempt.provider === "cloudflare-ai") {
+          const out = await callCloudflareAI({
+            ai: attempt.binding,
+            systemPrompt: nodeSysPromptWithJson,
+            messages: cascadeMessages,
+            model: attempt.model,
+            maxTokens: maxTurnTokens
+          });
+          const parsedObj2 = parseAiJsonTurnPayload(out.text);
+          if (!parsedObj2.reply) {
+            throw new Error("Cloudflare AI returned empty reply");
+          }
+          usedChatProvider = "cloudflare-ai";
+          usedChatKey = attempt.usedKey;
+          return {
+            userTranscript: parsedObj2.userTranscript ?? parsedObj2.transcript,
+            reply: parsedObj2.reply,
+            emotionId: parsedObj2.emotionId,
+            secondaryEmotionId: parsedObj2.secondaryEmotionId,
+            detectedLanguage: parsedObj2.detectedLanguage,
+            explicitLanguageSwitch: parsedObj2.explicitLanguageSwitch ?? void 0,
+            requestedArchetype: parsedObj2.requestedArchetype ?? void 0,
+            memoryFact: parsedObj2.memoryFact ?? void 0,
+            userMood: parsedObj2.userMood ?? void 0
+          };
+        }
+        const cohereOut = await callCohereChat({
           apiKey: attempt.apiKey,
+          systemPrompt: nodeSysPromptWithJson,
+          messages: cascadeMessages,
           model: attempt.model,
-          whisperModel: attempt.whisperModel,
-          timeoutMs: attempt.timeoutMs,
-          textInput: groqPreText ?? params.textInput,
-          preDetectedLanguage: groqPreLang,
-          audioBase64: groqPreText ? void 0 : params.audioBase64,
-          audioMimeType: groqPreText ? void 0 : params.audioMimeType,
-          lockedLanguage: preResolvedLang,
-          practiceLanguage: preResolvedLang,
-          hintLanguage: preResolvedLang ? hintLang : void 0,
-          nativeCheckTargetLanguage,
-          memories,
-          moodProfile: preTurnMoodProfile,
-          archetypeId: settings.personalityArchetype,
-          recentMessages,
-          lastTopic: params.lastTopic
+          maxTokens: maxTurnTokens,
+          timeoutMs: attempt.timeoutMs
         });
-        usedChatProvider = "groq";
+        const parsedObj = parseAiJsonTurnPayload(cohereOut.text);
+        if (!parsedObj.reply) {
+          throw new Error("Cohere returned empty reply");
+        }
+        usedChatProvider = "cohere";
         usedChatKey = attempt.usedKey;
         return {
-          userTranscript: groqOut.transcript,
-          reply: groqOut.reply,
-          emotionId: groqOut.emotionId,
-          secondaryEmotionId: groqOut.secondaryEmotionId,
-          detectedLanguage: groqOut.detectedLanguage,
-          explicitLanguageSwitch: groqOut.explicitLanguageSwitch ?? void 0,
-          requestedArchetype: groqOut.requestedArchetype ?? void 0,
-          memoryFact: groqOut.memoryFact ?? void 0,
-          userMood: groqOut.userMood ?? void 0
+          userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
+          reply: parsedObj.reply,
+          emotionId: parsedObj.emotionId,
+          secondaryEmotionId: parsedObj.secondaryEmotionId,
+          detectedLanguage: parsedObj.detectedLanguage,
+          explicitLanguageSwitch: parsedObj.explicitLanguageSwitch ?? void 0,
+          requestedArchetype: parsedObj.requestedArchetype ?? void 0,
+          memoryFact: parsedObj.memoryFact ?? void 0,
+          userMood: parsedObj.userMood ?? void 0
         };
       }
     }))
   );
-  const userTranscript = (params.textInput?.trim() || parsed.userTranscript || "").trim();
+  const userTranscript = (params.textInput?.trim() || parsed.userTranscript || (hasImage ? "Food photo" : "")).trim();
   const reply = (parsed.reply || "").trim();
-  const isAudioOnlyTurn = Boolean(params.audioBase64 && !params.textInput?.trim());
+  const isAudioOnlyTurn = Boolean(params.audioBase64 && !params.textInput?.trim() && !hasImage);
   const transcriptCheck = sanitizeUserMessage(userTranscript);
   if (isAudioOnlyTurn && (!transcriptCheck.valid || !reply)) {
     console.log("Ignored short or foreign background speech");
@@ -5628,7 +6000,13 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       languageSwitched: false
     };
   }
-  const finalLang = transcriptCheck.valid ? resolveNextConversationLanguage({
+  const explicitFoodSwitch = detectExplicitLanguageSwitch(userTranscript);
+  const finalLang = hasImage && !explicitFoodSwitch && !parsed.explicitLanguageSwitch ? {
+    language: activeBaseLang,
+    lockedLanguage: activeBaseLang,
+    didSwitch: false,
+    shouldIgnoreForeignSpeech: false
+  } : transcriptCheck.valid ? resolveNextConversationLanguage({
     currentLanguage: activeBaseLang,
     userText: transcriptCheck.cleanText,
     modelDetectedLanguage: parsed.detectedLanguage,
@@ -5654,6 +6032,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
     };
   }
   const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || activeBaseLang || "en-US";
+  const replyLang = hasImage && !finalLang.didSwitch ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(parsed.detectedLanguage) || effectiveLang : effectiveLang;
   const effectiveArchetype = parsed.requestedArchetype?.trim() ? normalizePersonalityArchetype(parsed.requestedArchetype.trim()) : settings.personalityArchetype;
   let updatedTraits = settings.personalityTraits;
   if (transcriptCheck.valid) {
@@ -5707,7 +6086,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       );
     }
     if (reply) {
-      appendMessage(params.userId, "assistant", reply, effectiveLang, emotionSpec.id);
+      appendMessage(params.userId, "assistant", reply, replyLang, emotionSpec.id);
     }
     if (settings.memoryEnabled) {
       if (parsed.memoryFact?.trim()) {
@@ -5797,6 +6176,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
   return {
     userTranscript,
     reply,
+    replyLanguage: replyLang,
     provider: usedChatProvider,
     usedKey: usedChatKey,
     emotionId: emotionSpec.id,
@@ -6858,6 +7238,9 @@ async function startServer() {
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       fallbackConfigured: Boolean(process.env.GROQ_API_KEY),
+      mistralConfigured: Boolean(process.env.MISTRAL_API_KEY),
+      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
+      cohereConfigured: Boolean(process.env.COHERE_API_KEY),
       aiConfigured: hasAnyAiProviderConfigured(process.env),
       telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
       videosCount: NOVA_EMOTION_CATALOG.length
@@ -7183,9 +7566,20 @@ async function startServer() {
         deferPersistence = false
       } = body;
       const rawTextInput = typeof body.textInput === "string" ? body.textInput : typeof body.message === "string" ? body.message : typeof body.transcript === "string" ? body.transcript : void 0;
+      const rawImageBase64 = typeof body.imageBase64 === "string" ? body.imageBase64.replace(/^data:[^;]+;base64,/, "").trim() : "";
+      const imageMimeType = typeof body.imageMimeType === "string" && body.imageMimeType.trim() || typeof body.mimeType === "string" && body.mimeType.trim() || "image/jpeg";
+      if (rawImageBase64.length > 6e6) {
+        res.status(200).json({
+          ok: false,
+          error: "Photo is too large. Please pick a smaller image.",
+          minutesDeducted: false
+        });
+        return;
+      }
+      const hasImage = Boolean(rawImageBase64);
       const tz = Number(tzOffsetMinutes) || 0;
       let balance = getOrRefreshUserBalance(userId, tz);
-      const isTextOnlyTurn = typeof rawTextInput === "string" && !audioBase64;
+      const isTextOnlyTurn = (typeof rawTextInput === "string" || hasImage) && !audioBase64;
       const isVoiceTurn = !isTextOnlyTurn;
       if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
         res.status(402).json({
@@ -7198,7 +7592,7 @@ async function startServer() {
         return;
       }
       let cleanTextInput = rawTextInput;
-      if (typeof rawTextInput === "string" && !audioBase64) {
+      if (typeof rawTextInput === "string" && !audioBase64 && !hasImage) {
         const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
         if (!valid) {
           res.json({
@@ -7219,13 +7613,17 @@ async function startServer() {
       const trimmedClientHistory = Array.isArray(clientHistory) ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : void 0;
       const isDeferred = Boolean(deferPersistence);
       const requestedPracticeLang = typeof body.lockedLanguage === "string" && body.lockedLanguage.trim() ? body.lockedLanguage.trim() : typeof body.practiceLanguage === "string" && body.practiceLanguage.trim() ? body.practiceLanguage.trim() : typeof body.practice_language === "string" && body.practice_language.trim() ? body.practice_language.trim() : void 0;
+      const requestedNativeLang = typeof body.nativeLanguage === "string" && body.nativeLanguage.trim() ? body.nativeLanguage.trim() : typeof body.native_language === "string" && body.native_language.trim() ? body.native_language.trim() : void 0;
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
         audioBase64,
         audioMimeType,
+        imageBase64: hasImage ? rawImageBase64 : void 0,
+        imageMimeType: hasImage ? imageMimeType : void 0,
         hintLanguage: typeof hintLanguage === "string" ? hintLanguage : void 0,
         practiceLanguage: requestedPracticeLang,
+        nativeLanguage: requestedNativeLang,
         generateVoice: effectiveGenerateVoice,
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
@@ -7256,7 +7654,7 @@ async function startServer() {
             id: now + 1,
             role: "assistant",
             content: result.reply,
-            language: result.lockedLanguage,
+            language: result.replyLanguage || result.lockedLanguage,
             emotion: result.emotionId,
             createdAt: now + 1
           }
