@@ -21,20 +21,22 @@ export const GROQ_CHAT_MODELS = [
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 6000;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 6000;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 6000;
+export const GROQ_FAST_TIMEOUT_MS = 2800;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 3200;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 3000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
 export const HISTORY_CONTEXT_LIMIT = 8;
 export const AI_MAX_OUTPUT_TOKENS = 100;
+export const CLOUDFLARE_AI_MAX_TOKENS = 220;
 export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
 export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
-export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen3.8-27b';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
-export const CASCADE_PROVIDER_TIMEOUT_MS = 8500;
+export const CASCADE_PROVIDER_TIMEOUT_MS = 3200;
+export const CASCADE_VISION_TIMEOUT_MS = 6500;
 
 export interface CloudflareAiBinding {
   run: (
@@ -403,7 +405,7 @@ export function buildAiVisionAttempts(
         label: labels[idx] ?? 'gemini_fallback',
         apiKey: geminiKey,
         model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+        timeoutMs: CASCADE_VISION_TIMEOUT_MS,
       });
       idx += 1;
     }
@@ -417,7 +419,7 @@ export function buildAiVisionAttempts(
       label: 'mistral_vision',
       apiKey: mistralKey,
       model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS,
     });
   }
 
@@ -429,7 +431,7 @@ export function buildAiVisionAttempts(
       label: 'openrouter_vision',
       apiKey: openRouterKey,
       model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS,
     });
   }
 
@@ -759,12 +761,19 @@ export interface NormalizedAiTurnJson {
   userMood?: string | null;
 }
 
+export function stripReasoningTags(rawText: string): string {
+  return String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
+
 /**
  * Parses model output reliably into unified `{ transcript, reply, ... }` JSON
  * even when upstream wraps JSON in markdown fences or extra prose.
  */
 export function parseAiJsonTurnPayload(rawText: string): NormalizedAiTurnJson {
-  const trimmed = String(rawText || '')
+  const trimmed = stripReasoningTags(rawText)
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();

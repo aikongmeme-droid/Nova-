@@ -815,3 +815,20 @@ export function formatPersonalityContextForPrompt(
 - Relational Strategy: ${profile.empathyStrategy}
 - Priority Editorial Emotions matching this personality & mood (pick exact fit from the 72-emotion palette): ${profile.recommendedEmotions.join(', ')}`;
 }
+
+export function formatCompactPersonalityForPrompt(
+  profile: ConversationalStyleProfile
+): string {
+  const archetype = getPersonalityArchetypeSpec(profile.archetypeId);
+  const shiftNote =
+    profile.trajectory === 'declining'
+      ? 'Mood dipped — soften immediately and comfort gently.'
+      : profile.trajectory === 'improving'
+        ? 'Mood brightening — match warm relief.'
+        : profile.trajectory === 'volatile'
+          ? 'Mixed mood — stay calm and grounded.'
+          : '';
+  return `STYLE (${archetype.label}): user mood=${profile.mood}; ${profile.pacingGuidance}${
+    shiftNote ? ` ${shiftNote}` : ''
+  }`;
+}

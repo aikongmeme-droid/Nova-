@@ -61,6 +61,7 @@ import {
 } from './db';
 import {
   AI_MAX_OUTPUT_TOKENS,
+  CLOUDFLARE_AI_MAX_TOKENS,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
@@ -256,7 +257,7 @@ export async function runNovaChatTurn(params: {
     traits: settings.personalityTraits,
   });
 
-  const systemInstruction = buildNovaSystemInstruction({
+  const baseInstructionParams = {
     memories,
     recentMessages,
     lastTopic: params.lastTopic,
@@ -268,6 +269,11 @@ export async function runNovaChatTurn(params: {
     moodProfile: preTurnMoodProfile,
     isLiveVoice: false,
     hasImage,
+  };
+  const systemInstruction = buildNovaSystemInstruction(baseInstructionParams);
+  const cascadeSystemInstruction = buildNovaSystemInstruction({
+    ...baseInstructionParams,
+    omitHistoryBlock: true,
   });
 
   const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
@@ -425,7 +431,7 @@ export async function runNovaChatTurn(params: {
         : params.textInput?.trim() || 'Greet me warmly as NOVA.',
     },
   ];
-  const nodeSysPromptWithJson = `${systemInstruction}\n\nRespond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.`;
+  const nodeSysPromptWithJson = `${cascadeSystemInstruction}\n\nRespond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.`;
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
   let groqPreLang: string | null = null;
@@ -443,7 +449,7 @@ export async function runNovaChatTurn(params: {
         whisperModel: chatAttempts[0].whisperModel,
         audioBase64: params.audioBase64,
         audioMimeType: params.audioMimeType,
-        timeoutMs: 4500,
+        timeoutMs: 3500,
       });
       if (!stt.text || stt.text.length < 2) {
         return {
@@ -618,7 +624,8 @@ export async function runNovaChatTurn(params: {
             systemPrompt: nodeSysPromptWithJson,
             messages: cascadeMessages,
             model: attempt.model,
-            maxTokens: maxTurnTokens,
+            maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+            timeoutMs: attempt.timeoutMs,
           });
           const parsedObj = parseAiJsonTurnPayload(out.text);
           if (!parsedObj.reply) {

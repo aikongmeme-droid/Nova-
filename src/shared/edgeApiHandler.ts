@@ -55,6 +55,7 @@ import {
 } from './telegramStars';
 import {
   AI_MAX_OUTPUT_TOKENS,
+  CLOUDFLARE_AI_MAX_TOKENS,
   type CloudflareAiBinding,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
@@ -2331,7 +2332,11 @@ async function callAiChatWithFallbackEdge(params: {
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || 'image/jpeg').trim() || 'image/jpeg';
 
-  const sysPrompt = `${buildNovaSystemInstruction({
+  const jsonFooter = `
+
+Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+
+  const baseInstructionParams = {
     memories: memoriesList,
     recentMessages: recentList,
     firstName: params.firstName,
@@ -2344,9 +2349,13 @@ async function callAiChatWithFallbackEdge(params: {
     moodProfile: params.moodProfile,
     isLiveVoice: false,
     hasImage,
-  })}
+  };
 
-Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+  const sysPrompt = `${buildNovaSystemInstruction(baseInstructionParams)}${jsonFooter}`;
+  const cascadeSysPrompt = `${buildNovaSystemInstruction({
+    ...baseInstructionParams,
+    omitHistoryBlock: true,
+  })}${jsonFooter}`;
 
   const parts: Array<Record<string, unknown>> = [];
   const foodUserPrompt = params.textInput?.trim()
@@ -2414,7 +2423,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         whisperModel: attempts[0].whisperModel,
         audioBase64: params.audioBase64,
         audioMimeType: params.audioMimeType,
-        timeoutMs: 4500,
+        timeoutMs: 3500,
       });
       if (!stt.text || stt.text.length < 2) {
         return {
@@ -2509,7 +2518,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           url: 'https://api.mistral.ai/v1/chat/completions',
           apiKey: attempt.apiKey,
           model: attempt.model,
-          systemPrompt: sysPrompt,
+          systemPrompt: cascadeSysPrompt,
           messages: cascadeMessages,
           imageBase64: hasImage ? cleanImageBase64 : null,
           mimeType: imageMimeType,
@@ -2530,10 +2539,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       if (attempt.provider === 'cloudflare-ai') {
         const res = await callCloudflareAI({
           ai: attempt.binding,
-          systemPrompt: sysPrompt,
+          systemPrompt: cascadeSysPrompt,
           messages: cascadeMessages,
           model: attempt.model,
-          maxTokens: maxCascadeTokens,
+          maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+          timeoutMs: attempt.timeoutMs,
         });
         return {
           output: buildStructuredCascadeTurnOutput(
@@ -2552,7 +2562,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           url: 'https://openrouter.ai/api/v1/chat/completions',
           apiKey: attempt.apiKey,
           model: attempt.model,
-          systemPrompt: sysPrompt,
+          systemPrompt: cascadeSysPrompt,
           messages: cascadeMessages,
           imageBase64: hasImage ? cleanImageBase64 : null,
           mimeType: imageMimeType,
@@ -2572,7 +2582,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
 
       const res = await callCohereChat({
         apiKey: attempt.apiKey,
-        systemPrompt: sysPrompt,
+        systemPrompt: cascadeSysPrompt,
         messages: cascadeMessages,
         model: attempt.model,
         maxTokens: maxCascadeTokens,

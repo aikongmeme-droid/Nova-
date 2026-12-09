@@ -825,6 +825,44 @@ export function formatEmotionPaletteForPrompt(): string {
   return lines.join('\n');
 }
 
+const COMPACT_CORE_EMOTION_IDS = [
+  'warmwelcome',
+  'warmsmile0',
+  'activelistening',
+  'readingthoughtfully',
+  'adjustingglasses',
+  'understandingealization',
+  'genuinehappiness',
+  'happy0',
+  'naturallaughter',
+  'friendlysurprise0',
+  'deepempathy',
+  'compassionateexpression',
+  'gentleconcern',
+  'genuinecuriosity',
+  'friendlysmile',
+  'deepaffection',
+  'playfulsmile',
+  'reassuringconfidence',
+  'relaxedcomfort',
+  'gratefulwarmth',
+] as const;
+
+export function formatCompactEmotionPaletteForPrompt(priorityIds?: string[]): string {
+  const merged = new Set<string>();
+  if (Array.isArray(priorityIds)) {
+    for (const id of priorityIds) {
+      if (typeof id === 'string' && id.trim()) {
+        merged.add(getEmotionSpec(id).id);
+      }
+    }
+  }
+  for (const id of COMPACT_CORE_EMOTION_IDS) {
+    merged.add(id);
+  }
+  return Array.from(merged).join(', ');
+}
+
 export function inferEmotionFromText(
   text: string,
   role: 'user' | 'assistant' = 'assistant'

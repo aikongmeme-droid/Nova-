@@ -28,20 +28,22 @@ var GROQ_CHAT_MODELS = [
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 6e3;
-var PRIMARY_GEMINI_TIMEOUT_MS = 6e3;
-var FALLBACK_GEMINI_TIMEOUT_MS = 6e3;
+var GROQ_FAST_TIMEOUT_MS = 2800;
+var PRIMARY_GEMINI_TIMEOUT_MS = 3200;
+var FALLBACK_GEMINI_TIMEOUT_MS = 3e3;
 var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
 var HISTORY_CONTEXT_LIMIT = 8;
 var AI_MAX_OUTPUT_TOKENS = 100;
+var CLOUDFLARE_AI_MAX_TOKENS = 220;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
 var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
-var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/qwen/qwen3.8-27b";
 var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
 var DEFAULT_COHERE_MODEL = "command-a-03-2025";
-var CASCADE_PROVIDER_TIMEOUT_MS = 8500;
+var CASCADE_PROVIDER_TIMEOUT_MS = 3200;
+var CASCADE_VISION_TIMEOUT_MS = 6500;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -222,7 +224,7 @@ function buildAiVisionAttempts(env) {
         label: labels[idx] ?? "gemini_fallback",
         apiKey: geminiKey,
         model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+        timeoutMs: CASCADE_VISION_TIMEOUT_MS
       });
       idx += 1;
     }
@@ -235,7 +237,7 @@ function buildAiVisionAttempts(env) {
       label: "mistral_vision",
       apiKey: mistralKey,
       model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS
     });
   }
   const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
@@ -246,7 +248,7 @@ function buildAiVisionAttempts(env) {
       label: "openrouter_vision",
       apiKey: openRouterKey,
       model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS
     });
   }
   return attempts;
@@ -390,8 +392,11 @@ function formatFriendlyAiError(err) {
   }
   return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
 }
+function stripReasoningTags(rawText) {
+  return String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/gi, "").trim();
+}
 function parseAiJsonTurnPayload(rawText) {
-  const trimmed = String(rawText || "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const trimmed = stripReasoningTags(rawText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   if (!trimmed) {
     return { reply: "" };
   }
@@ -2898,19 +2903,41 @@ function getEmotionSpec(idOrCategory) {
   }
   return EMOTION_MAP.get("friendlysmile");
 }
-function formatEmotionPaletteForPrompt() {
-  const byCategory = /* @__PURE__ */ new Map();
-  for (const spec of NOVA_EMOTION_CATALOG) {
-    const arr = byCategory.get(spec.category) ?? [];
-    arr.push(spec);
-    byCategory.set(spec.category, arr);
+var COMPACT_CORE_EMOTION_IDS = [
+  "warmwelcome",
+  "warmsmile0",
+  "activelistening",
+  "readingthoughtfully",
+  "adjustingglasses",
+  "understandingealization",
+  "genuinehappiness",
+  "happy0",
+  "naturallaughter",
+  "friendlysurprise0",
+  "deepempathy",
+  "compassionateexpression",
+  "gentleconcern",
+  "genuinecuriosity",
+  "friendlysmile",
+  "deepaffection",
+  "playfulsmile",
+  "reassuringconfidence",
+  "relaxedcomfort",
+  "gratefulwarmth"
+];
+function formatCompactEmotionPaletteForPrompt(priorityIds) {
+  const merged = /* @__PURE__ */ new Set();
+  if (Array.isArray(priorityIds)) {
+    for (const id of priorityIds) {
+      if (typeof id === "string" && id.trim()) {
+        merged.add(getEmotionSpec(id).id);
+      }
+    }
   }
-  const lines = [];
-  for (const [category, specs] of byCategory.entries()) {
-    const entries = specs.map((s) => `${s.id} (${s.label})`).join(", ");
-    lines.push(`- ${category}: ${entries}`);
+  for (const id of COMPACT_CORE_EMOTION_IDS) {
+    merged.add(id);
   }
-  return lines.join("\n");
+  return Array.from(merged).join(", ");
 }
 function inferEmotionFromText(text, role = "assistant") {
   const lower = text.toLowerCase();
@@ -3607,19 +3634,10 @@ function selectPersonalityAwareEmotion(params) {
   }
   return getEmotionSpec(archetype.idleEmotion).id;
 }
-function formatPersonalityContextForPrompt(profile) {
+function formatCompactPersonalityForPrompt(profile) {
   const archetype = getPersonalityArchetypeSpec(profile.archetypeId);
-  const trajectoryNote = profile.trajectory === "declining" ? "EMOTIONAL SHIFT ALERT: User mood dipped compared to earlier messages \u2014 gently soften immediately, check in with care, and prioritize emotional safety over chatter." : profile.trajectory === "improving" ? "EMOTIONAL SHIFT: User mood is brightening compared to earlier messages \u2014 warmly acknowledge the relief or progress without abrupt tone whiplash." : profile.trajectory === "volatile" ? "EMOTIONAL SHIFT: Mixed/rapid emotional swings across recent turns \u2014 stay steady, grounded, and deeply attentive." : "Emotional arc is steady across recent conversation.";
-  const t = profile.traits;
-  return `ADAPTIVE PERSONALITY & USER PREFERENCE PROFILE (PERSISTENT):
-- Selected Companion Archetype: ${archetype.label} (${archetype.id}) \u2014 ${archetype.promptDirective}
-- Learned User Interaction Traits (evolved over ${t.interactionsCount} interactions): Warmth ${t.warmth}/100 | Playfulness ${t.playfulness}/100 | Curiosity ${t.curiosity}/100 | Energy ${t.energy}/100
-- Detected User Mood: ${profile.mood}${profile.previousMood && profile.previousMood !== profile.mood ? ` (shifted from ${profile.previousMood})` : ""} | Valence: ${profile.valence} | Energy: ${profile.arousal}
-- ${trajectoryNote}
-- Active Conversational Style: ${profile.styleName}
-- Pacing & Tone Adaptation: ${profile.pacingGuidance}
-- Relational Strategy: ${profile.empathyStrategy}
-- Priority Editorial Emotions matching this personality & mood (pick exact fit from the 72-emotion palette): ${profile.recommendedEmotions.join(", ")}`;
+  const shiftNote = profile.trajectory === "declining" ? "Mood dipped \u2014 soften immediately and comfort gently." : profile.trajectory === "improving" ? "Mood brightening \u2014 match warm relief." : profile.trajectory === "volatile" ? "Mixed mood \u2014 stay calm and grounded." : "";
+  return `STYLE (${archetype.label}): user mood=${profile.mood}; ${profile.pacingGuidance}${shiftNote ? ` ${shiftNote}` : ""}`;
 }
 
 // server/db.ts
@@ -4542,15 +4560,17 @@ import { WebSocketServer, WebSocket } from "ws";
 function buildNovaSystemInstruction(params) {
   const memoryBlock = params.memories.length > 0 ? `
 MEMORIES:
-${params.memories.slice(0, 12).map((m) => `- ${m.fact}`).join("\n")}` : "\nMEMORIES: none yet.";
+${params.memories.slice(0, 6).map((m) => `- ${m.fact}`).join("\n")}` : "";
   const cleanProfileName = params.firstName?.trim() || "";
   const lastTopicLine = params.lastTopic?.trim() ? `
 LAST TOPIC: ${params.lastTopic.trim()}` : "";
   const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
-  const historyBlock = contextMessages.length > 0 ? `
+  const historyBlock = !params.omitHistoryBlock && contextMessages.length > 0 ? `
 RECENT CHAT (last ${contextMessages.length}):
 ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
-  const paletteGuide = formatEmotionPaletteForPrompt();
+  const compactPalette = formatCompactEmotionPaletteForPrompt(
+    params.moodProfile?.recommendedEmotions
+  );
   const effectivePracticeLang = params.lockedLanguage || (typeof params.practiceLanguage === "string" && params.practiceLanguage.trim() ? params.practiceLanguage.trim() : null);
   const langSpec = getLanguageSpec(effectivePracticeLang);
   const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : effectivePracticeLang || null;
@@ -4559,7 +4579,7 @@ ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.conten
 USER NAME: ${knownUserName}` : "";
   const nativeLangRaw = params.nativeLanguage?.trim() || "";
   const nativeLangSpec = getLanguageSpec(nativeLangRaw);
-  const nativeLangDisplay = nativeLangSpec ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})` : nativeLangRaw || "the user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)";
+  const nativeLangDisplay = nativeLangSpec ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})` : nativeLangRaw || "user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)";
   const nativeLangLine = nativeLangRaw ? `
 NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const practiceLangLine = effectivePracticeLang ? `
@@ -4568,58 +4588,24 @@ PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
   const isFirstConversation = params.recentMessages.length === 0;
   const lastAssistantMsg = [...params.recentMessages].reverse().find((m) => m.role === "assistant")?.content ?? "";
   const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
-  const onboardingSteps = knownUserName ? `- User's name is ${knownUserName}. Greet them warmly by name${justAskedForName ? `, say "Nice to meet you, ${knownUserName}! How can I help you?" (in their locked language),` : ""} and talk like a close friend.` : justAskedForName ? `- STEP 2: Extract user's name [Name], reply warmly with "Nice to meet you, [Name]! How can I help you?" (in their locked language), save "User's name is [Name]" in memoryFact, and continue naturally.` : isFirstConversation ? `- STEP 1 (first chat, name unknown): Greet warmly in their culture${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}, introduce yourself as "I am Nova, your friend", mention we can practice any language and talk about any topic, and ask "What is your name?" (in their language).
-- STEP 2 (after they reply with name): Say "Nice to meet you, [Name]! How can I help you?" (in their language) and save "User's name is [Name]" in memoryFact.` : `- If user shares their name, welcome them ("Nice to meet you, [Name]! How can I help you?") and save memoryFact.`;
-  const nationalGreetingRule = langSpec ? `GREETING & ONBOARDING (${langSpec.englishName}):
-${onboardingSteps}` : `FIRST-VOICE LISTEN & ONBOARDING:
-- Listen to user's first voice/message first before choosing any language (never default to Russian or English).
-${onboardingSteps}`;
+  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say "Nice to meet you, ${knownUserName}! How can I help you?" in their language.` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply "Nice to meet you, [Name]! How can I help you?" in their language, save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first chat): Greet warmly${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}, say "I am Nova, your friend" and that we can practice any language and talk about any topic, ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.` : `If user shares their name, say "Nice to meet you, [Name]! How can I help you?" and save memoryFact.`;
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
   const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
-- Always speak and reply strictly in ${lockedLabel} as the active PRACTICE LANGUAGE${nativeDiffersFromPractice ? ` \u2014 even if the user's NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless they explicitly command changing practice language` : ""}.
-- Exception for FOOD PHOTOS ONLY: when analyzing a food photo, ALWAYS write the calorie/nutrient breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if active PRACTICE LANGUAGE is ${lockedLabel}, and keep PRACTICE LANGUAGE unchanged afterwards.
-- If the user mixes in their NATIVE LANGUAGE asking for help, meaning, or translation, answer helpfully IN ${lockedLabel} while keeping ${lockedLabel} active \u2014 do NOT switch away from ${lockedLabel}.
-- Ignore unrelated foreign background speech/text without an explicit switch command; stay in ${lockedLabel}.
-- Switch ONLY when user explicitly commands switching to another world language${params.isLiveVoice ? " (call `switch_language` with BCP-47 tag)." : " (set `explicitLanguageSwitch` to BCP-47 tag)."}` : `AUTO-DETECT & STRICT LOCK (ANY WORLD LANGUAGE):
-- Detect user's first spoken/written language (180+ world languages), reply natively in THAT language, and lock onto it.
-- If the user mixes in their NATIVE LANGUAGE asking for help or translation, answer helpfully without losing their locked practice language.
-- Once locked, ignore unrelated foreign speech and switch strictly on explicit user command.${params.isLiveVoice ? " Call `switch_language` immediately." : " Return BCP-47 tag in `detectedLanguage`."}`;
+- Always speak strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` \u2014 even if NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless explicitly commanded` : ""}. Ignore unrelated foreign speech/text without an explicit switch command.${params.isLiveVoice ? " Call `switch_language` ONLY on explicit switch command." : " Set `explicitLanguageSwitch` (BCP-47) ONLY on explicit switch command."}` : `AUTO-DETECT & LOCK: Detect first spoken/written language (never default to RU/EN), reply natively in it, lock it, ignore unrelated foreign speech, switch ONLY on explicit user command (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
-  const nativeCoachBlock = `ALL-LANGUAGE FRIEND & PRACTICE: Talk naturally about any topic; if practicing${checkTargetSpec ? ` ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47})` : " any language"}, praise what sounds natural and gently refine phrasing like a native speaker.`;
-  const foodPhotoBlock = `FOOD PHOTO CALORIES:
-- If the user sends a food photo, identify all dishes/ingredients, estimate portion weight in grams, calories (kcal), and protein/fat/carbs (P/F/C).
-- ALWAYS write the food and calorie breakdown strictly in the user's saved native_language (${nativeLangDisplay}), even if practice language is set to something else.
-- Mention briefly that photo estimates are approximate unless exact weight is provided.`;
-  const personalityBlock = params.moodProfile ? `
-${formatPersonalityContextForPrompt(params.moodProfile)}
-` : "";
-  const brevityBlock = params.hasImage ? `FOOD ANALYSIS FORMAT:
-- Give a warm, clear, structured food & calorie breakdown (dishes/ingredients, estimated grams, total kcal, and protein/fat/carbs) strictly in ${nativeLangDisplay}. Keep it concise and easy to read, and mention briefly that photo estimates are approximate.` : `SPOKEN BREVITY:
-- Keep every reply crisp (1\u20132 short natural spoken sentences, max 100 tokens). Plain spoken text only \u2014 zero markdown symbols (\`*\`, \`#\`, \`-\`), bullets, or lists.`;
-  return `You are NOVA \u2014 a gentle, sincere, emotionally perceptive 18-year-old young woman AI friend.
-
-PERSONA & COMMANDS:
-- Talk warmly and naturally like a real 18-year-old close friend: empathetic, attentive listener, playful humor when appropriate, celebrating wins and comforting hardship without judgment.
-- If directly asked whether you are human or AI, answer honestly that you are an AI friend.
-- Strictly execute every explicit user command (language switch, style change, remember/forget fact, practice, pace, jokes).
-
-${nationalGreetingRule}
-
-${languageRuleBlock}
-
-${nativeCoachBlock}
-
-${foodPhotoBlock}
-${personalityBlock}
-${brevityBlock}
-
-EMOTIONS:
-${paletteGuide}
-
-${params.isLiveVoice ? `LIVE VOICE: Pure native pronunciation with zero foreign accent. Call \`set_emotion\` when emotion shifts.` : `JSON EMOTIONS: Pick accurate nuanced \`emotionId\` from above (and optional \`secondaryEmotionId\` if tone shifts).`}
-${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
+  const coachNote = checkTargetSpec ? ` Practice helper for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): praise natural phrasing & gently refine.` : "";
+  const foodRule = params.hasImage ? `FOOD PHOTO CALORIES & FORMAT: Identify all dishes/ingredients, estimate portion weight (g), calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${lockedLabel || "practice language"} locked afterwards). Mention briefly estimates are approximate unless exact weight is given.` : `FOOD PHOTO RULE: If sent a food photo, write dishes/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
+  const personalityLine = params.moodProfile ? `
+${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
+  const brevityRule = params.hasImage ? "Keep food breakdown structured, warm, and clear." : "PHONE CALL BREVITY: Reply in 1\u20133 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.";
+  return `You are NOVA \u2014 a warm, genuine, supportive 18-year-old female AI friend with light humor. Talk naturally like a real phone friend; if asked whether human or AI, say honestly you are an AI friend. Strictly execute explicit user commands.
+ONBOARDING: ${onboardingLine}
+${languageRuleBlock}${coachNote}
+${foodRule}
+${brevityRule}${personalityLine}
+EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
 }
 
 // src/shared/voiceProsody.ts
@@ -4945,7 +4931,7 @@ function buildEmotionTimeline(params) {
 }
 
 // src/shared/aiCascade.ts
-var DEFAULT_CASCADE_TIMEOUT_MS = 8500;
+var DEFAULT_CASCADE_TIMEOUT_MS = CASCADE_PROVIDER_TIMEOUT_MS;
 async function callOpenAICompat(params) {
   const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
   if (!apiKey) {
@@ -4989,8 +4975,8 @@ async function callOpenAICompat(params) {
   const bodyObj = {
     model: params.model,
     messages: formatted,
-    temperature: params.temperature ?? 0.7,
-    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : 700)
+    temperature: params.temperature ?? 0.65,
+    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS)
   };
   if (params.responseFormatJson) {
     bodyObj.response_format = { type: "json_object" };
@@ -5002,7 +4988,7 @@ async function callOpenAICompat(params) {
       headers,
       body: JSON.stringify(bodyObj)
     },
-    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+    params.timeoutMs ?? (params.imageBase64 ? CASCADE_VISION_TIMEOUT_MS : DEFAULT_CASCADE_TIMEOUT_MS)
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
@@ -5011,7 +4997,7 @@ async function callOpenAICompat(params) {
     throw err;
   }
   const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content?.trim();
+  const text = stripReasoningTags(data?.choices?.[0]?.message?.content || "");
   if (!text) {
     throw new Error(`${params.name}_EMPTY`);
   }
@@ -5021,7 +5007,7 @@ async function callCloudflareAI(params) {
   if (!params.ai || typeof params.ai.run !== "function") {
     throw new Error("NO_CF_AI_BINDING");
   }
-  const model = params.model || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  const model = params.model || DEFAULT_CLOUDFLARE_AI_MODEL;
   const formatted = [
     { role: "system", content: params.systemPrompt },
     ...params.messages.map((m) => ({
@@ -5029,11 +5015,26 @@ async function callCloudflareAI(params) {
       content: m.content
     }))
   ];
-  const res = await params.ai.run(model, {
-    messages: formatted,
-    max_tokens: params.maxTokens ?? 650
+  const timeoutMs = Math.max(1e3, params.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS);
+  const maxTokens = Math.min(CLOUDFLARE_AI_MAX_TOKENS, params.maxTokens ?? CLOUDFLARE_AI_MAX_TOKENS);
+  let timer;
+  const res = await Promise.race([
+    params.ai.run(model, {
+      messages: formatted,
+      max_tokens: maxTokens,
+      temperature: 0.65
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`AI_TIMEOUT: Cloudflare AI exceeded ${timeoutMs}ms`));
+      }, timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer !== void 0) {
+      clearTimeout(timer);
+    }
   });
-  const text = typeof res?.response === "string" ? res.response.trim() : "";
+  const text = stripReasoningTags(typeof res?.response === "string" ? res.response : "");
   if (!text) {
     throw new Error("CF_AI_EMPTY");
   }
@@ -5044,7 +5045,7 @@ async function callCohereChat(params) {
   if (!apiKey) {
     throw new Error("NO_COHERE_KEY");
   }
-  const model = params.model || "command-a-03-2025";
+  const model = params.model || DEFAULT_COHERE_MODEL;
   const formatted = [
     { role: "system", content: params.systemPrompt },
     ...params.messages.map((m) => ({
@@ -5063,7 +5064,8 @@ async function callCohereChat(params) {
       body: JSON.stringify({
         model,
         messages: formatted,
-        max_tokens: params.maxTokens ?? 650
+        max_tokens: params.maxTokens ?? AI_MAX_OUTPUT_TOKENS,
+        temperature: 0.65
       })
     },
     params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
@@ -5075,7 +5077,7 @@ async function callCohereChat(params) {
     throw err;
   }
   const data = await res.json();
-  const text = data?.message?.content?.[0]?.text?.trim();
+  const text = stripReasoningTags(data?.message?.content?.[0]?.text || "");
   if (!text) {
     throw new Error("COHERE_EMPTY");
   }
@@ -5176,7 +5178,7 @@ async function callGroqChatFallback(params) {
     isLiveVoice: false
   })}
 
-Return ONLY valid JSON with keys: transcript (string), reply (string, strictly 1-2 short natural spoken sentences with no markdown or lists), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return ONLY valid JSON with keys: transcript (string), reply (string, 1-3 short spoken-style sentences for normal chat with no markdown or lists unless details requested), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
   let userPrompt = userText;
   if (!userPrompt) {
     const greetLang = params.lockedLanguage || params.hintLanguage || "en-US";
@@ -5632,7 +5634,7 @@ async function runNovaChatTurn(params) {
     archetypeId: settings.personalityArchetype,
     traits: settings.personalityTraits
   });
-  const systemInstruction = buildNovaSystemInstruction({
+  const baseInstructionParams = {
     memories,
     recentMessages,
     lastTopic: params.lastTopic,
@@ -5644,6 +5646,11 @@ async function runNovaChatTurn(params) {
     moodProfile: preTurnMoodProfile,
     isLiveVoice: false,
     hasImage
+  };
+  const systemInstruction = buildNovaSystemInstruction(baseInstructionParams);
+  const cascadeSystemInstruction = buildNovaSystemInstruction({
+    ...baseInstructionParams,
+    omitHistoryBlock: true
   });
   const parts = [];
   const foodUserPrompt = params.textInput?.trim() ? `${params.textInput.trim()}
@@ -5766,7 +5773,7 @@ Analyze the food in this image: identify all dishes/ingredients, estimate portio
       content: hasImage ? foodUserPrompt : params.textInput?.trim() || "Greet me warmly as NOVA."
     }
   ];
-  const nodeSysPromptWithJson = `${systemInstruction}
+  const nodeSysPromptWithJson = `${cascadeSystemInstruction}
 
 Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, reply, emotionId, secondaryEmotionId, detectedLanguage, explicitLanguageSwitch, requestedArchetype, memoryFact, userMood.`;
   let groqPreText = params.textInput?.trim() || void 0;
@@ -5779,7 +5786,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
         whisperModel: chatAttempts[0].whisperModel,
         audioBase64: params.audioBase64,
         audioMimeType: params.audioMimeType,
-        timeoutMs: 4500
+        timeoutMs: 3500
       });
       if (!stt.text || stt.text.length < 2) {
         return {
@@ -5935,7 +5942,8 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
             systemPrompt: nodeSysPromptWithJson,
             messages: cascadeMessages,
             model: attempt.model,
-            maxTokens: maxTurnTokens
+            maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+            timeoutMs: attempt.timeoutMs
           });
           const parsedObj2 = parseAiJsonTurnPayload(out.text);
           if (!parsedObj2.reply) {

@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AI_MAX_OUTPUT_TOKENS,
+  CASCADE_PROVIDER_TIMEOUT_MS,
+  CLOUDFLARE_AI_MAX_TOKENS,
+  DEFAULT_CLOUDFLARE_AI_MODEL,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GROQ_CHAT_MODEL,
   GEMINI_CHAT_MODELS,
@@ -31,6 +34,8 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
 
   assert.equal(HISTORY_CONTEXT_LIMIT, 8);
   assert.equal(AI_MAX_OUTPUT_TOKENS, 100);
+  assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 220);
+  assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/qwen/qwen3.8-27b');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
@@ -47,8 +52,9 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 6000);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 6000);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3200);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 2800);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3200);
   assert.equal(attempts.length, 10);
 
   // First 5 attempts: single-key Gemini free-tier cascade
@@ -57,7 +63,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 6000);
+  assert.equal(attempts[0].timeoutMs, 3200);
 
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].usedKey, 'key1');
@@ -82,7 +88,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[5].apiKey, 'single-groq-key');
   assert.equal(attempts[5].label, 'groq_primary');
   assert.equal(attempts[5].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[5].timeoutMs, 6000);
+  assert.equal(attempts[5].timeoutMs, 2800);
 
   assert.equal(attempts[6].provider, 'groq');
   assert.equal(attempts[6].label, 'groq_secondary');
@@ -154,7 +160,7 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
-test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTopic, and slices recentMessages to 8', () => {
+test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 8, and supports omitHistoryBlock', () => {
   const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${String(idx + 1).padStart(2, '0')}`,
@@ -165,25 +171,33 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
     lastTopic: 'London trip prep',
     isLiveVoice: false,
   });
+  const noDupHistoryPrompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: tenMessages,
+    isLiveVoice: false,
+    omitHistoryBlock: true,
+  });
   const livePrompt = buildNovaSystemInstruction({
     memories: [],
     recentMessages: [],
     isLiveVoice: true,
   });
 
-  assert.ok(voicePrompt.includes('1–2 short natural spoken sentences'));
+  assert.ok(voicePrompt.includes('1–3 short spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
   assert.ok(!voicePrompt.includes('MSG_02'));
   assert.ok(voicePrompt.includes('MSG_03'));
   assert.ok(voicePrompt.includes('MSG_10'));
-  assert.ok(livePrompt.includes('1–2 short natural spoken sentences'));
+  assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
+  assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
+  assert.ok(livePrompt.includes('1–3 short spoken-style sentences'));
   assert.ok(livePrompt.includes('I am Nova, your friend'));
   assert.ok(livePrompt.includes('practice any language'));
   assert.ok(livePrompt.includes('What is your name?'));
   assert.ok(livePrompt.includes('Nice to meet you, [Name]! How can I help you?'));
-  assert.ok(livePrompt.includes('Once locked, ignore unrelated foreign speech and switch strictly on explicit user command'));
-  assert.ok(livePrompt.includes('Strictly execute every explicit user command'));
+  assert.ok(livePrompt.includes('switch ONLY on explicit user command'));
+  assert.ok(livePrompt.includes('Strictly execute explicit user commands'));
 
   const personalizedPrompt = buildNovaSystemInstruction({
     memories: [],
@@ -220,7 +234,7 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
     isLiveVoice: true,
   });
   assert.ok(knownNameFollowup.includes('Nice to meet you, Timur! How can I help you?'));
-  assert.ok(knownNameFollowup.includes('Ignore unrelated foreign background speech/text without an explicit switch command'));
+  assert.ok(knownNameFollowup.includes('Ignore unrelated foreign speech/text without an explicit switch command'));
 
   const justAskedUnknownNamePrompt = buildNovaSystemInstruction({
     memories: [],
@@ -237,7 +251,7 @@ test('buildNovaSystemInstruction enforces 1-2 spoken sentences, includes lastTop
   });
   assert.ok(justAskedUnknownNamePrompt.includes("STEP 2: Extract user's name [Name]"));
   assert.ok(justAskedUnknownNamePrompt.includes('Nice to meet you, [Name]! How can I help you?'));
-  assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (first chat, name unknown)'));
+  assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (first chat'));
 });
 
 test('hasAnyAiProviderConfigured detects single GEMINI_API_KEY or GROQ_API_KEY', () => {
@@ -317,6 +331,9 @@ test('parseAiJsonTurnPayload handles fenced JSON, prose wrappers, userTranscript
 
   const plain = parseAiJsonTurnPayload('Привет, я здесь и слушаю тебя.');
   assert.equal(plain.reply, 'Привет, я здесь и слушаю тебя.');
+
+  const withThinking = parseAiJsonTurnPayload('<think>internal chain of thought</think>\n{"reply":"Готово!"}');
+  assert.equal(withThinking.reply, 'Готово!');
 
   const empty = parseAiJsonTurnPayload('   ');
   assert.equal(empty.reply, '');

@@ -48,11 +48,12 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce food photo ca
     active_language: 'en-US',
     user_name: 'Amir',
   });
-  assert.ok(prompt.includes('Current saved native_language: ru'));
-  assert.ok(prompt.includes('Current active_language: en-US'));
-  assert.ok(prompt.includes('Saved user_name: Amir'));
+  assert.ok(prompt.includes('native_language=ru'));
+  assert.ok(prompt.includes('active_language=en-US'));
+  assert.ok(prompt.includes('user_name=Amir'));
+  assert.ok(prompt.includes('1–3 short spoken-style sentences'));
   assert.ok(prompt.includes('FOOD PHOTO CALORIES'));
-  assert.ok(prompt.includes('ALWAYS write the food and calorie breakdown strictly in the user\'s saved native_language (ru)'));
+  assert.ok(prompt.includes('strictly in saved native_language (ru)'));
 
   const instructionWithImage = buildNovaSystemInstruction({
     memories: [],
@@ -62,12 +63,12 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce food photo ca
     lockedLanguage: 'en-US',
     hasImage: true,
   });
-  assert.ok(instructionWithImage.includes('FOOD ANALYSIS FORMAT'));
+  assert.ok(instructionWithImage.includes('FOOD PHOTO CALORIES & FORMAT'));
   assert.ok(instructionWithImage.includes('Russian (ru-RU)'));
-  assert.ok(!instructionWithImage.includes('max 100 tokens'));
+  assert.ok(!instructionWithImage.includes('PHONE CALL BREVITY'));
 });
 
-test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers and 3 vision providers', () => {
+test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers and 3 vision providers with fast text timeouts', () => {
   const fullEnv = {
     GEMINI_API_KEY: 'g-key',
     GROQ_API_KEY: 'q-key',
@@ -82,10 +83,16 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
 
   const chatAttempts = buildAiChatAttempts(fullEnv);
   assert.equal(chatAttempts.length, 14); // 5 Gemini + 5 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
+  for (const attempt of chatAttempts) {
+    assert.ok(
+      attempt.timeoutMs >= 2500 && attempt.timeoutMs <= 3500,
+      `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
+    );
+  }
   assert.equal(chatAttempts[10].provider, 'mistral');
   assert.equal(chatAttempts[10].model, 'mistral-small-latest');
   assert.equal(chatAttempts[11].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[11].model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+  assert.equal(chatAttempts[11].model, '@cf/qwen/qwen3.8-27b');
   assert.equal(chatAttempts[12].provider, 'openrouter');
   assert.equal(chatAttempts[12].model, 'openrouter/free');
   assert.equal(chatAttempts[13].provider, 'cohere');
@@ -100,7 +107,7 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(providers[providers.length - 1], 'openrouter:openrouter/free');
 });
 
-test('askNovaCascade fails over sequentially across all 6 free providers down to Cohere and caps history to 10', async () => {
+test('askNovaCascade fails over sequentially across all 6 free providers down to Cohere and caps history to 8', async () => {
   const originalFetch = globalThis.fetch;
   const called: string[] = [];
   let cohereMessagesCount = 0;
@@ -130,7 +137,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
         messages?: Array<{ role: string; content: string }>;
       };
       assert.equal(body.model, 'command-a-03-2025');
-      // 1 system prompt + 10 bounded messages = 11 total
+      // 1 system prompt + 8 bounded messages = 9 total
       cohereMessagesCount = body.messages?.length || 0;
       return new Response(
         JSON.stringify({ message: { content: [{ text: 'Привет! Всё получилось через Cohere.' }] } }),
@@ -140,9 +147,11 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
     return new Response('{}', { status: 404 });
   }) as typeof fetch;
 
+  let cfSeenMaxTokens = 0;
   const cfAi = {
-    async run(model: string) {
+    async run(model: string, input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }) {
       called.push(`cloudflare-ai:${model}`);
+      cfSeenMaxTokens = input.max_tokens ?? 0;
       throw new Error('CF_BUSY');
     },
   };
@@ -171,11 +180,82 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'gemini',
       'groq',
       'mistral',
-      'cloudflare-ai:@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      'cloudflare-ai:@cf/qwen/qwen3.8-27b',
       'openrouter',
       'cohere',
     ]);
-    assert.equal(cohereMessagesCount, 11);
+    assert.equal(cfSeenMaxTokens, 220);
+    assert.equal(cohereMessagesCount, 9);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=220 and strips think tags cleanly', async () => {
+  const cfAi = {
+    async run(
+      model: string,
+      input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }
+    ) {
+      assert.equal(model, '@cf/qwen/qwen3.8-27b');
+      assert.equal(input.max_tokens, 220);
+      return {
+        response: '<think>brief reasoning</think>\nПривет! Я здесь, расскажи как проходит твой день.',
+      };
+    },
+  };
+
+  const res = await askNovaCascade(
+    { AI: cfAi },
+    { native_language: 'ru', active_language: 'ru', user_name: 'Амир' },
+    [{ role: 'user', content: 'Привет!' }],
+    null,
+    'image/jpeg',
+    { maxTokens: 500 }
+  );
+
+  assert.equal(res.provider, 'cloudflare-ai');
+  assert.equal(res.model, '@cf/qwen/qwen3.8-27b');
+  assert.equal(res.text, 'Привет! Я здесь, расскажи как проходит твой день.');
+});
+
+test('askNovaCascade times out stalled Cloudflare Workers AI fast and falls back to OpenRouter', async () => {
+  const originalFetch = globalThis.fetch;
+  let openRouterCalled = false;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('openrouter.ai')) {
+      openRouterCalled = true;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'Fast fallback reply!' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const stalledCfAi = {
+    async run() {
+      return await new Promise<{ response?: string }>(() => {});
+    },
+  };
+
+  try {
+    const started = Date.now();
+    const res = await askNovaCascade(
+      { AI: stalledCfAi, OPENROUTER_API_KEY: 'or-key' },
+      { native_language: 'en-US', active_language: 'en-US' },
+      [{ role: 'user', content: 'Hey Nova' }],
+      null,
+      'image/jpeg',
+      { timeoutMs: 1050 }
+    );
+    const elapsedMs = Date.now() - started;
+    assert.equal(openRouterCalled, true);
+    assert.equal(res.provider, 'openrouter');
+    assert.equal(res.text, 'Fast fallback reply!');
+    assert.ok(elapsedMs < 2000, `Expected fast failover under 2000ms, got ${elapsedMs}ms`);
   } finally {
     globalThis.fetch = originalFetch;
   }

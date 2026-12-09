@@ -1,11 +1,23 @@
 import {
   AI_MAX_OUTPUT_TOKENS,
   type AiFailoverEnvConfig,
+  CASCADE_PROVIDER_TIMEOUT_MS,
+  CASCADE_VISION_TIMEOUT_MS,
+  CLOUDFLARE_AI_MAX_TOKENS,
   type CloudflareAiBinding,
+  DEFAULT_CLOUDFLARE_AI_MODEL,
+  DEFAULT_COHERE_MODEL,
+  DEFAULT_MISTRAL_CHAT_MODEL,
+  DEFAULT_MISTRAL_VISION_MODEL,
+  DEFAULT_OPENROUTER_MODEL,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_CHAT_MODELS,
   GROQ_CHAT_MODELS,
+  GROQ_FAST_TIMEOUT_MS,
+  HISTORY_CONTEXT_LIMIT,
+  PRIMARY_GEMINI_TIMEOUT_MS,
   fetchWithTimeout,
+  stripReasoningTags,
 } from './aiFailover';
 import { buildNovaSystemPrompt, type NovaCascadeProfile } from './novaPrompt';
 
@@ -35,7 +47,7 @@ export interface OpenAICompatCallParams {
   timeoutMs?: number;
 }
 
-const DEFAULT_CASCADE_TIMEOUT_MS = 8500;
+const DEFAULT_CASCADE_TIMEOUT_MS = CASCADE_PROVIDER_TIMEOUT_MS;
 
 export async function callGeminiCascade(params: {
   env: AiFailoverEnvConfig;
@@ -58,7 +70,7 @@ export async function callGeminiCascade(params: {
     (params.imageBase64 ? GEMINI_CHAT_MODELS[1] : GEMINI_CHAT_MODELS[0]);
   const mimeType = params.mimeType || 'image/jpeg';
   const maxOutputTokens =
-    params.maxOutputTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : 700);
+    params.maxOutputTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
 
   const contents = params.messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
@@ -88,6 +100,8 @@ export async function callGeminiCascade(params: {
   }
 
   const isGemma = model.toLowerCase().startsWith('gemma-');
+  const isGemini25 = model.startsWith('gemini-2.5-');
+  const isGemini31 = model.startsWith('gemini-3.1-');
   const bodyPayload = isGemma
     ? {
         contents: [
@@ -98,7 +112,7 @@ export async function callGeminiCascade(params: {
           ...contents,
         ],
         generationConfig: {
-          temperature: 0.7,
+          temperature: 0.65,
           maxOutputTokens,
         },
       }
@@ -106,8 +120,13 @@ export async function callGeminiCascade(params: {
         system_instruction: { parts: [{ text: params.systemPrompt }] },
         contents,
         generationConfig: {
-          temperature: 0.7,
+          temperature: 0.65,
           maxOutputTokens,
+          ...(isGemini25
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : isGemini31
+              ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
+              : {}),
         },
       };
 
@@ -123,7 +142,8 @@ export async function callGeminiCascade(params: {
       },
       body: JSON.stringify(bodyPayload),
     },
-    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+    params.timeoutMs ??
+      (params.imageBase64 ? CASCADE_VISION_TIMEOUT_MS : PRIMARY_GEMINI_TIMEOUT_MS)
   );
 
   if (!res.ok) {
@@ -138,7 +158,7 @@ export async function callGeminiCascade(params: {
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+  const text = stripReasoningTags(data?.candidates?.[0]?.content?.parts?.[0]?.text || '');
   if (!text) {
     throw new Error('GEMINI_EMPTY');
   }
@@ -196,8 +216,9 @@ export async function callOpenAICompat(
   const bodyObj: Record<string, unknown> = {
     model: params.model,
     messages: formatted,
-    temperature: params.temperature ?? 0.7,
-    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : 700),
+    temperature: params.temperature ?? 0.65,
+    max_tokens:
+      params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
   };
   if (params.responseFormatJson) {
     bodyObj.response_format = { type: 'json_object' };
@@ -210,7 +231,7 @@ export async function callOpenAICompat(
       headers,
       body: JSON.stringify(bodyObj),
     },
-    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+    params.timeoutMs ?? (params.imageBase64 ? CASCADE_VISION_TIMEOUT_MS : DEFAULT_CASCADE_TIMEOUT_MS)
   );
 
   if (!res.ok) {
@@ -225,7 +246,7 @@ export async function callOpenAICompat(
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
-  const text = data?.choices?.[0]?.message?.content?.trim();
+  const text = stripReasoningTags(data?.choices?.[0]?.message?.content || '');
   if (!text) {
     throw new Error(`${params.name}_EMPTY`);
   }
@@ -238,11 +259,12 @@ export async function callCloudflareAI(params: {
   messages: CascadeMessage[];
   model?: string;
   maxTokens?: number;
+  timeoutMs?: number;
 }): Promise<CascadeCallResult> {
   if (!params.ai || typeof params.ai.run !== 'function') {
     throw new Error('NO_CF_AI_BINDING');
   }
-  const model = params.model || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+  const model = params.model || DEFAULT_CLOUDFLARE_AI_MODEL;
   const formatted = [
     { role: 'system', content: params.systemPrompt },
     ...params.messages.map((m) => ({
@@ -250,11 +272,28 @@ export async function callCloudflareAI(params: {
       content: m.content,
     })),
   ];
-  const res = await params.ai.run(model, {
-    messages: formatted,
-    max_tokens: params.maxTokens ?? 650,
+  const timeoutMs = Math.max(1000, params.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS);
+  const maxTokens = Math.min(CLOUDFLARE_AI_MAX_TOKENS, params.maxTokens ?? CLOUDFLARE_AI_MAX_TOKENS);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const res = await Promise.race([
+    params.ai.run(model, {
+      messages: formatted,
+      max_tokens: maxTokens,
+      temperature: 0.65,
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`AI_TIMEOUT: Cloudflare AI exceeded ${timeoutMs}ms`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   });
-  const text = typeof res?.response === 'string' ? res.response.trim() : '';
+
+  const text = stripReasoningTags(typeof res?.response === 'string' ? res.response : '');
   if (!text) {
     throw new Error('CF_AI_EMPTY');
   }
@@ -273,7 +312,7 @@ export async function callCohereChat(params: {
   if (!apiKey) {
     throw new Error('NO_COHERE_KEY');
   }
-  const model = params.model || 'command-a-03-2025';
+  const model = params.model || DEFAULT_COHERE_MODEL;
   const formatted = [
     { role: 'system', content: params.systemPrompt },
     ...params.messages.map((m) => ({
@@ -293,7 +332,8 @@ export async function callCohereChat(params: {
       body: JSON.stringify({
         model,
         messages: formatted,
-        max_tokens: params.maxTokens ?? 650,
+        max_tokens: params.maxTokens ?? AI_MAX_OUTPUT_TOKENS,
+        temperature: 0.65,
       }),
     },
     params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
@@ -311,7 +351,7 @@ export async function callCohereChat(params: {
   const data = (await res.json()) as {
     message?: { content?: Array<{ text?: string }> };
   };
-  const text = data?.message?.content?.[0]?.text?.trim();
+  const text = stripReasoningTags(data?.message?.content?.[0]?.text || '');
   if (!text) {
     throw new Error('COHERE_EMPTY');
   }
@@ -329,13 +369,13 @@ export async function askNovaCascade(
   recentMessages: CascadeMessage[],
   imageBase64: string | null = null,
   mimeType = 'image/jpeg',
-  options?: { maxTokens?: number; systemPromptOverride?: string }
+  options?: { maxTokens?: number; systemPromptOverride?: string; timeoutMs?: number }
 ): Promise<CascadeCallResult> {
   const systemPrompt = options?.systemPromptOverride || buildNovaSystemPrompt(profile);
-  // Keep recent context compact (up to 10 messages) for free-tier TPM economy
-  const boundedMessages = recentMessages.slice(-10);
+  // Keep only last 6–8 recent turns for low-latency phone-like conversation
+  const boundedMessages = recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
   const maxTokens =
-    options?.maxTokens ?? (imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS * 7);
+    options?.maxTokens ?? (imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
 
   const pipeline: Array<() => Promise<CascadeCallResult>> = imageBase64
     ? [
@@ -350,30 +390,33 @@ export async function askNovaCascade(
               (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) ||
               'gemini-2.5-flash',
             maxOutputTokens: maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
           }),
         () =>
           callOpenAICompat({
             name: 'mistral-vision',
             url: 'https://api.mistral.ai/v1/chat/completions',
             apiKey: env.MISTRAL_API_KEY,
-            model: env.MISTRAL_VISION_MODEL || 'pixtral-12b-latest',
+            model: env.MISTRAL_VISION_MODEL || DEFAULT_MISTRAL_VISION_MODEL,
             systemPrompt,
             messages: boundedMessages,
             imageBase64,
             mimeType,
             maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
           }),
         () =>
           callOpenAICompat({
             name: 'openrouter-vision',
             url: 'https://openrouter.ai/api/v1/chat/completions',
             apiKey: env.OPENROUTER_API_KEY,
-            model: env.OPENROUTER_MODEL || 'openrouter/free',
+            model: env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL,
             systemPrompt,
             messages: boundedMessages,
             imageBase64,
             mimeType,
             maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
           }),
       ]
     : [
@@ -383,52 +426,58 @@ export async function askNovaCascade(
             systemPrompt,
             messages: boundedMessages,
             maxOutputTokens: maxTokens,
+            timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
           }),
         () =>
           callOpenAICompat({
             name: 'groq',
             url: 'https://api.groq.com/openai/v1/chat/completions',
             apiKey: env.GROQ_API_KEY,
-            model: env.GROQ_MODEL || GROQ_CHAT_MODELS[2] || 'llama-3.3-70b-versatile',
+            model: env.GROQ_MODEL || GROQ_CHAT_MODELS[0],
             systemPrompt,
             messages: boundedMessages,
             maxTokens,
+            timeoutMs: options?.timeoutMs ?? GROQ_FAST_TIMEOUT_MS,
           }),
         () =>
           callOpenAICompat({
             name: 'mistral',
             url: 'https://api.mistral.ai/v1/chat/completions',
             apiKey: env.MISTRAL_API_KEY,
-            model: env.MISTRAL_MODEL || 'mistral-small-latest',
+            model: env.MISTRAL_MODEL || DEFAULT_MISTRAL_CHAT_MODEL,
             systemPrompt,
             messages: boundedMessages,
             maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
           }),
         () =>
           callCloudflareAI({
             ai: env.AI,
             systemPrompt,
             messages: boundedMessages,
-            model: env.CLOUDFLARE_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-            maxTokens: Math.min(650, maxTokens),
+            model: env.CLOUDFLARE_AI_MODEL || DEFAULT_CLOUDFLARE_AI_MODEL,
+            maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
           }),
         () =>
           callOpenAICompat({
             name: 'openrouter',
             url: 'https://openrouter.ai/api/v1/chat/completions',
             apiKey: env.OPENROUTER_API_KEY,
-            model: env.OPENROUTER_MODEL || 'openrouter/free',
+            model: env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL,
             systemPrompt,
             messages: boundedMessages,
             maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
           }),
         () =>
           callCohereChat({
             apiKey: env.COHERE_API_KEY,
             systemPrompt,
             messages: boundedMessages,
-            model: env.COHERE_MODEL || 'command-a-03-2025',
-            maxTokens: Math.min(650, maxTokens),
+            model: env.COHERE_MODEL || DEFAULT_COHERE_MODEL,
+            maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
           }),
       ];
 
