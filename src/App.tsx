@@ -168,6 +168,7 @@ export default function App() {
   const [subtitleText, setSubtitleText] = useState<string>('');
   const [subtitleNeedsTapToHear, setSubtitleNeedsTapToHear] = useState<boolean>(false);
   const [canReplaySubtitle, setCanReplaySubtitle] = useState<boolean>(false);
+  const [subtitleTtsError, setSubtitleTtsError] = useState<string | null>(null);
 
   const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
   const [autoCheckoutPackageId, setAutoCheckoutPackageId] = useState<StarPackageId | null>(null);
@@ -175,6 +176,7 @@ export default function App() {
   const [chatInitialSettingsOpen, setChatInitialSettingsOpen] = useState<boolean>(false);
   const [sendingText, setSendingText] = useState<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
+  const [listenErrors, setListenErrors] = useState<Record<number, string>>({});
   const speakingMessageIdRef = useRef<number | null>(null);
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
@@ -183,6 +185,10 @@ export default function App() {
   // Web Speech API controller, single long-lived mic stream & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
   const activeMicStreamRef = useRef<MediaStream | null>(null);
+  const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
+  const micPermissionGrantedRef = useRef<boolean>(false);
+  const practiceLanguageVersionRef = useRef<number>(0);
+  const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
   const lastAiReplyRef = useRef<{
     text: string;
     lang: string;
@@ -433,6 +439,20 @@ export default function App() {
     [persistLocalSnapshot]
   );
 
+  const stopFallbackAudio = useCallback(() => {
+    const audio = fallbackAudioRef.current;
+    fallbackAudioRef.current = null;
+    if (!audio) return;
+    try {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.src = '';
+    } catch {
+      // ignore audio stop errors
+    }
+  }, []);
+
   const releaseActiveMicStream = useCallback(() => {
     const stream = activeMicStreamRef.current;
     activeMicStreamRef.current = null;
@@ -464,6 +484,8 @@ export default function App() {
     const existing = activeMicStreamRef.current;
     try {
       if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
+        micPermissionGrantedRef.current = true;
+        speechSyncRef.current.setMicPermissionGranted(true);
         return { ok: true };
       }
     } catch {
@@ -473,6 +495,8 @@ export default function App() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       activeMicStreamRef.current = stream;
+      micPermissionGrantedRef.current = true;
+      speechSyncRef.current.setMicPermissionGranted(true);
       setMicPermission('granted');
       return { ok: true };
     } catch (err) {
@@ -481,6 +505,7 @@ export default function App() {
           ? String((err as { name?: unknown }).name || '')
           : '';
       if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+        micPermissionGrantedRef.current = false;
         setMicPermission('denied');
         return { ok: false, errorCode: 'not-allowed' };
       }
@@ -521,6 +546,7 @@ export default function App() {
 
       speechSyncRef.current.stopRecognition();
       speechSyncRef.current.cancelSynthesis();
+      stopFallbackAudio();
       releaseActiveMicStream();
       speakingMessageIdRef.current = null;
       inFlightVoiceTurnRef.current = false;
@@ -1083,12 +1109,14 @@ export default function App() {
       }
 
       speechSyncRef.current.cancelSynthesis();
+      stopFallbackAudio();
       speakingMessageIdRef.current = null;
       setSpeakingMessageId(null);
 
       const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
         identityRef.current;
       const turnSessionSeq = voiceSessionSeqRef.current;
+      const turnLangVersion = practiceLanguageVersionRef.current;
       if (payload.fromVoiceSession) {
         dispatchVoiceEvent({ type: 'RECOGNITION_TRANSCRIPT' });
       }
@@ -1248,7 +1276,7 @@ export default function App() {
         minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
         setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
       }
-      if (data.lockedLanguage) {
+      if (data.lockedLanguage && practiceLanguageVersionRef.current === turnLangVersion) {
         const didLangChange = lockedLanguageRef.current !== data.lockedLanguage;
         lockedLanguageRef.current = data.lockedLanguage;
         setLockedLanguage(data.lockedLanguage);
@@ -1324,6 +1352,7 @@ export default function App() {
           emotionId: resolvedPrimaryId,
         };
         setSubtitleNeedsTapToHear(false);
+        setSubtitleTtsError(null);
         setCanReplaySubtitle(true);
         setSubtitleText(data.reply);
       }
@@ -1347,18 +1376,43 @@ export default function App() {
                 pitch: turnProsody.pitchShift,
                 maxDurationMs: 25000,
                 startTimeoutMs: 1500,
-                onStartTimeout: () => {
+                onStart: () => {
+                  if (voiceSessionSeqRef.current === turnSessionSeq) {
+                    setSubtitleTtsError(null);
+                  }
+                },
+                onStartTimeout: (errMsg) => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleNeedsTapToHear(true);
+                    setSubtitleTtsError(errMsg);
+                  }
+                },
+                onError: (errMsg) => {
+                  if (voiceSessionSeqRef.current === turnSessionSeq) {
+                    setSubtitleNeedsTapToHear(true);
+                    setSubtitleTtsError(errMsg);
                   }
                 },
                 onProgress: (progress) => onPlaybackProgress(progress),
               })
-            : Promise.resolve({ completed: false, didStart: false, reason: 'unsupported' as const })
+            : Promise.resolve({
+                completed: false,
+                didStart: false,
+                reason: 'unsupported' as const,
+                errorMessage: 'No device voice installed',
+              })
         )
           .then((speakResult) => {
-            if (speakResult?.reason === 'start-timeout' && voiceSessionSeqRef.current === turnSessionSeq) {
+            if (
+              (speakResult?.reason === 'start-timeout' ||
+                speakResult?.reason === 'error' ||
+                speakResult?.reason === 'unsupported') &&
+              voiceSessionSeqRef.current === turnSessionSeq
+            ) {
               setSubtitleNeedsTapToHear(true);
+              if (speakResult.errorMessage) {
+                setSubtitleTtsError(speakResult.errorMessage);
+              }
             }
           })
           .finally(() => {
@@ -1487,18 +1541,44 @@ export default function App() {
       onAudioActivity: pulseAudioActivity,
       onInterimTranscript: (interim) => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (
+          statusRef.current === 'speaking' ||
+          speechSyncRef.current.isSpeaking() ||
+          speechSyncRef.current.isPaused()
+        ) {
+          return;
+        }
         if (subtitlesEnabledRef.current && !inFlightVoiceTurnRef.current) {
           setSubtitleNeedsTapToHear(false);
+          setSubtitleTtsError(null);
           setCanReplaySubtitle(false);
           setSubtitleText(interim);
         }
       },
       onFinalTranscript: (rawTranscript) => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-        if (statusRef.current === 'muted' || statusRef.current === 'paused') return;
+        if (
+          statusRef.current === 'muted' ||
+          statusRef.current === 'paused' ||
+          statusRef.current === 'speaking' ||
+          speechSyncRef.current.isSpeaking() ||
+          speechSyncRef.current.isPaused()
+        ) {
+          return;
+        }
         if (inFlightVoiceTurnRef.current) return;
         const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
         if (!valid) return;
+
+        const nowMs = Date.now();
+        if (
+          lastVoiceTranscriptRef.current &&
+          lastVoiceTranscriptRef.current.text === cleanText &&
+          nowMs - lastVoiceTranscriptRef.current.at < 1500
+        ) {
+          return;
+        }
+        lastVoiceTranscriptRef.current = { text: cleanText, at: nowMs };
 
         if (lockedLanguageRef.current) {
           const langCheck = resolveNextConversationLanguage({
@@ -1750,16 +1830,72 @@ export default function App() {
     syncStatus,
   ]);
 
+  const tryPlayServerTtsFallback = useCallback(
+    async (
+      text: string,
+      language: string,
+      emotion?: string | null,
+      shouldContinue?: () => boolean
+    ): Promise<boolean> => {
+      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
+      if (!sessionToken && !tgInitData && !telegramUserId) {
+        return false;
+      }
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          signal: AbortSignal.timeout(7000),
+          body: JSON.stringify({
+            userId,
+            telegram_user_id: telegramUserId,
+            tgInitData,
+            text,
+            language,
+            emotion: emotion || undefined,
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json().catch(() => null)) as {
+          audioBase64?: string;
+          mimeType?: string;
+        } | null;
+        if (!data?.audioBase64 || (shouldContinue && !shouldContinue())) {
+          return false;
+        }
+        stopFallbackAudio();
+        const audio = new Audio(
+          `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`
+        );
+        fallbackAudioRef.current = audio;
+        await new Promise<void>((resolve, reject) => {
+          audio.onended = () => resolve();
+          audio.onerror = () => reject(new Error('Fallback audio failed'));
+          void audio.play().catch(reject);
+        });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        stopFallbackAudio();
+      }
+    },
+    [stopFallbackAudio]
+  );
+
   const handleReplaySubtitle = useCallback(async () => {
     const replyText = lastAiReplyRef.current?.text || subtitleText.trim();
-    if (!replyText || !isSpeechSynthesisSupported()) return;
+    if (!replyText) return;
 
-    speechSyncRef.current.unlockAudioOnTap();
-    setSubtitleNeedsTapToHear(false);
     const replayLang =
       lastAiReplyRef.current?.lang || lockedLanguageRef.current || 'en-US';
+    const replayEmotionId =
+      lastAiReplyRef.current?.emotionId || currentEmotionRef.current;
     const replayProsody = resolveVoiceProsody({
-      emotionId: lastAiReplyRef.current?.emotionId || currentEmotionRef.current,
+      emotionId: replayEmotionId,
       archetypeId: personalityArchetypeRef.current,
       traits: personalityTraitsRef.current,
     });
@@ -1771,6 +1907,10 @@ export default function App() {
     const wasMutedOrPaused =
       statusRef.current === 'muted' || statusRef.current === 'paused';
 
+    setSubtitleNeedsTapToHear(false);
+    setSubtitleTtsError(null);
+    stopFallbackAudio();
+
     if (wasInCall && !wasMutedOrPaused) {
       speechSyncRef.current.pauseRecognition();
       dispatchVoiceEvent({ type: 'AI_REPLY_RECEIVED', shouldSpeak: true });
@@ -1778,14 +1918,31 @@ export default function App() {
       syncStatus('speaking');
     }
 
-    const res = await speechSyncRef.current.speakWithSynthesis(replyText, replayLang, {
-      rate,
-      pitch,
-      maxDurationMs: 25000,
-      startTimeoutMs: 1500,
-    });
-    if (res.reason === 'start-timeout') {
-      setSubtitleNeedsTapToHear(true);
+    const res = isSpeechSynthesisSupported()
+      ? await speechSyncRef.current.speakWithSynthesis(replyText, replayLang, {
+          rate,
+          pitch,
+          maxDurationMs: 25000,
+          startTimeoutMs: 1500,
+        })
+      : {
+          completed: false,
+          didStart: false,
+          reason: 'unsupported' as const,
+          errorMessage: 'No device voice installed',
+        };
+
+    if (!res.completed && res.reason !== 'cancelled') {
+      const playedFallback = await tryPlayServerTtsFallback(
+        replyText,
+        replayLang,
+        replayEmotionId,
+        () => voiceSessionSeqRef.current === mySeq
+      );
+      if (!playedFallback) {
+        setSubtitleNeedsTapToHear(true);
+        setSubtitleTtsError(res.errorMessage || 'TTS unavailable');
+      }
     }
 
     if (
@@ -1802,7 +1959,14 @@ export default function App() {
     } else if (!isActiveRef.current) {
       syncStatus('idle');
     }
-  }, [applyEmotionState, dispatchVoiceEvent, subtitleText, syncStatus]);
+  }, [
+    applyEmotionState,
+    dispatchVoiceEvent,
+    stopFallbackAudio,
+    subtitleText,
+    syncStatus,
+    tryPlayServerTtsFallback,
+  ]);
 
   const handleToggleMemory = async (enabled: boolean) => {
     const previous = memoryEnabled;
@@ -1923,9 +2087,21 @@ export default function App() {
 
   const handleChangePracticeLanguage = async (nextLang: string | null) => {
     const previous = lockedLanguageRef.current;
-    lockedLanguageRef.current = nextLang;
-    setLockedLanguage(nextLang);
-    speechSyncRef.current.setLanguage(nextLang || '');
+    practiceLanguageVersionRef.current += 1;
+    const changeVersion = practiceLanguageVersionRef.current;
+    const normalizedLang = nextLang || 'en-US';
+    lockedLanguageRef.current = normalizedLang;
+    setLockedLanguage(normalizedLang);
+    speechSyncRef.current.setLanguage(normalizedLang);
+    if (
+      isActiveRef.current &&
+      statusRef.current !== 'muted' &&
+      statusRef.current !== 'paused' &&
+      statusRef.current !== 'speaking'
+    ) {
+      speechSyncRef.current.pauseRecognition();
+      speechSyncRef.current.resumeRecognition(normalizedLang);
+    }
     persistLocalSnapshot();
 
     const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
@@ -1940,15 +2116,17 @@ export default function App() {
           userId,
           telegram_user_id: telegramUserId,
           tgInitData,
-          lockedLanguage: nextLang,
-          practice_language: nextLang || 'en-US',
+          lockedLanguage: normalizedLang,
+          practice_language: normalizedLang,
         }),
       });
       if (!res.ok) throw new Error('Failed to save practice language');
     } catch {
-      lockedLanguageRef.current = previous;
-      setLockedLanguage(previous);
-      speechSyncRef.current.setLanguage(previous || '');
+      if (practiceLanguageVersionRef.current === changeVersion) {
+        lockedLanguageRef.current = previous;
+        setLockedLanguage(previous);
+        speechSyncRef.current.setLanguage(previous || 'en-US');
+      }
     }
   };
 
@@ -2029,26 +2207,36 @@ export default function App() {
     async (msg: HistoryMessage) => {
       if (speakingMessageIdRef.current === msg.id) {
         speechSyncRef.current.cancelSynthesis();
+        stopFallbackAudio();
         speakingMessageIdRef.current = null;
         setSpeakingMessageId(null);
-        if (!isActiveRef.current) {
+        if (
+          isActiveRef.current &&
+          statusRef.current !== 'muted' &&
+          statusRef.current !== 'paused'
+        ) {
+          syncStatus('listening');
+          speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
+        } else if (!isActiveRef.current) {
           syncStatus('idle');
           applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
         }
         return;
       }
 
-      if (!isSpeechSynthesisSupported()) {
-        showMicPermissionToast('Speech playback is not supported in this browser.');
-        return;
-      }
+      setListenErrors((prev) => {
+        if (!prev[msg.id]) return prev;
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
 
       if (secondaryEmotionTimerRef.current !== null) {
         window.clearTimeout(secondaryEmotionTimerRef.current);
         secondaryEmotionTimerRef.current = null;
       }
 
-      speechSyncRef.current.cancelSynthesis();
+      stopFallbackAudio();
 
       const targetLang = resolveMessagePlaybackLanguage(
         msg.content,
@@ -2097,12 +2285,39 @@ export default function App() {
       }
 
       try {
-        await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
-          rate: listenProsody.speakingRate,
-          pitch: listenProsody.pitchShift,
-          maxDurationMs: 25000,
-          onProgress: (progress) => applyListenCueProgress(progress),
-        });
+        const result = isSpeechSynthesisSupported()
+          ? await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
+              rate: listenProsody.speakingRate,
+              pitch: listenProsody.pitchShift,
+              maxDurationMs: 25000,
+              startTimeoutMs: 1500,
+              onProgress: (progress) => applyListenCueProgress(progress),
+            })
+          : {
+              completed: false,
+              didStart: false,
+              reason: 'unsupported' as const,
+              errorMessage: 'No device voice installed',
+            };
+
+        if (
+          speakingMessageIdRef.current === msg.id &&
+          !result.completed &&
+          result.reason !== 'cancelled'
+        ) {
+          const playedFallback = await tryPlayServerTtsFallback(
+            msg.content,
+            targetLang,
+            messageEmotion,
+            () => speakingMessageIdRef.current === msg.id
+          );
+          if (!playedFallback && speakingMessageIdRef.current === msg.id) {
+            setListenErrors((prev) => ({
+              ...prev,
+              [msg.id]: result.errorMessage || 'TTS unavailable',
+            }));
+          }
+        }
       } finally {
         if (speakingMessageIdRef.current === msg.id) {
           speakingMessageIdRef.current = null;
@@ -2113,7 +2328,7 @@ export default function App() {
             statusRef.current !== 'paused'
           ) {
             syncStatus('listening');
-            speechSyncRef.current.resumeRecognition(lockedLanguageRef.current);
+            speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
           } else if (!isActiveRef.current) {
             syncStatus('idle');
             const idleId = getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion;
@@ -2128,7 +2343,14 @@ export default function App() {
         }
       }
     },
-    [applyEmotionState, lockedLanguage, personalityTraits, showMicPermissionToast, syncStatus]
+    [
+      applyEmotionState,
+      lockedLanguage,
+      personalityTraits,
+      stopFallbackAudio,
+      syncStatus,
+      tryPlayServerTtsFallback,
+    ]
   );
 
   const mode: NovaMode = resolveNovaMode(balance);
@@ -2263,6 +2485,7 @@ export default function App() {
           showSubtitles={subtitlesEnabled}
           needsTapToHear={subtitleNeedsTapToHear}
           canReplaySubtitle={canReplaySubtitle}
+          ttsError={subtitleTtsError}
           onReplaySubtitle={() => void handleReplaySubtitle()}
           disabled={!balanceLoaded}
           onToggleMic={handleToggleMic}
@@ -2348,6 +2571,7 @@ export default function App() {
         micLocked={timeExhausted}
         sendingText={sendingText}
         speakingMessageId={speakingMessageId}
+        listenErrors={listenErrors}
         onClose={() => setHistoryDrawerOpen(false)}
         onToggleMemory={(val) => void handleToggleMemory(val)}
         onToggleSubtitles={(val) => void handleToggleSubtitles(val)}

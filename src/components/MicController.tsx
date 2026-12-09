@@ -19,6 +19,7 @@ interface MicControllerProps {
   showSubtitles: boolean;
   needsTapToHear?: boolean;
   canReplaySubtitle?: boolean;
+  ttsError?: string | null;
   onReplaySubtitle?: () => void;
   disabled: boolean;
   onToggleMic: () => void;
@@ -33,6 +34,7 @@ export function MicController({
   showSubtitles,
   needsTapToHear = false,
   canReplaySubtitle = false,
+  ttsError = null,
   onReplaySubtitle,
   disabled,
   onToggleMic,
@@ -86,6 +88,15 @@ export function MicController({
                 <span>{needsTapToHear ? 'Tap to hear' : 'Listen'}</span>
               </button>
             </div>
+          )}
+          {ttsError && (
+            <p
+              role="status"
+              data-testid="subtitle-tts-error"
+              className="mt-1.5 text-[11px] font-medium text-amber-300"
+            >
+              {ttsError}
+            </p>
           )}
         </div>
       )}

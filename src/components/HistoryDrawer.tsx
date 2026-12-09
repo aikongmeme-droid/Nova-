@@ -61,6 +61,7 @@ interface HistoryDrawerProps {
   micLocked?: boolean;
   sendingText: boolean;
   speakingMessageId?: number | null;
+  listenErrors?: Record<number, string>;
   onClose: () => void;
   onToggleMemory: (enabled: boolean) => void;
   onToggleSubtitles: (enabled: boolean) => void;
@@ -161,6 +162,7 @@ export function HistoryDrawer({
   micLocked = false,
   sendingText,
   speakingMessageId,
+  listenErrors,
   onClose,
   onToggleMemory,
   onToggleSubtitles,
@@ -664,6 +666,7 @@ export function HistoryDrawer({
 
               const isAssistant = msg.role === 'assistant';
               const isPlaying = speakingMessageId === msg.id;
+              const listenError = listenErrors?.[msg.id] || '';
 
               return (
                 <Fragment key={msg.id}>
@@ -702,6 +705,7 @@ export function HistoryDrawer({
                               onClick={() => onListenMessage(msg)}
                               aria-label={isPlaying ? 'Stop' : 'Listen'}
                               aria-pressed={isPlaying}
+                              data-playing={String(isPlaying)}
                               data-testid="listen-message-button"
                               className={`inline-flex items-center gap-1.5 min-h-[28px] px-2.5 py-0.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                                 isPlaying
@@ -729,6 +733,15 @@ export function HistoryDrawer({
                             {formatMsgTime(msg.createdAt)}
                           </span>
                         </div>
+                        {listenError && (
+                          <p
+                            role="status"
+                            data-testid="listen-error-status"
+                            className="mt-1.5 text-[11px] font-medium text-amber-300 leading-snug"
+                          >
+                            {listenError}
+                          </p>
+                        )}
                       </div>
                     </div>
                   ) : (

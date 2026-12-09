@@ -180,18 +180,126 @@ test('SpeechSyncController onstart watchdog cancels stuck mobile TTS and resolve
   try {
     const controller = new SpeechSyncController('en-US');
     let timedOut = false;
+    let timeoutMsg = '';
     const res = await controller.speakWithSynthesis('Hello my friend', 'en-US', {
       startTimeoutMs: 320,
-      onStartTimeout: () => {
+      onStartTimeout: (msg) => {
         timedOut = true;
+        timeoutMsg = msg;
       },
     });
     assert.equal(timedOut, true);
     assert.equal(res.completed, false);
     assert.equal(res.didStart, false);
     assert.equal(res.reason, 'start-timeout');
+    assert.equal(timeoutMsg, 'No device voice installed');
+    assert.equal(res.errorMessage, 'No device voice installed');
     assert.ok(env.events.includes('cancel'));
     assert.equal(env.events[env.events.length - 1], 'cancel');
+  } finally {
+    env.restore();
+  }
+});
+
+test('SpeechSyncController captures utterance.onerror with error code and falls back to first available voice', async () => {
+  const env = setupMockSpeechEnvironment({
+    autoStartDelayMs: null,
+    voices: [
+      {
+        name: 'Google US English',
+        lang: 'en-US',
+        localService: false,
+        default: true,
+        voiceURI: 'en-us',
+      },
+    ],
+  });
+  try {
+    const controller = new SpeechSyncController('ru-RU');
+    let capturedErr = '';
+    const speakPromise = controller.speakWithSynthesis('Привет, как дела?', 'ru-RU', {
+      startTimeoutMs: 500,
+      onError: (msg) => {
+        capturedErr = msg;
+      },
+    });
+    assert.equal(env.spoken[0].voice?.lang, 'en-US');
+    (env.spoken[0].onerror as ((ev: { error?: string }) => void) | null)?.({
+      error: 'not-allowed',
+    });
+    const res = await speakPromise;
+    assert.equal(res.completed, false);
+    assert.equal(res.reason, 'error');
+    assert.equal(res.errorCode, 'not-allowed');
+    assert.equal(res.errorMessage, 'TTS unavailable: not-allowed');
+    assert.equal(capturedErr, 'TTS unavailable: not-allowed');
+  } finally {
+    env.restore();
+  }
+});
+
+test('SpeechSyncController prevents duplicate SpeechRecognition instances and suppresses echo while speaking', () => {
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+  let spawnCount = 0;
+  type RecHandle = {
+    onresult: ((ev: unknown) => void) | null;
+  };
+  let activeRec: RecHandle | null = null;
+
+  class MockSpeechRecognition {
+    lang = 'en-US';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    constructor() {
+      spawnCount += 1;
+    }
+    start() {
+      activeRec = this;
+    }
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockSpeechRecognition;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const transcripts: string[] = [];
+    controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: (t) => transcripts.push(t),
+    });
+    // Calling startRecognition again with the same language must NOT spawn a duplicate instance
+    controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: (t) => transcripts.push(t),
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(controller.getSessionState().callActive, true);
+    assert.equal(controller.getSessionState().isListening, true);
+
+    // Start speaking -> pauses recognition and marks isSpeaking=true
+    void controller.speakWithSynthesis('Testing output', 'en-US', { startTimeoutMs: 400 });
+    assert.equal(controller.getSessionState().isSpeaking, true);
+    assert.equal(controller.getSessionState().isListening, false);
+
+    // Even if a delayed onresult fires from the old recognition handle, it must be ignored
+    const rec = activeRec as RecHandle | null;
+    rec?.onresult?.({
+      resultIndex: 0,
+      results: [Object.assign([{ transcript: 'Echo of Nova' }], { isFinal: true })],
+    });
+    assert.deepEqual(transcripts, []);
+
+    controller.stopRecognition();
+    controller.cancelSynthesis();
+    assert.equal(controller.getSessionState().callActive, false);
   } finally {
     env.restore();
   }

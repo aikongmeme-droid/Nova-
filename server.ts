@@ -865,16 +865,20 @@ async function startServer() {
       memoryEnabled,
       subtitlesEnabled,
       lockedLanguage,
+      practice_language,
       personalityArchetype,
       resetPersonalityTraits,
     } = req.body ?? {};
+    const nextLockedLanguage =
+      lockedLanguage === null || typeof lockedLanguage === 'string'
+        ? lockedLanguage
+        : typeof practice_language === 'string' && practice_language.trim()
+          ? practice_language.trim()
+          : undefined;
     const settings = updateUserSettings(userId, {
       memoryEnabled: typeof memoryEnabled === 'boolean' ? memoryEnabled : undefined,
       subtitlesEnabled: typeof subtitlesEnabled === 'boolean' ? subtitlesEnabled : undefined,
-      lockedLanguage:
-        lockedLanguage === null || typeof lockedLanguage === 'string'
-          ? lockedLanguage
-          : undefined,
+      lockedLanguage: nextLockedLanguage,
       personalityArchetype:
         typeof personalityArchetype === 'string'
           ? normalizePersonalityArchetype(personalityArchetype)
