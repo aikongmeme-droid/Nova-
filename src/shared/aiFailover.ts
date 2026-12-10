@@ -32,11 +32,12 @@ export const CLOUDFLARE_AI_MAX_TOKENS = 220;
 export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
 export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
+export const DEFAULT_GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
 export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen3.8-27b';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
 export const CASCADE_PROVIDER_TIMEOUT_MS = 4000;
-export const CASCADE_VISION_TIMEOUT_MS = 6500;
+export const CASCADE_VISION_TIMEOUT_MS = 8500;
 
 export interface CloudflareAiBinding {
   run: (
@@ -58,6 +59,7 @@ export interface AiFailoverEnvConfig {
   GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
+  GROQ_VISION_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
   MISTRAL_API_KEY?: string;
   MISTRAL_MODEL?: string;
@@ -429,15 +431,18 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
 }
 
 /**
- * Builds the 3-level Vision failover chain for food photo calorie & ingredient analysis:
- * 1. Gemini Vision (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash`)
- * 2. Mistral Vision (`pixtral-12b-latest`)
- * 3. OpenRouter Vision (`openrouter/free`)
+ * Builds the 4-level Vision failover chain for food photo calorie & ingredient analysis:
+ * 1. Gemini multimodal (`gemini-3.8-flash` -> `gemini-3.5-flash-lite` -> `gemma-4-31b-it` -> `gemini-2.5-flash` -> `gemini-2.5-flash-lite`)
+ * 2. Groq Vision (`meta-llama/llama-4-scout-17b-16e-instruct`)
+ * 3. Mistral Vision (`pixtral-12b-latest`)
+ * 4. OpenRouter Vision (`openrouter/free`)
  */
 export function buildAiVisionAttempts(
   env: AiFailoverEnvConfig
-): Array<GeminiAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget> {
-  const attempts: Array<GeminiAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget> = [];
+): Array<GeminiAttemptTarget | GroqAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget> {
+  const attempts: Array<
+    GeminiAttemptTarget | GroqAttemptTarget | MistralAttemptTarget | OpenRouterAttemptTarget
+  > = [];
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
   const explicitGeminiModel = cleanEnvValue(env.GEMINI_MODEL);
 
@@ -446,10 +451,11 @@ export function buildAiVisionAttempts(
       ...(explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith('gemma-')
         ? [explicitGeminiModel]
         : []),
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemma-4-31b-it',
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
-      'gemini-3.5-flash-lite',
-      'gemini-3.8-flash',
     ];
     const seen = new Set<string>();
     const labels: Array<GeminiAttemptTarget['label']> = [
@@ -457,6 +463,7 @@ export function buildAiVisionAttempts(
       'gemini_secondary',
       'gemini_tertiary',
       'gemini_quaternary',
+      'gemini_fallback',
     ];
     let idx = 0;
     for (const model of visionModels) {
@@ -474,11 +481,24 @@ export function buildAiVisionAttempts(
     }
   }
 
+  const groqKey = cleanEnvValue(env.GROQ_API_KEY);
+  if (groqKey) {
+    attempts.push({
+      provider: 'groq',
+      usedKey: geminiKey ? 'key2' : 'key1',
+      label: 'groq_primary',
+      apiKey: groqKey,
+      model: cleanEnvValue(env.GROQ_VISION_MODEL) || DEFAULT_GROQ_VISION_MODEL,
+      whisperModel: cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL,
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS,
+    });
+  }
+
   const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
   if (mistralKey) {
     attempts.push({
       provider: 'mistral',
-      usedKey: geminiKey ? 'key2' : 'key1',
+      usedKey: geminiKey || groqKey ? 'key2' : 'key1',
       label: 'mistral_vision',
       apiKey: mistralKey,
       model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
@@ -490,7 +510,7 @@ export function buildAiVisionAttempts(
   if (openRouterKey) {
     attempts.push({
       provider: 'openrouter',
-      usedKey: geminiKey || mistralKey ? 'key2' : 'key1',
+      usedKey: geminiKey || groqKey || mistralKey ? 'key2' : 'key1',
       label: 'openrouter_vision',
       apiKey: openRouterKey,
       model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,

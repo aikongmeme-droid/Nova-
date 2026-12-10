@@ -2,10 +2,42 @@ export interface PreparedFoodPhoto {
   base64: string;
   mimeType: string;
   previewUrl: string;
+  imageHash: string;
+  approxBytes: number;
 }
 
-const MAX_IMAGE_DIMENSION = 1024;
+export const FOOD_PHOTO_MAX_DIMENSION = 768;
+export const FOOD_PHOTO_JPEG_QUALITY = 0.75;
 const MAX_RAW_FILE_BYTES = 18 * 1024 * 1024;
+
+export function isSupportedFoodImageFile(file?: Pick<File, 'type' | 'name'> | null): boolean {
+  if (!file) return false;
+  if (typeof file.type === 'string' && file.type.startsWith('image/')) return true;
+  if (!file.type && typeof file.name === 'string') {
+    return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name);
+  }
+  return false;
+}
+
+/**
+ * Computes a fast deterministic 64-bit hex fingerprint over compressed image base64
+ * for instant duplicate-scan cache hits without redundant API calls.
+ */
+export function computeFoodPhotoHash(base64: string): string {
+  const clean = (base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const step = clean.length > 16_000 ? Math.max(1, Math.floor(clean.length / 8000)) : 1;
+  for (let i = 0; i < clean.length; i += step) {
+    const code = clean.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + (i & 255);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const lenHex = clean.length.toString(16).padStart(6, '0');
+  return `${lenHex}-${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -31,12 +63,16 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
+function approxBase64Bytes(base64: string): number {
+  return Math.floor((base64.length * 3) / 4);
+}
+
 /**
- * Compresses & downscales a selected food photo into a compact JPEG payload
- * suitable for fast mobile Telegram WebView & Cloudflare Worker vision requests.
+ * Compresses & downscales a selected food photo via Canvas to max 768px and JPEG quality 0.75
+ * (~80-150KB) for fast mobile Telegram WebView uploads and low-token vision calls.
  */
 export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPhoto> {
-  if (!file || !file.type.startsWith('image/')) {
+  if (!isSupportedFoodImageFile(file)) {
     throw new Error('Please choose an image file (JPG, PNG, or WebP).');
   }
   if (file.size > MAX_RAW_FILE_BYTES) {
@@ -52,6 +88,8 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
       base64: rawBase64,
       mimeType: file.type || 'image/jpeg',
       previewUrl: rawDataUrl,
+      imageHash: computeFoodPhotoHash(rawBase64),
+      approxBytes: approxBase64Bytes(rawBase64),
     };
   }
 
@@ -59,7 +97,7 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
     const img = await loadImageElement(rawDataUrl);
     const srcW = img.naturalWidth || img.width || 1;
     const srcH = img.naturalHeight || img.height || 1;
-    const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(srcW, srcH));
+    const scale = Math.min(1, FOOD_PHOTO_MAX_DIMENSION / Math.max(srcW, srcH));
     const targetW = Math.max(1, Math.round(srcW * scale));
     const targetH = Math.max(1, Math.round(srcH * scale));
 
@@ -72,11 +110,13 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
         base64: rawBase64,
         mimeType: file.type || 'image/jpeg',
         previewUrl: rawDataUrl,
+        imageHash: computeFoodPhotoHash(rawBase64),
+        approxBytes: approxBase64Bytes(rawBase64),
       };
     }
 
     ctx.drawImage(img, 0, 0, targetW, targetH);
-    const compressedUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const compressedUrl = canvas.toDataURL('image/jpeg', FOOD_PHOTO_JPEG_QUALITY);
     const outComma = compressedUrl.indexOf(',');
     const outBase64 = outComma >= 0 ? compressedUrl.slice(outComma + 1) : compressedUrl;
 
@@ -85,6 +125,8 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
         base64: rawBase64,
         mimeType: file.type || 'image/jpeg',
         previewUrl: rawDataUrl,
+        imageHash: computeFoodPhotoHash(rawBase64),
+        approxBytes: approxBase64Bytes(rawBase64),
       };
     }
 
@@ -92,12 +134,16 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
       base64: outBase64,
       mimeType: 'image/jpeg',
       previewUrl: compressedUrl,
+      imageHash: computeFoodPhotoHash(outBase64),
+      approxBytes: approxBase64Bytes(outBase64),
     };
   } catch {
     return {
       base64: rawBase64,
       mimeType: file.type || 'image/jpeg',
       previewUrl: rawDataUrl,
+      imageHash: computeFoodPhotoHash(rawBase64),
+      approxBytes: approxBase64Bytes(rawBase64),
     };
   }
 }

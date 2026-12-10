@@ -83,6 +83,10 @@ import {
   callOpenAICompat,
 } from './aiCascade';
 import {
+  analyzeFoodPhotoWithCascade,
+  uint8ArrayToBase64,
+} from './foodVision';
+import {
   callGroqChatFallback,
   transcribeWithGroqWhisper,
   type EdgeChatTurnOutput,
@@ -2497,6 +2501,30 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       }
 
       if (attempt.provider === 'groq') {
+        if (hasImage) {
+          const res = await callOpenAICompat({
+            name: attempt.label,
+            url: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: attempt.apiKey,
+            model: attempt.model,
+            systemPrompt: cascadeSysPrompt,
+            messages: cascadeMessages,
+            imageBase64: cleanImageBase64,
+            mimeType: imageMimeType,
+            maxTokens: maxCascadeTokens,
+            timeoutMs: attempt.timeoutMs,
+          });
+          return {
+            output: buildStructuredCascadeTurnOutput(
+              res.text,
+              params.textInput || 'Food photo',
+              fallbackLang
+            ),
+            usedProvider: 'groq',
+            usedKey: attempt.usedKey,
+          };
+        }
+
         const output = await callGroqChatFallback({
           apiKey: attempt.apiKey,
           model: attempt.model,
@@ -4447,6 +4475,138 @@ export async function handleEdgeApiRequest(
                 paidSeconds: currentBal.paidSeconds,
               }
             : {}),
+        },
+        200
+      );
+    }
+  }
+
+  if (pathname === '/api/analyze-food' && request.method === 'POST') {
+    try {
+      const contentType = (request.headers.get('content-type') || '').toLowerCase();
+      let payloadBody: Record<string, unknown> = {};
+      let rawImageBase64 = '';
+      let imageMimeType = 'image/jpeg';
+
+      if (contentType.includes('multipart/form-data')) {
+        const form = await request.formData();
+        for (const [k, v] of form.entries()) {
+          if (typeof v === 'string') {
+            payloadBody[k] = v;
+          }
+        }
+        const maybeFile =
+          form.get('image') ?? form.get('photo') ?? form.get('file');
+        if (maybeFile && typeof maybeFile !== 'string') {
+          const buf = new Uint8Array(await maybeFile.arrayBuffer());
+          rawImageBase64 = uint8ArrayToBase64(buf);
+          imageMimeType = maybeFile.type || 'image/jpeg';
+        } else if (typeof payloadBody.imageBase64 === 'string') {
+          rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+        }
+      } else {
+        payloadBody = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        if (typeof payloadBody.imageBase64 === 'string') {
+          rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+        }
+        imageMimeType =
+          (typeof payloadBody.imageMimeType === 'string' && payloadBody.imageMimeType.trim()) ||
+          (typeof payloadBody.mimeType === 'string' && payloadBody.mimeType.trim()) ||
+          'image/jpeg';
+      }
+
+      const userId = await authenticateEdgeRequest(
+        request,
+        url,
+        payloadBody,
+        botToken,
+        sessionSecret
+      );
+      if (!userId) {
+        return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
+      }
+
+      if (!rawImageBase64) {
+        return edgeJsonResponse(
+          { ok: false, error: 'Food image is required.', minutesDeducted: false },
+          400
+        );
+      }
+      if (rawImageBase64.length > 6_000_000) {
+        return edgeJsonResponse(
+          {
+            ok: false,
+            error: 'Photo is too large. Please pick a smaller image.',
+            minutesDeducted: false,
+          },
+          400
+        );
+      }
+
+      if (!hasAnyAiProviderConfigured(env)) {
+        return edgeJsonResponse(
+          {
+            ok: false,
+            error: 'AI API keys are not configured on the server.',
+            minutesDeducted: false,
+          },
+          200
+        );
+      }
+
+      const tz = Number(payloadBody.tzOffsetMinutes) || 0;
+      const { record } = await getOrCreateUserRecord(kv, userId, tz);
+
+      const requestedNative =
+        (typeof payloadBody.nativeLanguage === 'string' && payloadBody.nativeLanguage.trim()) ||
+        (typeof payloadBody.native_language === 'string' && payloadBody.native_language.trim()) ||
+        record.native_language ||
+        record.nativeLanguage ||
+        record.language ||
+        null;
+      const requestedLocked =
+        (typeof payloadBody.lockedLanguage === 'string' && payloadBody.lockedLanguage.trim()) ||
+        (typeof payloadBody.practiceLanguage === 'string' && payloadBody.practiceLanguage.trim()) ||
+        record.settings?.lockedLanguage ||
+        record.practice_language ||
+        null;
+      const caption =
+        (typeof payloadBody.caption === 'string' && payloadBody.caption.trim()) ||
+        (typeof payloadBody.textInput === 'string' && payloadBody.textInput.trim()) ||
+        undefined;
+
+      const visionResult = await analyzeFoodPhotoWithCascade({
+        imageBase64: rawImageBase64,
+        imageMimeType,
+        caption,
+        nativeLanguage: requestedNative,
+        lockedLanguage: requestedLocked,
+        env,
+      });
+
+      const emotionId = inferEmotionFromText(
+        visionResult.analysis.summaryText,
+        'assistant'
+      ).id;
+
+      return edgeJsonResponse({
+        ok: true,
+        provider: visionResult.provider,
+        model: visionResult.model,
+        usedKey: visionResult.usedKey,
+        analysis: visionResult.analysis,
+        reply: visionResult.analysis.summaryText,
+        replyLanguage: visionResult.analysis.language,
+        emotionId,
+        minutesDeducted: false,
+      });
+    } catch (err) {
+      console.error('[NOVA /api/analyze-food] Handler error:', formatFriendlyAiError(err));
+      return edgeJsonResponse(
+        {
+          ok: false,
+          error: formatFriendlyAiError(err),
+          minutesDeducted: false,
         },
         200
       );

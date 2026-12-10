@@ -4,6 +4,10 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
+import {
+  analyzeFoodPhotoWithCascade,
+  parseMultipartFormDataBuffer,
+} from './src/shared/foodVision';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
@@ -878,6 +882,117 @@ async function startServer() {
 
   app.post('/api/chat', handleChatRequest);
   app.post('/api/chat/turn', handleChatRequest);
+
+  app.post(
+    '/api/analyze-food',
+    express.raw({ type: 'multipart/form-data', limit: '8mb' }),
+    async (req, res) => {
+      try {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        let payloadBody: Record<string, unknown> = {};
+        let rawImageBase64 = '';
+        let imageMimeType = 'image/jpeg';
+
+        if (contentType.includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
+          const parsedMultipart = parseMultipartFormDataBuffer(req.body, String(req.headers['content-type'] || ''));
+          payloadBody = { ...parsedMultipart.fields };
+          if (parsedMultipart.file) {
+            rawImageBase64 = parsedMultipart.file.buffer.toString('base64');
+            imageMimeType = parsedMultipart.file.mimeType || 'image/jpeg';
+          } else if (typeof payloadBody.imageBase64 === 'string') {
+            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+          }
+          // Attach parsed multipart fields to req.body so authenticateExistingRequest can inspect tgInitData/sessionToken/userId
+          req.body = payloadBody;
+        } else {
+          payloadBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+          if (typeof payloadBody.imageBase64 === 'string') {
+            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+          }
+          imageMimeType =
+            (typeof payloadBody.imageMimeType === 'string' && payloadBody.imageMimeType.trim()) ||
+            (typeof payloadBody.mimeType === 'string' && payloadBody.mimeType.trim()) ||
+            'image/jpeg';
+        }
+
+        const userId = authenticateExistingRequest(req);
+        if (!userId) {
+          res.status(401).json({ ok: false, error: 'Unauthorized session' });
+          return;
+        }
+
+        if (!rawImageBase64) {
+          res.status(400).json({ ok: false, error: 'Food image is required.', minutesDeducted: false });
+          return;
+        }
+        if (rawImageBase64.length > 6_000_000) {
+          res.status(400).json({
+            ok: false,
+            error: 'Photo is too large. Please pick a smaller image.',
+            minutesDeducted: false,
+          });
+          return;
+        }
+
+        if (!hasAnyAiProviderConfigured(process.env)) {
+          res.status(200).json({
+            ok: false,
+            error: 'AI API keys are not configured on the server.',
+            minutesDeducted: false,
+          });
+          return;
+        }
+
+        const settings = getUserSettings(userId);
+        const requestedNative =
+          (typeof payloadBody.nativeLanguage === 'string' && payloadBody.nativeLanguage.trim()) ||
+          (typeof payloadBody.native_language === 'string' && payloadBody.native_language.trim()) ||
+          null;
+        const requestedLocked =
+          (typeof payloadBody.lockedLanguage === 'string' && payloadBody.lockedLanguage.trim()) ||
+          (typeof payloadBody.practiceLanguage === 'string' && payloadBody.practiceLanguage.trim()) ||
+          settings.lockedLanguage ||
+          null;
+        const caption =
+          (typeof payloadBody.caption === 'string' && payloadBody.caption.trim()) ||
+          (typeof payloadBody.textInput === 'string' && payloadBody.textInput.trim()) ||
+          undefined;
+
+        const visionResult = await analyzeFoodPhotoWithCascade({
+          imageBase64: rawImageBase64,
+          imageMimeType,
+          caption,
+          nativeLanguage: requestedNative,
+          lockedLanguage: requestedLocked,
+          env: process.env,
+        });
+
+        const emotionId = inferEmotionFromText(
+          visionResult.analysis.summaryText,
+          'assistant'
+        ).id;
+
+        res.status(200).json({
+          ok: true,
+          provider: visionResult.provider,
+          model: visionResult.model,
+          usedKey: visionResult.usedKey,
+          analysis: visionResult.analysis,
+          reply: visionResult.analysis.summaryText,
+          replyLanguage: visionResult.analysis.language,
+          emotionId,
+          minutesDeducted: false,
+        });
+      } catch (err) {
+        console.warn('Food analysis fallback:', formatFriendlyAiError(err));
+        res.status(200).json({
+          ok: false,
+          error: formatFriendlyAiError(err),
+          minutesDeducted: false,
+        });
+      }
+    }
+  );
 
   app.get('/api/history', (req, res) => {
     const userId = authenticateExistingRequest(req);

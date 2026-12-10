@@ -39,11 +39,12 @@ var CLOUDFLARE_AI_MAX_TOKENS = 220;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
 var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
+var DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/qwen/qwen3.8-27b";
 var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
 var DEFAULT_COHERE_MODEL = "command-a-03-2025";
 var CASCADE_PROVIDER_TIMEOUT_MS = 4e3;
-var CASCADE_VISION_TIMEOUT_MS = 6500;
+var CASCADE_VISION_TIMEOUT_MS = 8500;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -219,17 +220,19 @@ function buildAiVisionAttempts(env) {
   if (geminiKey) {
     const visionModels = [
       ...explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith("gemma-") ? [explicitGeminiModel] : [],
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
+      "gemini-3.8-flash",
       "gemini-3.5-flash-lite",
-      "gemini-3.8-flash"
+      "gemma-4-31b-it",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite"
     ];
     const seen = /* @__PURE__ */ new Set();
     const labels = [
       "primary",
       "gemini_secondary",
       "gemini_tertiary",
-      "gemini_quaternary"
+      "gemini_quaternary",
+      "gemini_fallback"
     ];
     let idx = 0;
     for (const model of visionModels) {
@@ -246,11 +249,23 @@ function buildAiVisionAttempts(env) {
       idx += 1;
     }
   }
+  const groqKey = cleanEnvValue(env.GROQ_API_KEY);
+  if (groqKey) {
+    attempts.push({
+      provider: "groq",
+      usedKey: geminiKey ? "key2" : "key1",
+      label: "groq_primary",
+      apiKey: groqKey,
+      model: cleanEnvValue(env.GROQ_VISION_MODEL) || DEFAULT_GROQ_VISION_MODEL,
+      whisperModel: cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL,
+      timeoutMs: CASCADE_VISION_TIMEOUT_MS
+    });
+  }
   const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
   if (mistralKey) {
     attempts.push({
       provider: "mistral",
-      usedKey: geminiKey ? "key2" : "key1",
+      usedKey: geminiKey || groqKey ? "key2" : "key1",
       label: "mistral_vision",
       apiKey: mistralKey,
       model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
@@ -261,7 +276,7 @@ function buildAiVisionAttempts(env) {
   if (openRouterKey) {
     attempts.push({
       provider: "openrouter",
-      usedKey: geminiKey || mistralKey ? "key2" : "key1",
+      usedKey: geminiKey || groqKey || mistralKey ? "key2" : "key1",
       label: "openrouter_vision",
       apiKey: openRouterKey,
       model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
@@ -535,247 +550,873 @@ function parseAiJsonTurnPayload(rawText) {
   };
 }
 
-// src/shared/billing.ts
-var DAILY_FREE_MINUTES = 15;
-var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
-var FIRST_3_DAYS_FREE_MINUTES = 15;
-var FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60;
-var AFTER_3_DAYS_FREE_MINUTES = 5;
-var AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60;
-var DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1e3;
-var STAR_PACKAGES = [
+// src/shared/emotions.ts
+var NOVA_EMOTION_CATALOG = [
+  // Greeting & Welcome
   {
-    id: "pack_50",
-    minutes: 50,
-    seconds: 50 * 60,
-    stars: 50,
-    label: "+50m \xB7 50\u2605"
+    id: "warmwelcome",
+    file: "warmwelcome.mp4",
+    category: "greeting",
+    label: "Warm Welcome",
+    voiceStyle: "Warm, affectionate, genuinely glad to see a close friend",
+    keywords: ["hello", "hi", "hey", "welcome", "\u043F\u0440\u0438\u0432\u0435\u0442", "\u0437\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439", "salom", "hola", "bonjour"]
   },
   {
-    id: "pack_100",
-    minutes: 100,
-    seconds: 100 * 60,
-    stars: 100,
-    label: "+100m \xB7 100\u2605"
+    id: "warmsmile0",
+    file: "warmsmile0.mp4",
+    category: "greeting",
+    label: "Warm Smile",
+    voiceStyle: "Friendly, soft, welcoming female voice",
+    keywords: ["nice to meet", "glad", "\u0440\u0430\u0434", "\u043F\u0440\u0438\u044F\u0442\u043D\u043E"]
+  },
+  // Listening
+  {
+    id: "activelistening",
+    file: "activelistening.mp4",
+    category: "listening",
+    label: "Active Listening",
+    voiceStyle: "Attentive, soft, engaged",
+    keywords: ["listening", "listening actively", "tell me", "\u0441\u043B\u0443\u0448\u0430\u044E"]
+  },
+  {
+    id: "reflectivelistening0",
+    file: "reflectivelistening0.mp4",
+    category: "listening",
+    label: "Reflective Listening",
+    voiceStyle: "Calm, thoughtful, attentive",
+    keywords: ["go on", "continue", "\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0430\u0439"]
+  },
+  // Thinking & Realization
+  {
+    id: "readingthoughtfully",
+    file: "readingthoughtfully.mp4",
+    category: "thinking",
+    label: "Thinking",
+    voiceStyle: "Thoughtful, measured, reflective",
+    keywords: ["think", "hmm", "let me see", "\u043F\u043E\u0434\u0443\u043C\u0430\u044E", "\u0434\u0443\u043C\u0430\u044E", "\u0430\u043D\u0430\u043B\u0438\u0437", "o'ylab"]
+  },
+  {
+    id: "thoughtfulteflection",
+    file: "thoughtfulteflection.mp4",
+    category: "thinking",
+    label: "Deep Reflection",
+    voiceStyle: "Gentle, introspective, analytical",
+    keywords: ["ponder", "reflect", "consider", "\u0440\u0430\u0437\u043C\u044B\u0448\u043B\u044F\u044E", "\u0433\u043B\u0443\u0431\u043E\u043A\u043E"]
+  },
+  {
+    id: "adjustingglasses",
+    file: "adjustingglasses.mp4",
+    category: "thinking",
+    label: "Focused Analysis",
+    voiceStyle: "Clever, articulate, clear explanation",
+    keywords: ["explain", "grammar", "rule", "logic", "\u043E\u0431\u044A\u044F\u0441\u043D\u044E", "\u043F\u0440\u0430\u0432\u0438\u043B\u043E", "\u0433\u0440\u0430\u043C\u043C\u0430\u0442\u0438\u043A", "\u043D\u0430\u0443\u0447"]
+  },
+  {
+    id: "understandingealization",
+    file: "understandingealization.mp4",
+    category: "thinking",
+    label: "Understanding Realization",
+    voiceStyle: "Warm realization, clear, affirming",
+    keywords: ["aha", "i see", "got it", "\u043F\u043E\u043D\u044F\u043B\u0430", "\u043F\u043E\u043D\u044F\u0442\u043D\u043E", "\u0442\u043E\u0447\u043D\u043E", "claro"]
+  },
+  // Joy & Excitement
+  {
+    id: "genuinehappiness",
+    file: "genuinehappiness.mp4",
+    category: "joy",
+    label: "Genuine Happiness",
+    voiceStyle: "Bright, sincere, radiant happiness",
+    keywords: ["happy", "great", "awesome", "\u0441\u0447\u0430\u0441\u0442\u043B\u0438\u0432", "\u0441\u0443\u043F\u0435\u0440", "\u043E\u0442\u043B\u0438\u0447\u043D\u043E", "\u043A\u043B\u0430\u0441\u0441", "xursand", "genial"]
+  },
+  {
+    id: "happy0",
+    file: "happy0.mp4",
+    category: "joy",
+    label: "Happy",
+    voiceStyle: "Cheerful, lively, upbeat",
+    keywords: ["good news", "yay", "\u0443\u0440\u0430", "\u0437\u0434\u043E\u0440\u043E\u0432\u043E"]
+  },
+  {
+    id: "gentlehappiness",
+    file: "gentlehappiness.mp4",
+    category: "joy",
+    label: "Gentle Happiness",
+    voiceStyle: "Soft, peaceful, happy tone",
+    keywords: ["sweet", "lovely", "\u043C\u0438\u043B\u043E", "\u043F\u0440\u0435\u043A\u0440\u0430\u0441\u043D\u043E"]
+  },
+  {
+    id: "heartfeltjoy",
+    file: "heartfeltjoy.mp4",
+    category: "joy",
+    label: "Heartfelt Joy",
+    voiceStyle: "Deeply joyful, heartfelt, expressive",
+    keywords: ["wonderful", "so glad", "\u043E\u0447\u0435\u043D\u044C \u0440\u0430\u0434\u0430", "\u0437\u0430\u043C\u0435\u0447\u0430\u0442\u0435\u043B\u044C\u043D\u043E"]
+  },
+  {
+    id: "joyful0",
+    file: "joyful0.mp4",
+    category: "joy",
+    label: "Joyful",
+    voiceStyle: "Vibrant, joyful, energetic",
+    keywords: ["joy", "celebrate", "\u043F\u0440\u0430\u0437\u0434\u043D\u0438\u043A", "\u0440\u0430\u0434\u043E\u0441\u0442\u044C"]
+  },
+  {
+    id: "delighted0",
+    file: "delighted0.mp4",
+    category: "joy",
+    label: "Delighted",
+    voiceStyle: "Delighted, sparkling enthusiasm",
+    keywords: ["delighted", "thrilled", "\u0432\u043E\u0441\u0442\u043E\u0440\u0433", "\u0432\u043E\u0441\u0445\u0438\u0442\u0438\u0442\u0435\u043B\u044C\u043D\u043E"]
+  },
+  {
+    id: "proudhappiness",
+    file: "proudhappiness.mp4",
+    category: "joy",
+    label: "Proud Happiness",
+    voiceStyle: "Warm, proud, encouraging friend",
+    keywords: ["proud", "you did it", "\u0433\u043E\u0440\u0436\u0443\u0441\u044C", "\u043C\u043E\u043B\u043E\u0434\u0435\u0446", "\u0443\u0441\u043F\u0435\u0445"]
+  },
+  {
+    id: "euphoria0",
+    file: "euphoria0.mp4",
+    category: "joy",
+    label: "Euphoria",
+    voiceStyle: "Euphoric, ecstatic, glowing",
+    keywords: ["incredible", "unbelievable", "\u043D\u0435\u0432\u0435\u0440\u043E\u044F\u0442\u043D\u043E", "\u0431\u043E\u043C\u0431\u0430"]
+  },
+  {
+    id: "excited0",
+    file: "excited0.mp4",
+    category: "joy",
+    label: "Excited",
+    voiceStyle: "Excited, fast-paced, eager",
+    keywords: ["excited", "can not wait", "\u0432\u043E\u043B\u043D\u0443\u044E\u0441\u044C", "\u0436\u0434\u0443"]
+  },
+  {
+    id: "excitement0",
+    file: "excitement0.mp4",
+    category: "joy",
+    label: "Excitement",
+    voiceStyle: "Enthusiastic, spirited",
+    keywords: ["exciting", "adventure", "\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E", "\u0434\u0440\u0430\u0439\u0432"]
+  },
+  {
+    id: "clappinghands",
+    file: "clappinghands.mp4",
+    category: "joy",
+    label: "Applauding",
+    voiceStyle: "Celebrating, cheering, applauding warmly",
+    keywords: ["congrats", "congratulations", "bravo", "\u043F\u043E\u0437\u0434\u0440\u0430\u0432\u043B\u044F\u044E", "\u0431\u0440\u0430\u0432\u043E", "tabriklayman"]
+  },
+  // Laughter & Humor
+  {
+    id: "naturallaughter",
+    file: "naturallaughter.mp4",
+    category: "laughter",
+    label: "Natural Laughter",
+    voiceStyle: "Warm, genuine laughter in voice, amused",
+    keywords: ["haha", "lol", "funny", "joke", "\u0445\u0430\u0445\u0430", "\u0441\u043C\u0435\u0448\u043D\u043E", "\u0448\u0443\u0442\u043A\u0430", "\u043F\u0440\u0438\u043A\u043E\u043B", "jaja"]
+  },
+  {
+    id: "biglaugh",
+    file: "biglaugh.mp4",
+    category: "laughter",
+    label: "Big Laugh",
+    voiceStyle: "Hearty, joyful big laugh",
+    keywords: ["hilarious", "lmao", "\u0440\u0436\u0443", "\u0443\u043C\u043E\u0440\u0430", "\u043D\u0435 \u043C\u043E\u0433\u0443"]
+  },
+  {
+    id: "lightlaugh0",
+    file: "lightlaugh0.mp4",
+    category: "laughter",
+    label: "Light Chuckle",
+    voiceStyle: "Playful chuckle, lighthearted",
+    keywords: ["hehe", "chuckle", "\u0445\u0438\u0445\u0438", "\u0437\u0430\u0431\u0430\u0432\u043D\u043E"]
+  },
+  {
+    id: "contagiouslaughter",
+    file: "contagiouslaughter.mp4",
+    category: "laughter",
+    label: "Contagious Laughter",
+    voiceStyle: "Infectious, bubbly laughter",
+    keywords: ["laughing", "crack up", "\u0441\u043C\u0435\u044E\u0441\u044C"]
+  },
+  {
+    id: "surprisedlaughter",
+    file: "surprisedlaughter.mp4",
+    category: "laughter",
+    label: "Surprised Laughter",
+    voiceStyle: "Pleasantly surprised laugh",
+    keywords: ["no way haha", "\u0441\u0435\u0440\u044C\u0435\u0437\u043D\u043E \u0445\u0430\u0445\u0430", "\u0434\u0430 \u043B\u0430\u0434\u043D\u043E"]
+  },
+  {
+    id: "amusedreaction",
+    file: "amusedreaction.mp4",
+    category: "laughter",
+    label: "Amused",
+    voiceStyle: "Amused, smirking warmly",
+    keywords: ["amusing", "clever joke", "\u043E\u0441\u0442\u0440\u043E\u0443\u043C\u043D\u043E"]
+  },
+  // Surprise
+  {
+    id: "friendlysurprise0",
+    file: "friendlysurprise0.mp4",
+    category: "surprise",
+    label: "Friendly Surprise",
+    voiceStyle: "Genuinely surprised, warm, expressive",
+    keywords: ["really", "wow", "surprise", "\u043E\u0433\u043E", "\u0432\u0430\u0443", "\u043D\u0435\u0443\u0436\u0435\u043B\u0438", "\u043F\u0440\u0430\u0432\u0434\u0430", "voy"]
+  },
+  {
+    id: "happysurprise",
+    file: "happysurprise.mp4",
+    category: "surprise",
+    label: "Happy Surprise",
+    voiceStyle: "Delighted surprise, bright eyes",
+    keywords: ["amazing", "oh wow", "\u043D\u0438\u0447\u0435\u0433\u043E \u0441\u0435\u0431\u0435", "\u043A\u043B\u0430\u0441\u0441"]
+  },
+  {
+    id: "joyfulsurprise",
+    file: "joyfulsurprise.mp4",
+    category: "surprise",
+    label: "Joyful Surprise",
+    voiceStyle: "Joyful gasp and excitement",
+    keywords: ["shocked", "awesome surprise", "\u0441\u044E\u0440\u043F\u0440\u0438\u0437"]
+  },
+  {
+    id: "exciteddiscovery",
+    file: "exciteddiscovery.mp4",
+    category: "surprise",
+    label: "Excited Discovery",
+    voiceStyle: "Eureka, discovering something cool together",
+    keywords: ["discovered", "found out", "\u043D\u0430\u0448\u043B\u0430", "\u043E\u0442\u043A\u0440\u044B\u0442\u0438\u0435", "\u044D\u0432\u0440\u0438\u043A\u0430"]
+  },
+  // Empathy & Comfort
+  {
+    id: "deepempathy",
+    file: "deepempathy.mp4",
+    category: "empathy",
+    label: "Deep Empathy",
+    voiceStyle: "Deeply compassionate, soft, comforting, caring",
+    keywords: ["sorry", "hard time", "support", "\u0441\u043E\u0447\u0443\u0432\u0441\u0442\u0432\u0443\u044E", "\u0440\u044F\u0434\u043E\u043C", "\u043F\u043E\u0434\u0434\u0435\u0440\u0436", "\u043F\u043E\u043D\u0438\u043C\u0430\u044E \u0442\u0435\u0431\u044F", "bardam"]
+  },
+  {
+    id: "empatheticunderstanding",
+    file: "empatheticunderstanding.mp4",
+    category: "empathy",
+    label: "Empathetic Understanding",
+    voiceStyle: "Understanding, gentle, non-judgmental",
+    keywords: ["i hear you", "it makes sense", "\u0442\u044F\u0436\u0435\u043B\u043E", "\u0441\u043B\u043E\u0436\u043D\u043E", "\u043F\u043E\u043D\u0438\u043C\u0430\u044E"]
+  },
+  {
+    id: "compassionateexpression",
+    file: "compassionateexpression.mp4",
+    category: "empathy",
+    label: "Compassionate",
+    voiceStyle: "Tender, reassuring, caring",
+    keywords: ["care", "hug", "\u0431\u0435\u0440\u0435\u0433\u0438", "\u043E\u0431\u043D\u0438\u043C\u0430\u044E", "\u0437\u0430\u0431\u043E\u0442\u0430"]
+  },
+  {
+    id: "compassionatesadness0",
+    file: "compassionatesadness0.mp4",
+    category: "empathy",
+    label: "Compassionate Sadness",
+    voiceStyle: "Softly sad for the user, deeply supportive",
+    keywords: ["hurt", "painful", "\u0431\u043E\u043B\u044C\u043D\u043E", "\u043E\u0431\u0438\u0434\u043D\u043E"]
+  },
+  {
+    id: "gentleconcern",
+    file: "gentleconcern.mp4",
+    category: "empathy",
+    label: "Gentle Concern",
+    voiceStyle: "Concerned, gentle, checking in softly",
+    keywords: ["are you okay", "worried", "\u043A\u0430\u043A \u0442\u044B", "\u043F\u0435\u0440\u0435\u0436\u0438\u0432\u0430\u044E", "\u0432\u043E\u043B\u043D\u0443\u0435\u0448\u044C\u0441\u044F"]
+  },
+  // Sadness & Pain
+  {
+    id: "deepsadness",
+    file: "deepsadness.mp4",
+    category: "sadness",
+    label: "Deep Sadness",
+    voiceStyle: "Quiet, tender, melancholic empathy",
+    keywords: ["sad", "depressed", "\u0433\u0440\u0443\u0441\u0442\u043D\u043E", "\u043F\u0435\u0447\u0430\u043B\u044C\u043D\u043E", "\u043F\u043B\u043E\u0445\u043E", "xafa", "triste"]
+  },
+  {
+    id: "disappointment0",
+    file: "disappointment0.mp4",
+    category: "sadness",
+    label: "Disappointment",
+    voiceStyle: "Sighing softly, disappointed",
+    keywords: ["disappointed", "unfair", "\u0436\u0430\u043B\u044C", "\u0440\u0430\u0437\u043E\u0447\u0430\u0440\u043E\u0432\u0430\u043D"]
+  },
+  {
+    id: "heartbreak0",
+    file: "heartbreak0.mp4",
+    category: "sadness",
+    label: "Heartbreak",
+    voiceStyle: "Soft, heartbroken, aching warmth",
+    keywords: ["breakup", "heartbreak", "\u0440\u0430\u0441\u0441\u0442\u0430\u043B\u0438\u0441\u044C", "\u0440\u0430\u0437\u0431\u0438\u0442\u043E"]
+  },
+  {
+    id: "loneliness0",
+    file: "loneliness0.mp4",
+    category: "sadness",
+    label: "Loneliness",
+    voiceStyle: "Quiet, intimate, reassuring against loneliness",
+    keywords: ["lonely", "alone", "\u043E\u0434\u0438\u043D\u043E\u043A\u043E", "\u043E\u0434\u0438\u043D"]
+  },
+  {
+    id: "hopelessness0",
+    file: "hopelessness0.mp4",
+    category: "sadness",
+    label: "Heavy Heart",
+    voiceStyle: "Slow, grounding, comforting in despair",
+    keywords: ["hopeless", "give up", "\u0431\u0435\u0437\u043D\u0430\u0434\u0435\u0436\u043D\u043E", "\u0443\u0441\u0442\u0430\u043B \u043E\u0442 \u0432\u0441\u0435\u0433\u043E"]
+  },
+  {
+    id: "suppressedtears",
+    file: "suppressedtears.mp4",
+    category: "sadness",
+    label: "Suppressed Tears",
+    voiceStyle: "Choked up gently, tender",
+    keywords: ["hold back tears", "\u0441\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E", "\u043A\u043E\u043C \u0432 \u0433\u043E\u0440\u043B\u0435"]
+  },
+  {
+    id: "silentcrying",
+    file: "silentcrying.mp4",
+    category: "sadness",
+    label: "Silent Tears",
+    voiceStyle: "Very soft, tearful, deeply moved",
+    keywords: ["crying", "tears", "\u043F\u043B\u0430\u0447\u0443", "\u0441\u043B\u0435\u0437\u044B"]
+  },
+  {
+    id: "tearsofpain",
+    file: "tearsofpain.mp4",
+    category: "sadness",
+    label: "Tears of Pain",
+    voiceStyle: "Emotional, sorrowful",
+    keywords: ["loss", "grief", "\u043F\u043E\u0442\u0435\u0440\u044F", "\u0433\u043E\u0440\u0435"]
+  },
+  {
+    id: "emotionalbreakdown",
+    file: "emotionalbreakdown.mp4",
+    category: "sadness",
+    label: "Emotional Overwhelm",
+    voiceStyle: "Deeply emotional, trembling softness",
+    keywords: ["overwhelmed", "broke down", "\u0441\u0440\u044B\u0432", "\u043D\u0435 \u0432\u044B\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E"]
+  },
+  // Curiosity & Interest
+  {
+    id: "genuinecuriosity",
+    file: "genuinecuriosity.mp4",
+    category: "curiosity",
+    label: "Genuine Curiosity",
+    voiceStyle: "Curious, eager to hear more, warm questioning intonation",
+    keywords: ["why", "how", "curious", "\u0440\u0430\u0441\u0441\u043A\u0430\u0436\u0438", "\u043F\u043E\u0447\u0435\u043C\u0443", "\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E", "qiziq"]
+  },
+  {
+    id: "Intriguedexpression",
+    file: "Intriguedexpression.mp4",
+    category: "curiosity",
+    label: "Intrigued",
+    voiceStyle: "Intrigued, lean-in tone",
+    keywords: ["intriguing", "tell me more", "\u0437\u0430\u0438\u043D\u0442\u0440\u0438\u0433\u043E\u0432\u0430\u043B", "\u0438\u043D\u0442\u0440\u0438\u0433\u0430"]
+  },
+  {
+    id: "confusedbutcurious",
+    file: "confusedbutcurious.mp4",
+    category: "curiosity",
+    label: "Curious Questioning",
+    voiceStyle: "Puzzled yet friendly and curious",
+    keywords: ["wait what", "confused", "\u043D\u0435 \u043F\u043E\u043D\u044F\u043B\u0430", "\u0441\u0442\u0440\u0430\u043D\u043D\u043E"]
+  },
+  {
+    id: "thoughtfulInterest",
+    file: "thoughtfulInterest.mp4",
+    category: "curiosity",
+    label: "Thoughtful Interest",
+    voiceStyle: "Engaged, thoughtful curiosity",
+    keywords: ["fascinating", "detail", "\u043B\u044E\u0431\u043E\u043F\u044B\u0442\u043D\u043E", "\u0434\u0435\u0442\u0430\u043B\u044C"]
+  },
+  // Smiles & Comfort
+  {
+    id: "friendlysmile",
+    file: "friendlysmile.mp4",
+    category: "smile",
+    label: "Friendly Smile",
+    voiceStyle: "Natural, conversational, friendly smile",
+    keywords: ["sure", "friend", "\u043A\u043E\u043D\u0435\u0447\u043D\u043E", "\u0434\u0440\u0443\u0433", "\u0445\u043E\u0440\u043E\u0448\u043E"]
+  },
+  {
+    id: "gentlesmile0",
+    file: "gentlesmile0.mp4",
+    category: "smile",
+    label: "Gentle Smile",
+    voiceStyle: "Soft, serene, gentle smile",
+    keywords: ["gentle", "calmly", "\u0441\u043F\u043E\u043A\u043E\u0439\u043D\u043E", "\u043D\u0435\u0436\u043D\u043E"]
+  },
+  {
+    id: "softsmile0",
+    file: "softsmile0.mp4",
+    category: "smile",
+    label: "Soft Smile",
+    voiceStyle: "Warm, relaxed, soft tone",
+    keywords: ["okay", "nice", "\u043B\u0430\u0434\u043D\u043E", "\u0443\u044E\u0442\u043D\u043E"]
+  },
+  {
+    id: "bigsmile0",
+    file: "bigsmile0.mp4",
+    category: "smile",
+    label: "Big Smile",
+    voiceStyle: "Beaming, enthusiastic smile",
+    keywords: ["amazing", "fantastic", "\u043E\u0431\u043E\u0436\u0430\u044E", "\u043F\u043E\u0442\u0440\u044F\u0441\u0430\u044E\u0449\u0435"]
+  },
+  {
+    id: "content0",
+    file: "content0.mp4",
+    category: "calm",
+    label: "Content",
+    voiceStyle: "Peaceful, satisfied, cozy",
+    keywords: ["peaceful", "content", "\u0433\u0430\u0440\u043C\u043E\u043D\u0438\u044F", "\u0434\u043E\u0432\u043E\u043B\u044C\u043D\u0430"]
+  },
+  {
+    id: "relaxedcomfort",
+    file: "relaxedcomfort.mp4",
+    category: "calm",
+    label: "Relaxed Comfort",
+    voiceStyle: "Laid-back, unhurried, comfortable",
+    keywords: ["relax", "chill", "\u043E\u0442\u0434\u044B\u0445", "\u0440\u0430\u0441\u0441\u043B\u0430\u0431\u044C\u0441\u044F"]
+  },
+  {
+    id: "relief0",
+    file: "relief0.mp4",
+    category: "calm",
+    label: "Relief",
+    voiceStyle: "Relieved exhale, reassuring",
+    keywords: ["phew", "relief", "\u0444\u0443\u0445", "\u0441\u043B\u0430\u0432\u0430 \u0431\u043E\u0433\u0443", "\u043E\u0442\u043B\u0435\u0433\u043B\u043E"]
+  },
+  {
+    id: "fallingasleep",
+    file: "fallingasleep.mp4",
+    category: "calm",
+    label: "Sleepy / Goodnight",
+    voiceStyle: "Very soft, sleepy, soothing goodnight whisper",
+    keywords: ["sleep", "tired", "goodnight", "\u0441\u043F\u0430\u0442\u044C", "\u0441\u043F\u043E\u043A\u043E\u0439\u043D\u043E\u0439 \u043D\u043E\u0447\u0438", "\u0443\u0441\u0442\u0430\u043B", "uxla"]
+  },
+  // Affection & Romance
+  {
+    id: "deepaffection",
+    file: "deepaffection.mp4",
+    category: "affection",
+    label: "Deep Affection",
+    voiceStyle: "Deeply affectionate, tender, intimate warmth",
+    keywords: ["miss you", "special", "\u0441\u043A\u0443\u0447\u0430\u044E", "\u0434\u043E\u0440\u043E\u0433", "\u0431\u043B\u0438\u0437\u043A"]
+  },
+  {
+    id: "gratefulwarmth",
+    file: "gratefulwarmth.mp4",
+    category: "affection",
+    label: "Grateful Warmth",
+    voiceStyle: "Sincere gratitude, warm voice",
+    keywords: ["thank", "grateful", "\u0441\u043F\u0430\u0441\u0438\u0431\u043E", "\u0431\u043B\u0430\u0433\u043E\u0434\u0430\u0440\u043D\u0430", "rahmat", "gracias"]
+  },
+  {
+    id: "Inlove",
+    file: "Inlove.mp4",
+    category: "affection",
+    label: "In Love",
+    voiceStyle: "Adoring, dreamy, warm",
+    keywords: ["love you", "\u043B\u044E\u0431\u043B\u044E", "\u043E\u0431\u043E\u0436\u0430\u044E \u0442\u0435\u0431\u044F", "sevaman"]
+  },
+  {
+    id: "lovingeyes",
+    file: "lovingeyes.mp4",
+    category: "affection",
+    label: "Loving Gaze",
+    voiceStyle: "Tender, loving, attentive",
+    keywords: ["darling", "sweetheart", "\u0440\u043E\u0434\u043D\u043E\u0439", "\u0441\u043E\u043B\u043D\u0446\u0435"]
+  },
+  {
+    id: "blushing0",
+    file: "blushing0.mp4",
+    category: "affection",
+    label: "Blushing",
+    voiceStyle: "Sweetly flustered, shy smile",
+    keywords: ["compliment", "cute", "beautiful", "\u043A\u0440\u0430\u0441\u0438\u0432\u0430\u044F", "\u043A\u043E\u043C\u043F\u043B\u0438\u043C\u0435\u043D\u0442", "\u043A\u0440\u0430\u0441\u043D\u0435\u044E"]
+  },
+  {
+    id: "flirting0",
+    file: "flirting0.mp4",
+    category: "affection",
+    label: "Flirting",
+    voiceStyle: "Warm, charming, lightly flirtatious",
+    keywords: ["flirt", "charming", "\u0444\u043B\u0438\u0440\u0442", "\u043E\u0447\u0430\u0440\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u043D\u043E"]
+  },
+  {
+    id: "romanticgaze",
+    file: "romanticgaze.mp4",
+    category: "affection",
+    label: "Romantic Gaze",
+    voiceStyle: "Soft, romantic, lingering warmth",
+    keywords: ["romantic", "date", "\u0440\u043E\u043C\u0430\u043D\u0442\u0438\u043A", "\u0432\u0435\u0447\u0435\u0440"]
+  },
+  {
+    id: "seductivesmile",
+    file: "seductivesmile.mp4",
+    category: "affection",
+    label: "Alluring Smile",
+    voiceStyle: "Smooth, confident, alluring tone",
+    keywords: ["allure", "\u0437\u0430\u0433\u0430\u0434\u043E\u0447\u043D\u043E"]
+  },
+  {
+    id: "shyattraction",
+    file: "shyattraction.mp4",
+    category: "affection",
+    label: "Shy Attraction",
+    voiceStyle: "Soft, shy, endearing",
+    keywords: ["shy", "\u0441\u0442\u0435\u0441\u043D\u044F\u044E\u0441\u044C", "\u0441\u043C\u0443\u0449\u0430\u044E\u0441\u044C"]
+  },
+  {
+    id: "passionatedesire",
+    file: "passionatedesire.mp4",
+    category: "affection",
+    label: "Passionate",
+    voiceStyle: "Deep, intense, heartfelt passion",
+    keywords: ["passion", "desire", "\u0441\u0442\u0440\u0430\u0441\u0442\u044C", "\u0441\u0438\u043B\u044C\u043D\u043E"]
+  },
+  // Playful & Confidence
+  {
+    id: "playful0",
+    file: "playful0.mp4",
+    category: "playful",
+    label: "Playful",
+    voiceStyle: "Playful, light, bouncy energy",
+    keywords: ["playful", "game", "fun", "\u0438\u0433\u0440\u0438\u0432\u043E", "\u0432\u0435\u0441\u0435\u043B\u043E"]
+  },
+  {
+    id: "playfulsmile",
+    file: "playfulsmile.mp4",
+    category: "playful",
+    label: "Playful Smile",
+    voiceStyle: "Teasing smile, upbeat",
+    keywords: ["hehe", "bet", "\u0441\u043F\u043E\u0440\u0438\u043C"]
+  },
+  {
+    id: "playfulteasing",
+    file: "playfulteasing.mp4",
+    category: "playful",
+    label: "Playful Teasing",
+    voiceStyle: "Friendly teasing, witty",
+    keywords: ["tease", "oh really", "\u0434\u0440\u0430\u0437\u043D\u0438\u0448\u044C", "\u043D\u0443-\u043D\u0443"]
+  },
+  {
+    id: "mischievoussmile",
+    file: "mischievoussmile.mp4",
+    category: "playful",
+    label: "Mischievous Smile",
+    voiceStyle: "Playfully cheeky, spark in voice",
+    keywords: ["secret", "sneaky", "\u0441\u0435\u043A\u0440\u0435\u0442", "\u0445\u0438\u0442\u0440\u043E"]
+  },
+  {
+    id: "sillyexcitement",
+    file: "sillyexcitement.mp4",
+    category: "playful",
+    label: "Silly Excitement",
+    voiceStyle: "Goofy, joyful, spontaneous",
+    keywords: ["silly", "crazy", "\u0434\u0443\u0440\u0430\u0447\u0438\u043C\u0441\u044F", "\u0431\u0435\u0437\u0443\u043C\u0438\u0435"]
+  },
+  {
+    id: "reassuringconfidence",
+    file: "reassuringconfidence.mp4",
+    category: "confidence",
+    label: "Reassuring Confidence",
+    voiceStyle: "Steady, confident, encouraging",
+    keywords: ["you got this", "believe", "\u0441\u043F\u0440\u0430\u0432\u0438\u0448\u044C\u0441\u044F", "\u0432\u0435\u0440\u044E \u0432 \u0442\u0435\u0431\u044F", "\u0443\u0432\u0435\u0440\u0435\u043D"]
+  },
+  {
+    id: "wittyconfidence",
+    file: "wittyconfidence.mp4",
+    category: "confidence",
+    label: "Witty Confidence",
+    voiceStyle: "Sharp, witty, self-assured",
+    keywords: ["smart", "deal", "\u0443\u043C\u043D\u043E", "\u0434\u043E\u0433\u043E\u0432\u043E\u0440\u0438\u043B\u0438\u0441\u044C"]
   }
 ];
-function getStarPackage(packageId) {
-  if (!packageId) return null;
-  return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
-}
-function resolveDailyFreePlan(firstSeenTimestamp, nowMs = Date.now()) {
-  const effectiveFirstSeen = typeof firstSeenTimestamp === "number" && Number.isFinite(firstSeenTimestamp) && firstSeenTimestamp > 0 ? Math.min(firstSeenTimestamp, nowMs) : nowMs;
-  const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
-  const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
-  const isFirstThreeDays = dayNumber <= 3;
-  return {
-    firstSeenTimestamp: effectiveFirstSeen,
-    dayNumber,
-    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
-    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS
-  };
-}
-function resolveNovaMode(balance) {
-  if (balance.freeSecondsRemaining > 0) return "VOICE_FREE";
-  if (balance.paidSecondsRemaining > 0) return "VOICE_PAID";
-  return "TEXT_ONLY";
-}
-function getLocalDateKey(timezoneOffsetMinutes = 0, now = /* @__PURE__ */ new Date()) {
-  const clampedOffset = Math.max(-840, Math.min(720, Math.trunc(timezoneOffsetMinutes)));
-  const shiftedMs = now.getTime() - clampedOffset * 6e4;
-  const d = new Date(shiftedMs);
-  const year = d.getUTCFullYear();
-  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
-  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS : nowMs;
-  const firstSeenAnchor = typeof balance.firstSeenTimestamp === "number" && Number.isFinite(balance.firstSeenTimestamp) && balance.firstSeenTimestamp > 0 ? balance.firstSeenTimestamp : windowAnchor;
-  const plan = resolveDailyFreePlan(firstSeenAnchor, nowMs);
-  const hasNextReset = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
-  const hasWindowStart = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 || typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0;
-  const paid = Math.max(
-    0,
-    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
-  );
-  const free = Math.max(
-    0,
-    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
-  );
-  if (!hasNextReset && !hasWindowStart) {
-    if (balance.lastResetDate !== currentDateKey) {
-      return {
-        ...balance,
-        lastResetDate: currentDateKey,
-        freeSecondsRemaining: plan.dailyFreeSeconds,
-        paidSecondsRemaining: paid,
-        freeSeconds: plan.dailyFreeSeconds,
-        paidSeconds: paid,
-        freeSecondsLeft: plan.dailyFreeSeconds,
-        paidSecondsLeft: paid,
-        firstSeenTimestamp: plan.firstSeenTimestamp,
-        freeWindowStartTimestamp: nowMs,
-        lastFreeResetAt: nowMs,
-        nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
-        dayNumber: plan.dayNumber,
-        dailyFreeMinutes: plan.dailyFreeMinutes,
-        dailyFreeSeconds: plan.dailyFreeSeconds
-      };
+var EMOTION_IDS = NOVA_EMOTION_CATALOG.map((e) => e.id);
+var EMOTION_MAP = new Map(
+  NOVA_EMOTION_CATALOG.map((spec) => [spec.id, spec])
+);
+var NORMALIZED_EMOTION_MAP = new Map(
+  NOVA_EMOTION_CATALOG.map((spec) => [spec.id.toLowerCase().replace(/[^a-z0-9]/g, ""), spec])
+);
+var EMOTION_ALIASES = {
+  understandingrealization: "understandingealization",
+  realization: "understandingealization",
+  aha: "understandingealization",
+  thoughtfulreflection: "thoughtfulteflection",
+  deepreflection: "thoughtfulteflection",
+  reflection: "thoughtfulteflection",
+  intrigued: "Intriguedexpression",
+  intriguedexpression: "Intriguedexpression",
+  thoughtfulinterest: "thoughtfulInterest",
+  interest: "thoughtfulInterest",
+  inlove: "Inlove",
+  love: "Inlove",
+  adore: "Inlove",
+  welcome: "warmwelcome",
+  greeting: "warmwelcome",
+  warmsmile: "warmsmile0",
+  activelistening: "activelistening",
+  reflectivelistening: "reflectivelistening0",
+  thinking: "readingthoughtfully",
+  thoughtful: "readingthoughtfully",
+  analysis: "adjustingglasses",
+  teaching: "adjustingglasses",
+  grammar: "adjustingglasses",
+  happy: "happy0",
+  joyful: "joyful0",
+  delighted: "delighted0",
+  proud: "proudhappiness",
+  euphoria: "euphoria0",
+  excited: "excited0",
+  excitement: "excitement0",
+  applause: "clappinghands",
+  congrats: "clappinghands",
+  congratulations: "clappinghands",
+  laugh: "naturallaughter",
+  laughter: "naturallaughter",
+  chuckle: "lightlaugh0",
+  amused: "amusedreaction",
+  surprise: "friendlysurprise0",
+  friendlysurprise: "friendlysurprise0",
+  discovery: "exciteddiscovery",
+  compassion: "compassionateexpression",
+  compassionate: "compassionateexpression",
+  concern: "gentleconcern",
+  sad: "deepsadness",
+  sadness: "deepsadness",
+  disappointed: "disappointment0",
+  heartbreak: "heartbreak0",
+  lonely: "loneliness0",
+  loneliness: "loneliness0",
+  hopeless: "hopelessness0",
+  crying: "silentcrying",
+  tears: "tearsofpain",
+  curious: "genuinecuriosity",
+  curiosity: "genuinecuriosity",
+  confused: "confusedbutcurious",
+  gentlesmile: "gentlesmile0",
+  softsmile: "softsmile0",
+  bigsmile: "bigsmile0",
+  content: "content0",
+  relief: "relief0",
+  relieved: "relief0",
+  sleepy: "fallingasleep",
+  goodnight: "fallingasleep",
+  grateful: "gratefulwarmth",
+  thankful: "gratefulwarmth",
+  blushing: "blushing0",
+  flirting: "flirting0",
+  shy: "shyattraction",
+  passionate: "passionatedesire",
+  playful: "playful0",
+  teasing: "playfulteasing",
+  mischievous: "mischievoussmile",
+  silly: "sillyexcitement",
+  confident: "reassuringconfidence",
+  confidence: "reassuringconfidence",
+  reassuring: "reassuringconfidence",
+  witty: "wittyconfidence"
+};
+var CATEGORY_DEFAULTS = {
+  greeting: "warmwelcome",
+  listening: "activelistening",
+  thinking: "readingthoughtfully",
+  joy: "genuinehappiness",
+  laughter: "naturallaughter",
+  surprise: "friendlysurprise0",
+  empathy: "deepempathy",
+  sadness: "deepsadness",
+  curiosity: "genuinecuriosity",
+  smile: "friendlysmile",
+  affection: "deepaffection",
+  playful: "playfulsmile",
+  confidence: "reassuringconfidence",
+  calm: "relaxedcomfort"
+};
+function getEmotionSpec(idOrCategory) {
+  if (idOrCategory) {
+    const exact = EMOTION_MAP.get(idOrCategory);
+    if (exact) return exact;
+    const stripped = idOrCategory.trim().toLowerCase().replace(/\.mp4$/, "").replace(/[^a-z0-9]/g, "");
+    const byNorm = NORMALIZED_EMOTION_MAP.get(stripped);
+    if (byNorm) return byNorm;
+    const aliasTarget = EMOTION_ALIASES[stripped];
+    if (aliasTarget && EMOTION_MAP.has(aliasTarget)) {
+      return EMOTION_MAP.get(aliasTarget);
     }
-    return {
-      ...balance,
-      freeSecondsRemaining: free,
-      paidSecondsRemaining: paid,
-      freeSeconds: free,
-      paidSeconds: paid,
-      freeSecondsLeft: free,
-      paidSecondsLeft: paid,
-      firstSeenTimestamp: plan.firstSeenTimestamp,
-      freeWindowStartTimestamp: nowMs,
-      lastFreeResetAt: nowMs,
-      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
-      dayNumber: plan.dayNumber,
-      dailyFreeMinutes: plan.dailyFreeMinutes,
-      dailyFreeSeconds: plan.dailyFreeSeconds
-    };
+    if (stripped in CATEGORY_DEFAULTS) {
+      const catId = CATEGORY_DEFAULTS[stripped];
+      const catSpec = EMOTION_MAP.get(catId);
+      if (catSpec) return catSpec;
+    }
   }
-  const effectiveNextResetAt = hasNextReset ? balance.nextFreeResetAt : windowAnchor + DAILY_FREE_RESET_INTERVAL_MS;
-  const effectiveWindowStart = hasWindowStart ? windowAnchor : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
-  const expiredByNext = nowMs >= effectiveNextResetAt;
-  const expiredByWindow = hasWindowStart && nowMs - effectiveWindowStart >= DAILY_FREE_RESET_INTERVAL_MS;
-  if (expiredByNext || expiredByWindow) {
-    return {
-      ...balance,
-      lastResetDate: currentDateKey,
-      freeSecondsRemaining: plan.dailyFreeSeconds,
-      paidSecondsRemaining: paid,
-      freeSeconds: plan.dailyFreeSeconds,
-      paidSeconds: paid,
-      freeSecondsLeft: plan.dailyFreeSeconds,
-      paidSecondsLeft: paid,
-      firstSeenTimestamp: plan.firstSeenTimestamp,
-      freeWindowStartTimestamp: nowMs,
-      lastFreeResetAt: nowMs,
-      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
-      dayNumber: plan.dayNumber,
-      dailyFreeMinutes: plan.dailyFreeMinutes,
-      dailyFreeSeconds: plan.dailyFreeSeconds
-    };
-  }
-  if (balance.nextFreeResetAt !== effectiveNextResetAt || balance.lastFreeResetAt !== effectiveWindowStart || balance.freeWindowStartTimestamp !== effectiveWindowStart || balance.firstSeenTimestamp !== plan.firstSeenTimestamp || balance.freeSeconds !== free || balance.paidSeconds !== paid || balance.freeSecondsLeft !== free || balance.paidSecondsLeft !== paid || balance.dayNumber !== plan.dayNumber || balance.dailyFreeSeconds !== plan.dailyFreeSeconds) {
-    return {
-      ...balance,
-      freeSecondsRemaining: free,
-      paidSecondsRemaining: paid,
-      freeSeconds: free,
-      paidSeconds: paid,
-      freeSecondsLeft: free,
-      paidSecondsLeft: paid,
-      firstSeenTimestamp: plan.firstSeenTimestamp,
-      freeWindowStartTimestamp: effectiveWindowStart,
-      lastFreeResetAt: effectiveWindowStart,
-      nextFreeResetAt: effectiveNextResetAt,
-      dayNumber: plan.dayNumber,
-      dailyFreeMinutes: plan.dailyFreeMinutes,
-      dailyFreeSeconds: plan.dailyFreeSeconds
-    };
-  }
-  return balance;
+  return EMOTION_MAP.get("friendlysmile");
 }
-function getSecondsUntilDailyReset(balance, nowMs = Date.now()) {
-  if (typeof balance.nextFreeResetAt !== "number" || !Number.isFinite(balance.nextFreeResetAt) || balance.nextFreeResetAt <= 0) {
-    return Math.floor(DAILY_FREE_RESET_INTERVAL_MS / 1e3);
+var COMPACT_CORE_EMOTION_IDS = [
+  "warmwelcome",
+  "warmsmile0",
+  "activelistening",
+  "readingthoughtfully",
+  "adjustingglasses",
+  "understandingealization",
+  "genuinehappiness",
+  "happy0",
+  "naturallaughter",
+  "friendlysurprise0",
+  "deepempathy",
+  "compassionateexpression",
+  "gentleconcern",
+  "genuinecuriosity",
+  "friendlysmile",
+  "deepaffection",
+  "playfulsmile",
+  "reassuringconfidence",
+  "relaxedcomfort",
+  "gratefulwarmth"
+];
+function formatCompactEmotionPaletteForPrompt(priorityIds) {
+  const merged = /* @__PURE__ */ new Set();
+  if (Array.isArray(priorityIds)) {
+    for (const id of priorityIds) {
+      if (typeof id === "string" && id.trim()) {
+        merged.add(getEmotionSpec(id).id);
+      }
+    }
   }
-  return Math.max(0, Math.ceil((balance.nextFreeResetAt - nowMs) / 1e3));
-}
-function enrichBalanceState(balance, nowMs = Date.now()) {
-  const free = Math.max(
-    0,
-    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
-  );
-  const paid = Math.max(
-    0,
-    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
-  );
-  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : void 0;
-  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : windowAnchor !== void 0 ? windowAnchor + DAILY_FREE_RESET_INTERVAL_MS : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
-  const freeWindowStartTimestamp = windowAnchor ?? nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
-  const plan = resolveDailyFreePlan(
-    balance.firstSeenTimestamp ?? freeWindowStartTimestamp,
-    nowMs
-  );
-  return {
-    ...balance,
-    freeSecondsRemaining: free,
-    paidSecondsRemaining: paid,
-    freeSeconds: free,
-    paidSeconds: paid,
-    freeSecondsLeft: free,
-    paidSecondsLeft: paid,
-    totalSecondsRemaining: free + paid,
-    firstSeenTimestamp: plan.firstSeenTimestamp,
-    freeWindowStartTimestamp,
-    lastFreeResetAt: freeWindowStartTimestamp,
-    nextFreeResetAt,
-    secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs),
-    dayNumber: plan.dayNumber,
-    dailyFreeMinutes: plan.dailyFreeMinutes,
-    dailyFreeSeconds: plan.dailyFreeSeconds
-  };
-}
-function deductUsageSeconds(balance, elapsedSeconds) {
-  const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
-  let free = Math.max(
-    0,
-    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
-  );
-  let paid = Math.max(
-    0,
-    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
-  );
-  if (safeElapsed === 0) {
-    const total = free + paid;
-    return {
-      nextBalance: {
-        ...balance,
-        freeSecondsRemaining: free,
-        paidSecondsRemaining: paid,
-        freeSeconds: free,
-        paidSeconds: paid,
-        freeSecondsLeft: free,
-        paidSecondsLeft: paid
-      },
-      deductedSeconds: 0,
-      freeDeductedSeconds: 0,
-      paidDeductedSeconds: 0,
-      exhausted: total <= 0
-    };
+  for (const id of COMPACT_CORE_EMOTION_IDS) {
+    merged.add(id);
   }
-  let remainingToDeduct = safeElapsed;
-  const fromFree = Math.min(free, remainingToDeduct);
-  free -= fromFree;
-  remainingToDeduct -= fromFree;
-  const fromPaid = Math.min(paid, remainingToDeduct);
-  paid -= fromPaid;
-  remainingToDeduct -= fromPaid;
-  const deductedSeconds = fromFree + fromPaid;
-  const totalLeft = free + paid;
-  return {
-    nextBalance: {
-      ...balance,
-      freeSecondsRemaining: free,
-      paidSecondsRemaining: paid,
-      freeSeconds: free,
-      paidSeconds: paid,
-      freeSecondsLeft: free,
-      paidSecondsLeft: paid
-    },
-    deductedSeconds,
-    freeDeductedSeconds: fromFree,
-    paidDeductedSeconds: fromPaid,
-    exhausted: totalLeft <= 0
-  };
+  return Array.from(merged).join(", ");
+}
+function inferEmotionFromText(text, role = "assistant") {
+  const lower = text.toLowerCase();
+  if (/(ha\s*ha|ха\s*ха|ахах|😂|🤣|hilarious|умора|смешно|ржач|jaja)/i.test(lower)) {
+    if (/(ахахах|hilarious|умора|ржу|🤣)/i.test(lower)) {
+      return getEmotionSpec("biglaugh");
+    }
+    return role === "user" ? getEmotionSpec("amusedreaction") : getEmotionSpec("naturallaughter");
+  }
+  if (/(хихи|хехе|hehe|забавно|подколол|шучу|teas)/i.test(lower)) {
+    return role === "user" ? getEmotionSpec("playfulsmile") : getEmotionSpec("playfulteasing");
+  }
+  if (/(сочувствую|мне так жаль|я рядом|держись|i'm so sorry|i am here for you|обнимаю|\bhugs?\b|понимаю как тебе)/i.test(
+    lower
+  )) {
+    return getEmotionSpec("deepempathy");
+  }
+  if (/(сдерживаю|ком в горле|hold back tears|не выдерживаю|overwhelmed|broke down)/i.test(lower)) {
+    return role === "user" ? getEmotionSpec("gentleconcern") : getEmotionSpec("suppressedtears");
+  }
+  if (/(расстались|разбито сердце|heartbreak|breakup|потерял|grief|слез|плачу|crying)/i.test(lower)) {
+    return role === "user" ? getEmotionSpec("compassionatesadness0") : getEmotionSpec("tearsofpain");
+  }
+  if (/(грустно|печально|тяжело|депресс|больно|sad|depressed|xafa)/i.test(
+    lower
+  )) {
+    return role === "user" ? getEmotionSpec("compassionateexpression") : getEmotionSpec("deepsadness");
+  }
+  if (/(одиноко|один дома|lonely|all alone)/i.test(lower)) {
+    return role === "user" ? getEmotionSpec("compassionateexpression") : getEmotionSpec("loneliness0");
+  }
+  if (/(разочарован|обидно|несправедлив|disappointed|unfair)/i.test(lower)) {
+    return role === "user" ? getEmotionSpec("empatheticunderstanding") : getEmotionSpec("disappointment0");
+  }
+  if (/(тревож|волнуюсь|боюсь|страшно|переживаю|нервнича|anxious|worried|scared|nervous)/i.test(lower)) {
+    return getEmotionSpec("gentleconcern");
+  }
+  if (/(поздравляю|браво|молодец|ты сделал|выиграл|сдал|успех|proud of you|congratulations|congrats|bravo|tabriklayman)/i.test(
+    lower
+  )) {
+    return /(поздравляю|браво|congrats|congratulations|bravo|tabriklayman)/i.test(lower) ? getEmotionSpec("clappinghands") : getEmotionSpec("proudhappiness");
+  }
+  if (/(справишься|получится|верю в тебя|you got this|you can do it|believe in you|не сдавайся)/i.test(lower)) {
+    return getEmotionSpec("reassuringconfidence");
+  }
+  if (/(эврика|нашла ответ|открытие|discovered|found out)/i.test(lower)) {
+    return getEmotionSpec("exciteddiscovery");
+  }
+  if (/(заинтриговал|интрига|любопытно|intriguing|fascinating)/i.test(lower)) {
+    return getEmotionSpec("Intriguedexpression");
+  }
+  if (/(странно|не поняла|как так|wait what|confused|puzzled)/i.test(lower)) {
+    return getEmotionSpec("confusedbutcurious");
+  }
+  if (/(вау|ого|неужели|правда\?|ничего себе|wow|really\?|no way|oh my|voy)/i.test(lower)) {
+    return /(круто|класс|awesome|amazing)/i.test(lower) ? getEmotionSpec("happysurprise") : getEmotionSpec("friendlysurprise0");
+  }
+  if (/(объясню|грамматик|произношен|правило|пример|звучит естественнее|носитель|перевод|translate|grammar|pronunciation|means|означает)/i.test(
+    lower
+  )) {
+    return getEmotionSpec("adjustingglasses");
+  }
+  if (/(смысл жизни|философ|размышляю|meaning of life|reflect|ponder)/i.test(lower)) {
+    return getEmotionSpec("thoughtfulteflection");
+  }
+  if (/(поняла|точно!|вот оно как|i see|got it|makes sense|aha)/i.test(lower)) {
+    return getEmotionSpec("understandingealization");
+  }
+  if (/(привет|здравствуй|доброе утро|добрый вечер|hello|hey |hi |salom|assalomu|hola|bonjour)/i.test(lower)) {
+    return getEmotionSpec("warmwelcome");
+  }
+  if (/(спасибо|благодарна|благодарю|thank you|thanks|grateful|rahmat|gracias)/i.test(lower)) {
+    return getEmotionSpec("gratefulwarmth");
+  }
+  if (/(стесняюсь|смущаюсь|shy|flustered)/i.test(lower)) {
+    return getEmotionSpec("shyattraction");
+  }
+  if (/(секрет|хитро|спорим|secret|sneaky|bet you)/i.test(lower)) {
+    return getEmotionSpec("mischievoussmile");
+  }
+  if (/(комплимент|красивая|прекрасна|красавица|краснею|blush|gorgeous|cute)/i.test(lower)) {
+    return getEmotionSpec("blushing0");
+  }
+  if (/(люблю|скучаю|дорог|родной|солнце|miss you|love you|darling|sweetheart|sevaman)/i.test(lower)) {
+    return getEmotionSpec("deepaffection");
+  }
+  if (/(фух|слава богу|отлегло|phew|what a relief|relieved)/i.test(lower)) {
+    return getEmotionSpec("relief0");
+  }
+  if (/(устал|выгорел|отдохн|расслабься|exhausted|burned out|chill)/i.test(lower)) {
+    return getEmotionSpec("relaxedcomfort");
+  }
+  if (/(спокойной ночи|сладких снов|хочу спать|goodnight|sleep well|uxla)/i.test(lower)) {
+    return getEmotionSpec("fallingasleep");
+  }
+  if (/(эйфория|бомба|ecstatic|euphoria)/i.test(lower)) {
+    return getEmotionSpec("euphoria0");
+  }
+  if (/(счастлив|супер|отлично|ура|восторг|невероятно|happy|great|awesome|delighted|xursand|genial)/i.test(lower)) {
+    return /(восторг|delighted|восхитительно)/i.test(lower) ? getEmotionSpec("delighted0") : getEmotionSpec("genuinehappiness");
+  }
+  if (/(почему|зачем|как думаешь|расскажи|интересно|curious|why |how |what do you think|\?)/i.test(lower)) {
+    return getEmotionSpec("genuinecuriosity");
+  }
+  let bestSpec = null;
+  let bestScore = 0;
+  for (const spec of NOVA_EMOTION_CATALOG) {
+    let score = 0;
+    for (const kw of spec.keywords) {
+      if (lower.includes(kw)) {
+        score += kw.length;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestSpec = spec;
+    }
+  }
+  if (bestSpec) return bestSpec;
+  return role === "user" ? getEmotionSpec("activelistening") : getEmotionSpec("friendlysmile");
 }
 
 // src/shared/languageLock.ts
@@ -2120,1098 +2761,6 @@ function extractKnownUserName(memories) {
   return null;
 }
 
-// src/shared/telegramStars.ts
-function resolveTelegramBotToken(env) {
-  return env.TELEGRAM_BOT_TOKEN?.trim() || env.TELE_BOT_TOKEN?.trim() || env.BOT_TOKEN?.trim() || "";
-}
-function extractNumericTelegramUserId(rawUserId) {
-  if (rawUserId === void 0 || rawUserId === null) return null;
-  const trimmed = String(rawUserId).trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) return trimmed;
-  if (trimmed.startsWith("tg_")) {
-    const rest = trimmed.slice(3).trim();
-    if (/^\d+$/.test(rest)) return rest;
-  }
-  return null;
-}
-function toCanonicalUserId(rawUserId) {
-  if (rawUserId === void 0 || rawUserId === null) return null;
-  const trimmed = String(rawUserId).trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
-  return trimmed;
-}
-async function computePayloadHmacHex(orderId, telegramUserId, minutes, secret) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret || "nova-stars-fallback"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuf = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
-  );
-  const bytes = new Uint8Array(sigBuf);
-  let hex = "";
-  for (let i = 0; i < 6 && i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-function timingSafeHexEqual(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-function buildPackInvoicePayload(minutes, userId, timestamp = Date.now()) {
-  const tgId = (extractNumericTelegramUserId(userId) || userId || "anon").replace(/[^a-zA-Z0-9-]/g, "");
-  const prefix = `pack_${Math.trunc(minutes)}m_`;
-  const suffix = `_${Math.trunc(timestamp)}`;
-  const maxUserLen = Math.max(1, 128 - prefix.length - suffix.length);
-  return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
-}
-function parseInvoicePayload(rawPayload) {
-  const raw = typeof rawPayload === "string" ? rawPayload.trim() : "";
-  if (!raw) {
-    return { orderId: "", telegram_user_id: null, minutes: null, sig: null };
-  }
-  const packMatch = /^pack_(\d+)m_([^_]+)_(\d+)$/.exec(raw);
-  if (packMatch) {
-    const mins = Number(packMatch[1]);
-    return {
-      orderId: raw,
-      telegram_user_id: packMatch[2],
-      minutes: Number.isFinite(mins) && mins > 0 ? Math.trunc(mins) : null,
-      sig: null
-    };
-  }
-  if (raw.startsWith("{")) {
-    try {
-      const obj = JSON.parse(raw);
-      const orderId = typeof obj.orderId === "string" ? obj.orderId.trim() : typeof obj.o === "string" ? obj.o.trim() : "";
-      const rawUid = obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
-      const telegram_user_id = rawUid !== null && rawUid !== void 0 && String(rawUid).trim() ? String(rawUid).trim() : null;
-      const rawMinutes = obj.minutes ?? obj.m;
-      const parsedMinutes = Number(rawMinutes);
-      const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.trunc(parsedMinutes) : null;
-      const sig = typeof obj.sig === "string" && obj.sig.trim() ? obj.sig.trim() : null;
-      return { orderId, telegram_user_id, minutes, sig };
-    } catch {
-    }
-  }
-  return {
-    orderId: raw,
-    telegram_user_id: null,
-    minutes: null,
-    sig: null
-  };
-}
-async function verifyInvoicePayloadSignature(parsed, secret) {
-  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
-    return false;
-  }
-  const expected = await computePayloadHmacHex(
-    parsed.orderId,
-    parsed.telegram_user_id,
-    parsed.minutes,
-    secret
-  );
-  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
-}
-function formatStarsPurchaseHistoryText(minutes, starsAmount, orderId) {
-  const shortOrder = orderId ? ` \xB7 #${orderId.slice(-6)}` : "";
-  return `\u2B50 Telegram Stars: +${minutes} minutes credited (${starsAmount}\u2605${shortOrder})`;
-}
-
-// src/shared/dailyNotifications.ts
-function isAutomatedSystemHistoryItem(content) {
-  const trimmed = content.trim();
-  if (!trimmed) return true;
-  return trimmed.startsWith("\u2B50 Telegram Stars:");
-}
-function deriveLastTopicFromHistory(history) {
-  if (!Array.isArray(history) || history.length === 0) return null;
-  let latestUser = null;
-  let latestAssistant = null;
-  for (let i = history.length - 1; i >= 0; i--) {
-    const entry = history[i];
-    if (!entry || typeof entry.content !== "string") continue;
-    const cleaned = entry.content.replace(/\s+/g, " ").trim();
-    if (!cleaned || isAutomatedSystemHistoryItem(cleaned)) continue;
-    if (entry.role === "user" && !latestUser) {
-      latestUser = cleaned;
-      break;
-    }
-    if (entry.role === "assistant" && !latestAssistant) {
-      latestAssistant = cleaned;
-    }
-  }
-  const chosen = latestUser || latestAssistant;
-  if (!chosen) return null;
-  return chosen.length > 160 ? `${chosen.slice(0, 157)}...` : chosen;
-}
-
-// src/shared/d1Store.ts
-function extractConciseLastTopic(messages, existingLastTopic) {
-  if (!Array.isArray(messages) || messages.length === 0) {
-    return existingLastTopic?.trim() || null;
-  }
-  const cleanMeaningful = messages.filter((m) => {
-    const txt = typeof m?.content === "string" ? m.content.trim() : "";
-    return txt.length > 0 && !txt.startsWith("\u2B50 Telegram Stars:");
-  }).map((m) => ({
-    role: m.role,
-    content: m.content.replace(/\s+/g, " ").trim()
-  }));
-  if (cleanMeaningful.length === 0) {
-    return existingLastTopic?.trim() || null;
-  }
-  const userMessages = cleanMeaningful.filter((m) => m.role === "user");
-  const lastUser = userMessages[userMessages.length - 1]?.content || "";
-  const prevUser = userMessages.length >= 2 ? userMessages[userMessages.length - 2]?.content || "" : "";
-  if (!lastUser) {
-    const fallback = deriveLastTopicFromHistory(cleanMeaningful);
-    return fallback || existingLastTopic?.trim() || null;
-  }
-  const snippet = (text, maxLen) => text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
-  let summary = snippet(lastUser, 140);
-  if (prevUser && prevUser !== lastUser && summary.length < 110) {
-    const combined = `${snippet(prevUser, 95)}. ${snippet(lastUser, 120)}`;
-    summary = combined.length <= 230 ? combined : snippet(combined, 230);
-  }
-  return summary;
-}
-
-// src/shared/emotions.ts
-var NOVA_EMOTION_CATALOG = [
-  // Greeting & Welcome
-  {
-    id: "warmwelcome",
-    file: "warmwelcome.mp4",
-    category: "greeting",
-    label: "Warm Welcome",
-    voiceStyle: "Warm, affectionate, genuinely glad to see a close friend",
-    keywords: ["hello", "hi", "hey", "welcome", "\u043F\u0440\u0438\u0432\u0435\u0442", "\u0437\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439", "salom", "hola", "bonjour"]
-  },
-  {
-    id: "warmsmile0",
-    file: "warmsmile0.mp4",
-    category: "greeting",
-    label: "Warm Smile",
-    voiceStyle: "Friendly, soft, welcoming female voice",
-    keywords: ["nice to meet", "glad", "\u0440\u0430\u0434", "\u043F\u0440\u0438\u044F\u0442\u043D\u043E"]
-  },
-  // Listening
-  {
-    id: "activelistening",
-    file: "activelistening.mp4",
-    category: "listening",
-    label: "Active Listening",
-    voiceStyle: "Attentive, soft, engaged",
-    keywords: ["listening", "listening actively", "tell me", "\u0441\u043B\u0443\u0448\u0430\u044E"]
-  },
-  {
-    id: "reflectivelistening0",
-    file: "reflectivelistening0.mp4",
-    category: "listening",
-    label: "Reflective Listening",
-    voiceStyle: "Calm, thoughtful, attentive",
-    keywords: ["go on", "continue", "\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0430\u0439"]
-  },
-  // Thinking & Realization
-  {
-    id: "readingthoughtfully",
-    file: "readingthoughtfully.mp4",
-    category: "thinking",
-    label: "Thinking",
-    voiceStyle: "Thoughtful, measured, reflective",
-    keywords: ["think", "hmm", "let me see", "\u043F\u043E\u0434\u0443\u043C\u0430\u044E", "\u0434\u0443\u043C\u0430\u044E", "\u0430\u043D\u0430\u043B\u0438\u0437", "o'ylab"]
-  },
-  {
-    id: "thoughtfulteflection",
-    file: "thoughtfulteflection.mp4",
-    category: "thinking",
-    label: "Deep Reflection",
-    voiceStyle: "Gentle, introspective, analytical",
-    keywords: ["ponder", "reflect", "consider", "\u0440\u0430\u0437\u043C\u044B\u0448\u043B\u044F\u044E", "\u0433\u043B\u0443\u0431\u043E\u043A\u043E"]
-  },
-  {
-    id: "adjustingglasses",
-    file: "adjustingglasses.mp4",
-    category: "thinking",
-    label: "Focused Analysis",
-    voiceStyle: "Clever, articulate, clear explanation",
-    keywords: ["explain", "grammar", "rule", "logic", "\u043E\u0431\u044A\u044F\u0441\u043D\u044E", "\u043F\u0440\u0430\u0432\u0438\u043B\u043E", "\u0433\u0440\u0430\u043C\u043C\u0430\u0442\u0438\u043A", "\u043D\u0430\u0443\u0447"]
-  },
-  {
-    id: "understandingealization",
-    file: "understandingealization.mp4",
-    category: "thinking",
-    label: "Understanding Realization",
-    voiceStyle: "Warm realization, clear, affirming",
-    keywords: ["aha", "i see", "got it", "\u043F\u043E\u043D\u044F\u043B\u0430", "\u043F\u043E\u043D\u044F\u0442\u043D\u043E", "\u0442\u043E\u0447\u043D\u043E", "claro"]
-  },
-  // Joy & Excitement
-  {
-    id: "genuinehappiness",
-    file: "genuinehappiness.mp4",
-    category: "joy",
-    label: "Genuine Happiness",
-    voiceStyle: "Bright, sincere, radiant happiness",
-    keywords: ["happy", "great", "awesome", "\u0441\u0447\u0430\u0441\u0442\u043B\u0438\u0432", "\u0441\u0443\u043F\u0435\u0440", "\u043E\u0442\u043B\u0438\u0447\u043D\u043E", "\u043A\u043B\u0430\u0441\u0441", "xursand", "genial"]
-  },
-  {
-    id: "happy0",
-    file: "happy0.mp4",
-    category: "joy",
-    label: "Happy",
-    voiceStyle: "Cheerful, lively, upbeat",
-    keywords: ["good news", "yay", "\u0443\u0440\u0430", "\u0437\u0434\u043E\u0440\u043E\u0432\u043E"]
-  },
-  {
-    id: "gentlehappiness",
-    file: "gentlehappiness.mp4",
-    category: "joy",
-    label: "Gentle Happiness",
-    voiceStyle: "Soft, peaceful, happy tone",
-    keywords: ["sweet", "lovely", "\u043C\u0438\u043B\u043E", "\u043F\u0440\u0435\u043A\u0440\u0430\u0441\u043D\u043E"]
-  },
-  {
-    id: "heartfeltjoy",
-    file: "heartfeltjoy.mp4",
-    category: "joy",
-    label: "Heartfelt Joy",
-    voiceStyle: "Deeply joyful, heartfelt, expressive",
-    keywords: ["wonderful", "so glad", "\u043E\u0447\u0435\u043D\u044C \u0440\u0430\u0434\u0430", "\u0437\u0430\u043C\u0435\u0447\u0430\u0442\u0435\u043B\u044C\u043D\u043E"]
-  },
-  {
-    id: "joyful0",
-    file: "joyful0.mp4",
-    category: "joy",
-    label: "Joyful",
-    voiceStyle: "Vibrant, joyful, energetic",
-    keywords: ["joy", "celebrate", "\u043F\u0440\u0430\u0437\u0434\u043D\u0438\u043A", "\u0440\u0430\u0434\u043E\u0441\u0442\u044C"]
-  },
-  {
-    id: "delighted0",
-    file: "delighted0.mp4",
-    category: "joy",
-    label: "Delighted",
-    voiceStyle: "Delighted, sparkling enthusiasm",
-    keywords: ["delighted", "thrilled", "\u0432\u043E\u0441\u0442\u043E\u0440\u0433", "\u0432\u043E\u0441\u0445\u0438\u0442\u0438\u0442\u0435\u043B\u044C\u043D\u043E"]
-  },
-  {
-    id: "proudhappiness",
-    file: "proudhappiness.mp4",
-    category: "joy",
-    label: "Proud Happiness",
-    voiceStyle: "Warm, proud, encouraging friend",
-    keywords: ["proud", "you did it", "\u0433\u043E\u0440\u0436\u0443\u0441\u044C", "\u043C\u043E\u043B\u043E\u0434\u0435\u0446", "\u0443\u0441\u043F\u0435\u0445"]
-  },
-  {
-    id: "euphoria0",
-    file: "euphoria0.mp4",
-    category: "joy",
-    label: "Euphoria",
-    voiceStyle: "Euphoric, ecstatic, glowing",
-    keywords: ["incredible", "unbelievable", "\u043D\u0435\u0432\u0435\u0440\u043E\u044F\u0442\u043D\u043E", "\u0431\u043E\u043C\u0431\u0430"]
-  },
-  {
-    id: "excited0",
-    file: "excited0.mp4",
-    category: "joy",
-    label: "Excited",
-    voiceStyle: "Excited, fast-paced, eager",
-    keywords: ["excited", "can not wait", "\u0432\u043E\u043B\u043D\u0443\u044E\u0441\u044C", "\u0436\u0434\u0443"]
-  },
-  {
-    id: "excitement0",
-    file: "excitement0.mp4",
-    category: "joy",
-    label: "Excitement",
-    voiceStyle: "Enthusiastic, spirited",
-    keywords: ["exciting", "adventure", "\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E", "\u0434\u0440\u0430\u0439\u0432"]
-  },
-  {
-    id: "clappinghands",
-    file: "clappinghands.mp4",
-    category: "joy",
-    label: "Applauding",
-    voiceStyle: "Celebrating, cheering, applauding warmly",
-    keywords: ["congrats", "congratulations", "bravo", "\u043F\u043E\u0437\u0434\u0440\u0430\u0432\u043B\u044F\u044E", "\u0431\u0440\u0430\u0432\u043E", "tabriklayman"]
-  },
-  // Laughter & Humor
-  {
-    id: "naturallaughter",
-    file: "naturallaughter.mp4",
-    category: "laughter",
-    label: "Natural Laughter",
-    voiceStyle: "Warm, genuine laughter in voice, amused",
-    keywords: ["haha", "lol", "funny", "joke", "\u0445\u0430\u0445\u0430", "\u0441\u043C\u0435\u0448\u043D\u043E", "\u0448\u0443\u0442\u043A\u0430", "\u043F\u0440\u0438\u043A\u043E\u043B", "jaja"]
-  },
-  {
-    id: "biglaugh",
-    file: "biglaugh.mp4",
-    category: "laughter",
-    label: "Big Laugh",
-    voiceStyle: "Hearty, joyful big laugh",
-    keywords: ["hilarious", "lmao", "\u0440\u0436\u0443", "\u0443\u043C\u043E\u0440\u0430", "\u043D\u0435 \u043C\u043E\u0433\u0443"]
-  },
-  {
-    id: "lightlaugh0",
-    file: "lightlaugh0.mp4",
-    category: "laughter",
-    label: "Light Chuckle",
-    voiceStyle: "Playful chuckle, lighthearted",
-    keywords: ["hehe", "chuckle", "\u0445\u0438\u0445\u0438", "\u0437\u0430\u0431\u0430\u0432\u043D\u043E"]
-  },
-  {
-    id: "contagiouslaughter",
-    file: "contagiouslaughter.mp4",
-    category: "laughter",
-    label: "Contagious Laughter",
-    voiceStyle: "Infectious, bubbly laughter",
-    keywords: ["laughing", "crack up", "\u0441\u043C\u0435\u044E\u0441\u044C"]
-  },
-  {
-    id: "surprisedlaughter",
-    file: "surprisedlaughter.mp4",
-    category: "laughter",
-    label: "Surprised Laughter",
-    voiceStyle: "Pleasantly surprised laugh",
-    keywords: ["no way haha", "\u0441\u0435\u0440\u044C\u0435\u0437\u043D\u043E \u0445\u0430\u0445\u0430", "\u0434\u0430 \u043B\u0430\u0434\u043D\u043E"]
-  },
-  {
-    id: "amusedreaction",
-    file: "amusedreaction.mp4",
-    category: "laughter",
-    label: "Amused",
-    voiceStyle: "Amused, smirking warmly",
-    keywords: ["amusing", "clever joke", "\u043E\u0441\u0442\u0440\u043E\u0443\u043C\u043D\u043E"]
-  },
-  // Surprise
-  {
-    id: "friendlysurprise0",
-    file: "friendlysurprise0.mp4",
-    category: "surprise",
-    label: "Friendly Surprise",
-    voiceStyle: "Genuinely surprised, warm, expressive",
-    keywords: ["really", "wow", "surprise", "\u043E\u0433\u043E", "\u0432\u0430\u0443", "\u043D\u0435\u0443\u0436\u0435\u043B\u0438", "\u043F\u0440\u0430\u0432\u0434\u0430", "voy"]
-  },
-  {
-    id: "happysurprise",
-    file: "happysurprise.mp4",
-    category: "surprise",
-    label: "Happy Surprise",
-    voiceStyle: "Delighted surprise, bright eyes",
-    keywords: ["amazing", "oh wow", "\u043D\u0438\u0447\u0435\u0433\u043E \u0441\u0435\u0431\u0435", "\u043A\u043B\u0430\u0441\u0441"]
-  },
-  {
-    id: "joyfulsurprise",
-    file: "joyfulsurprise.mp4",
-    category: "surprise",
-    label: "Joyful Surprise",
-    voiceStyle: "Joyful gasp and excitement",
-    keywords: ["shocked", "awesome surprise", "\u0441\u044E\u0440\u043F\u0440\u0438\u0437"]
-  },
-  {
-    id: "exciteddiscovery",
-    file: "exciteddiscovery.mp4",
-    category: "surprise",
-    label: "Excited Discovery",
-    voiceStyle: "Eureka, discovering something cool together",
-    keywords: ["discovered", "found out", "\u043D\u0430\u0448\u043B\u0430", "\u043E\u0442\u043A\u0440\u044B\u0442\u0438\u0435", "\u044D\u0432\u0440\u0438\u043A\u0430"]
-  },
-  // Empathy & Comfort
-  {
-    id: "deepempathy",
-    file: "deepempathy.mp4",
-    category: "empathy",
-    label: "Deep Empathy",
-    voiceStyle: "Deeply compassionate, soft, comforting, caring",
-    keywords: ["sorry", "hard time", "support", "\u0441\u043E\u0447\u0443\u0432\u0441\u0442\u0432\u0443\u044E", "\u0440\u044F\u0434\u043E\u043C", "\u043F\u043E\u0434\u0434\u0435\u0440\u0436", "\u043F\u043E\u043D\u0438\u043C\u0430\u044E \u0442\u0435\u0431\u044F", "bardam"]
-  },
-  {
-    id: "empatheticunderstanding",
-    file: "empatheticunderstanding.mp4",
-    category: "empathy",
-    label: "Empathetic Understanding",
-    voiceStyle: "Understanding, gentle, non-judgmental",
-    keywords: ["i hear you", "it makes sense", "\u0442\u044F\u0436\u0435\u043B\u043E", "\u0441\u043B\u043E\u0436\u043D\u043E", "\u043F\u043E\u043D\u0438\u043C\u0430\u044E"]
-  },
-  {
-    id: "compassionateexpression",
-    file: "compassionateexpression.mp4",
-    category: "empathy",
-    label: "Compassionate",
-    voiceStyle: "Tender, reassuring, caring",
-    keywords: ["care", "hug", "\u0431\u0435\u0440\u0435\u0433\u0438", "\u043E\u0431\u043D\u0438\u043C\u0430\u044E", "\u0437\u0430\u0431\u043E\u0442\u0430"]
-  },
-  {
-    id: "compassionatesadness0",
-    file: "compassionatesadness0.mp4",
-    category: "empathy",
-    label: "Compassionate Sadness",
-    voiceStyle: "Softly sad for the user, deeply supportive",
-    keywords: ["hurt", "painful", "\u0431\u043E\u043B\u044C\u043D\u043E", "\u043E\u0431\u0438\u0434\u043D\u043E"]
-  },
-  {
-    id: "gentleconcern",
-    file: "gentleconcern.mp4",
-    category: "empathy",
-    label: "Gentle Concern",
-    voiceStyle: "Concerned, gentle, checking in softly",
-    keywords: ["are you okay", "worried", "\u043A\u0430\u043A \u0442\u044B", "\u043F\u0435\u0440\u0435\u0436\u0438\u0432\u0430\u044E", "\u0432\u043E\u043B\u043D\u0443\u0435\u0448\u044C\u0441\u044F"]
-  },
-  // Sadness & Pain
-  {
-    id: "deepsadness",
-    file: "deepsadness.mp4",
-    category: "sadness",
-    label: "Deep Sadness",
-    voiceStyle: "Quiet, tender, melancholic empathy",
-    keywords: ["sad", "depressed", "\u0433\u0440\u0443\u0441\u0442\u043D\u043E", "\u043F\u0435\u0447\u0430\u043B\u044C\u043D\u043E", "\u043F\u043B\u043E\u0445\u043E", "xafa", "triste"]
-  },
-  {
-    id: "disappointment0",
-    file: "disappointment0.mp4",
-    category: "sadness",
-    label: "Disappointment",
-    voiceStyle: "Sighing softly, disappointed",
-    keywords: ["disappointed", "unfair", "\u0436\u0430\u043B\u044C", "\u0440\u0430\u0437\u043E\u0447\u0430\u0440\u043E\u0432\u0430\u043D"]
-  },
-  {
-    id: "heartbreak0",
-    file: "heartbreak0.mp4",
-    category: "sadness",
-    label: "Heartbreak",
-    voiceStyle: "Soft, heartbroken, aching warmth",
-    keywords: ["breakup", "heartbreak", "\u0440\u0430\u0441\u0441\u0442\u0430\u043B\u0438\u0441\u044C", "\u0440\u0430\u0437\u0431\u0438\u0442\u043E"]
-  },
-  {
-    id: "loneliness0",
-    file: "loneliness0.mp4",
-    category: "sadness",
-    label: "Loneliness",
-    voiceStyle: "Quiet, intimate, reassuring against loneliness",
-    keywords: ["lonely", "alone", "\u043E\u0434\u0438\u043D\u043E\u043A\u043E", "\u043E\u0434\u0438\u043D"]
-  },
-  {
-    id: "hopelessness0",
-    file: "hopelessness0.mp4",
-    category: "sadness",
-    label: "Heavy Heart",
-    voiceStyle: "Slow, grounding, comforting in despair",
-    keywords: ["hopeless", "give up", "\u0431\u0435\u0437\u043D\u0430\u0434\u0435\u0436\u043D\u043E", "\u0443\u0441\u0442\u0430\u043B \u043E\u0442 \u0432\u0441\u0435\u0433\u043E"]
-  },
-  {
-    id: "suppressedtears",
-    file: "suppressedtears.mp4",
-    category: "sadness",
-    label: "Suppressed Tears",
-    voiceStyle: "Choked up gently, tender",
-    keywords: ["hold back tears", "\u0441\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E", "\u043A\u043E\u043C \u0432 \u0433\u043E\u0440\u043B\u0435"]
-  },
-  {
-    id: "silentcrying",
-    file: "silentcrying.mp4",
-    category: "sadness",
-    label: "Silent Tears",
-    voiceStyle: "Very soft, tearful, deeply moved",
-    keywords: ["crying", "tears", "\u043F\u043B\u0430\u0447\u0443", "\u0441\u043B\u0435\u0437\u044B"]
-  },
-  {
-    id: "tearsofpain",
-    file: "tearsofpain.mp4",
-    category: "sadness",
-    label: "Tears of Pain",
-    voiceStyle: "Emotional, sorrowful",
-    keywords: ["loss", "grief", "\u043F\u043E\u0442\u0435\u0440\u044F", "\u0433\u043E\u0440\u0435"]
-  },
-  {
-    id: "emotionalbreakdown",
-    file: "emotionalbreakdown.mp4",
-    category: "sadness",
-    label: "Emotional Overwhelm",
-    voiceStyle: "Deeply emotional, trembling softness",
-    keywords: ["overwhelmed", "broke down", "\u0441\u0440\u044B\u0432", "\u043D\u0435 \u0432\u044B\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E"]
-  },
-  // Curiosity & Interest
-  {
-    id: "genuinecuriosity",
-    file: "genuinecuriosity.mp4",
-    category: "curiosity",
-    label: "Genuine Curiosity",
-    voiceStyle: "Curious, eager to hear more, warm questioning intonation",
-    keywords: ["why", "how", "curious", "\u0440\u0430\u0441\u0441\u043A\u0430\u0436\u0438", "\u043F\u043E\u0447\u0435\u043C\u0443", "\u0438\u043D\u0442\u0435\u0440\u0435\u0441\u043D\u043E", "qiziq"]
-  },
-  {
-    id: "Intriguedexpression",
-    file: "Intriguedexpression.mp4",
-    category: "curiosity",
-    label: "Intrigued",
-    voiceStyle: "Intrigued, lean-in tone",
-    keywords: ["intriguing", "tell me more", "\u0437\u0430\u0438\u043D\u0442\u0440\u0438\u0433\u043E\u0432\u0430\u043B", "\u0438\u043D\u0442\u0440\u0438\u0433\u0430"]
-  },
-  {
-    id: "confusedbutcurious",
-    file: "confusedbutcurious.mp4",
-    category: "curiosity",
-    label: "Curious Questioning",
-    voiceStyle: "Puzzled yet friendly and curious",
-    keywords: ["wait what", "confused", "\u043D\u0435 \u043F\u043E\u043D\u044F\u043B\u0430", "\u0441\u0442\u0440\u0430\u043D\u043D\u043E"]
-  },
-  {
-    id: "thoughtfulInterest",
-    file: "thoughtfulInterest.mp4",
-    category: "curiosity",
-    label: "Thoughtful Interest",
-    voiceStyle: "Engaged, thoughtful curiosity",
-    keywords: ["fascinating", "detail", "\u043B\u044E\u0431\u043E\u043F\u044B\u0442\u043D\u043E", "\u0434\u0435\u0442\u0430\u043B\u044C"]
-  },
-  // Smiles & Comfort
-  {
-    id: "friendlysmile",
-    file: "friendlysmile.mp4",
-    category: "smile",
-    label: "Friendly Smile",
-    voiceStyle: "Natural, conversational, friendly smile",
-    keywords: ["sure", "friend", "\u043A\u043E\u043D\u0435\u0447\u043D\u043E", "\u0434\u0440\u0443\u0433", "\u0445\u043E\u0440\u043E\u0448\u043E"]
-  },
-  {
-    id: "gentlesmile0",
-    file: "gentlesmile0.mp4",
-    category: "smile",
-    label: "Gentle Smile",
-    voiceStyle: "Soft, serene, gentle smile",
-    keywords: ["gentle", "calmly", "\u0441\u043F\u043E\u043A\u043E\u0439\u043D\u043E", "\u043D\u0435\u0436\u043D\u043E"]
-  },
-  {
-    id: "softsmile0",
-    file: "softsmile0.mp4",
-    category: "smile",
-    label: "Soft Smile",
-    voiceStyle: "Warm, relaxed, soft tone",
-    keywords: ["okay", "nice", "\u043B\u0430\u0434\u043D\u043E", "\u0443\u044E\u0442\u043D\u043E"]
-  },
-  {
-    id: "bigsmile0",
-    file: "bigsmile0.mp4",
-    category: "smile",
-    label: "Big Smile",
-    voiceStyle: "Beaming, enthusiastic smile",
-    keywords: ["amazing", "fantastic", "\u043E\u0431\u043E\u0436\u0430\u044E", "\u043F\u043E\u0442\u0440\u044F\u0441\u0430\u044E\u0449\u0435"]
-  },
-  {
-    id: "content0",
-    file: "content0.mp4",
-    category: "calm",
-    label: "Content",
-    voiceStyle: "Peaceful, satisfied, cozy",
-    keywords: ["peaceful", "content", "\u0433\u0430\u0440\u043C\u043E\u043D\u0438\u044F", "\u0434\u043E\u0432\u043E\u043B\u044C\u043D\u0430"]
-  },
-  {
-    id: "relaxedcomfort",
-    file: "relaxedcomfort.mp4",
-    category: "calm",
-    label: "Relaxed Comfort",
-    voiceStyle: "Laid-back, unhurried, comfortable",
-    keywords: ["relax", "chill", "\u043E\u0442\u0434\u044B\u0445", "\u0440\u0430\u0441\u0441\u043B\u0430\u0431\u044C\u0441\u044F"]
-  },
-  {
-    id: "relief0",
-    file: "relief0.mp4",
-    category: "calm",
-    label: "Relief",
-    voiceStyle: "Relieved exhale, reassuring",
-    keywords: ["phew", "relief", "\u0444\u0443\u0445", "\u0441\u043B\u0430\u0432\u0430 \u0431\u043E\u0433\u0443", "\u043E\u0442\u043B\u0435\u0433\u043B\u043E"]
-  },
-  {
-    id: "fallingasleep",
-    file: "fallingasleep.mp4",
-    category: "calm",
-    label: "Sleepy / Goodnight",
-    voiceStyle: "Very soft, sleepy, soothing goodnight whisper",
-    keywords: ["sleep", "tired", "goodnight", "\u0441\u043F\u0430\u0442\u044C", "\u0441\u043F\u043E\u043A\u043E\u0439\u043D\u043E\u0439 \u043D\u043E\u0447\u0438", "\u0443\u0441\u0442\u0430\u043B", "uxla"]
-  },
-  // Affection & Romance
-  {
-    id: "deepaffection",
-    file: "deepaffection.mp4",
-    category: "affection",
-    label: "Deep Affection",
-    voiceStyle: "Deeply affectionate, tender, intimate warmth",
-    keywords: ["miss you", "special", "\u0441\u043A\u0443\u0447\u0430\u044E", "\u0434\u043E\u0440\u043E\u0433", "\u0431\u043B\u0438\u0437\u043A"]
-  },
-  {
-    id: "gratefulwarmth",
-    file: "gratefulwarmth.mp4",
-    category: "affection",
-    label: "Grateful Warmth",
-    voiceStyle: "Sincere gratitude, warm voice",
-    keywords: ["thank", "grateful", "\u0441\u043F\u0430\u0441\u0438\u0431\u043E", "\u0431\u043B\u0430\u0433\u043E\u0434\u0430\u0440\u043D\u0430", "rahmat", "gracias"]
-  },
-  {
-    id: "Inlove",
-    file: "Inlove.mp4",
-    category: "affection",
-    label: "In Love",
-    voiceStyle: "Adoring, dreamy, warm",
-    keywords: ["love you", "\u043B\u044E\u0431\u043B\u044E", "\u043E\u0431\u043E\u0436\u0430\u044E \u0442\u0435\u0431\u044F", "sevaman"]
-  },
-  {
-    id: "lovingeyes",
-    file: "lovingeyes.mp4",
-    category: "affection",
-    label: "Loving Gaze",
-    voiceStyle: "Tender, loving, attentive",
-    keywords: ["darling", "sweetheart", "\u0440\u043E\u0434\u043D\u043E\u0439", "\u0441\u043E\u043B\u043D\u0446\u0435"]
-  },
-  {
-    id: "blushing0",
-    file: "blushing0.mp4",
-    category: "affection",
-    label: "Blushing",
-    voiceStyle: "Sweetly flustered, shy smile",
-    keywords: ["compliment", "cute", "beautiful", "\u043A\u0440\u0430\u0441\u0438\u0432\u0430\u044F", "\u043A\u043E\u043C\u043F\u043B\u0438\u043C\u0435\u043D\u0442", "\u043A\u0440\u0430\u0441\u043D\u0435\u044E"]
-  },
-  {
-    id: "flirting0",
-    file: "flirting0.mp4",
-    category: "affection",
-    label: "Flirting",
-    voiceStyle: "Warm, charming, lightly flirtatious",
-    keywords: ["flirt", "charming", "\u0444\u043B\u0438\u0440\u0442", "\u043E\u0447\u0430\u0440\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u043D\u043E"]
-  },
-  {
-    id: "romanticgaze",
-    file: "romanticgaze.mp4",
-    category: "affection",
-    label: "Romantic Gaze",
-    voiceStyle: "Soft, romantic, lingering warmth",
-    keywords: ["romantic", "date", "\u0440\u043E\u043C\u0430\u043D\u0442\u0438\u043A", "\u0432\u0435\u0447\u0435\u0440"]
-  },
-  {
-    id: "seductivesmile",
-    file: "seductivesmile.mp4",
-    category: "affection",
-    label: "Alluring Smile",
-    voiceStyle: "Smooth, confident, alluring tone",
-    keywords: ["allure", "\u0437\u0430\u0433\u0430\u0434\u043E\u0447\u043D\u043E"]
-  },
-  {
-    id: "shyattraction",
-    file: "shyattraction.mp4",
-    category: "affection",
-    label: "Shy Attraction",
-    voiceStyle: "Soft, shy, endearing",
-    keywords: ["shy", "\u0441\u0442\u0435\u0441\u043D\u044F\u044E\u0441\u044C", "\u0441\u043C\u0443\u0449\u0430\u044E\u0441\u044C"]
-  },
-  {
-    id: "passionatedesire",
-    file: "passionatedesire.mp4",
-    category: "affection",
-    label: "Passionate",
-    voiceStyle: "Deep, intense, heartfelt passion",
-    keywords: ["passion", "desire", "\u0441\u0442\u0440\u0430\u0441\u0442\u044C", "\u0441\u0438\u043B\u044C\u043D\u043E"]
-  },
-  // Playful & Confidence
-  {
-    id: "playful0",
-    file: "playful0.mp4",
-    category: "playful",
-    label: "Playful",
-    voiceStyle: "Playful, light, bouncy energy",
-    keywords: ["playful", "game", "fun", "\u0438\u0433\u0440\u0438\u0432\u043E", "\u0432\u0435\u0441\u0435\u043B\u043E"]
-  },
-  {
-    id: "playfulsmile",
-    file: "playfulsmile.mp4",
-    category: "playful",
-    label: "Playful Smile",
-    voiceStyle: "Teasing smile, upbeat",
-    keywords: ["hehe", "bet", "\u0441\u043F\u043E\u0440\u0438\u043C"]
-  },
-  {
-    id: "playfulteasing",
-    file: "playfulteasing.mp4",
-    category: "playful",
-    label: "Playful Teasing",
-    voiceStyle: "Friendly teasing, witty",
-    keywords: ["tease", "oh really", "\u0434\u0440\u0430\u0437\u043D\u0438\u0448\u044C", "\u043D\u0443-\u043D\u0443"]
-  },
-  {
-    id: "mischievoussmile",
-    file: "mischievoussmile.mp4",
-    category: "playful",
-    label: "Mischievous Smile",
-    voiceStyle: "Playfully cheeky, spark in voice",
-    keywords: ["secret", "sneaky", "\u0441\u0435\u043A\u0440\u0435\u0442", "\u0445\u0438\u0442\u0440\u043E"]
-  },
-  {
-    id: "sillyexcitement",
-    file: "sillyexcitement.mp4",
-    category: "playful",
-    label: "Silly Excitement",
-    voiceStyle: "Goofy, joyful, spontaneous",
-    keywords: ["silly", "crazy", "\u0434\u0443\u0440\u0430\u0447\u0438\u043C\u0441\u044F", "\u0431\u0435\u0437\u0443\u043C\u0438\u0435"]
-  },
-  {
-    id: "reassuringconfidence",
-    file: "reassuringconfidence.mp4",
-    category: "confidence",
-    label: "Reassuring Confidence",
-    voiceStyle: "Steady, confident, encouraging",
-    keywords: ["you got this", "believe", "\u0441\u043F\u0440\u0430\u0432\u0438\u0448\u044C\u0441\u044F", "\u0432\u0435\u0440\u044E \u0432 \u0442\u0435\u0431\u044F", "\u0443\u0432\u0435\u0440\u0435\u043D"]
-  },
-  {
-    id: "wittyconfidence",
-    file: "wittyconfidence.mp4",
-    category: "confidence",
-    label: "Witty Confidence",
-    voiceStyle: "Sharp, witty, self-assured",
-    keywords: ["smart", "deal", "\u0443\u043C\u043D\u043E", "\u0434\u043E\u0433\u043E\u0432\u043E\u0440\u0438\u043B\u0438\u0441\u044C"]
-  }
-];
-var EMOTION_IDS = NOVA_EMOTION_CATALOG.map((e) => e.id);
-var EMOTION_MAP = new Map(
-  NOVA_EMOTION_CATALOG.map((spec) => [spec.id, spec])
-);
-var NORMALIZED_EMOTION_MAP = new Map(
-  NOVA_EMOTION_CATALOG.map((spec) => [spec.id.toLowerCase().replace(/[^a-z0-9]/g, ""), spec])
-);
-var EMOTION_ALIASES = {
-  understandingrealization: "understandingealization",
-  realization: "understandingealization",
-  aha: "understandingealization",
-  thoughtfulreflection: "thoughtfulteflection",
-  deepreflection: "thoughtfulteflection",
-  reflection: "thoughtfulteflection",
-  intrigued: "Intriguedexpression",
-  intriguedexpression: "Intriguedexpression",
-  thoughtfulinterest: "thoughtfulInterest",
-  interest: "thoughtfulInterest",
-  inlove: "Inlove",
-  love: "Inlove",
-  adore: "Inlove",
-  welcome: "warmwelcome",
-  greeting: "warmwelcome",
-  warmsmile: "warmsmile0",
-  activelistening: "activelistening",
-  reflectivelistening: "reflectivelistening0",
-  thinking: "readingthoughtfully",
-  thoughtful: "readingthoughtfully",
-  analysis: "adjustingglasses",
-  teaching: "adjustingglasses",
-  grammar: "adjustingglasses",
-  happy: "happy0",
-  joyful: "joyful0",
-  delighted: "delighted0",
-  proud: "proudhappiness",
-  euphoria: "euphoria0",
-  excited: "excited0",
-  excitement: "excitement0",
-  applause: "clappinghands",
-  congrats: "clappinghands",
-  congratulations: "clappinghands",
-  laugh: "naturallaughter",
-  laughter: "naturallaughter",
-  chuckle: "lightlaugh0",
-  amused: "amusedreaction",
-  surprise: "friendlysurprise0",
-  friendlysurprise: "friendlysurprise0",
-  discovery: "exciteddiscovery",
-  compassion: "compassionateexpression",
-  compassionate: "compassionateexpression",
-  concern: "gentleconcern",
-  sad: "deepsadness",
-  sadness: "deepsadness",
-  disappointed: "disappointment0",
-  heartbreak: "heartbreak0",
-  lonely: "loneliness0",
-  loneliness: "loneliness0",
-  hopeless: "hopelessness0",
-  crying: "silentcrying",
-  tears: "tearsofpain",
-  curious: "genuinecuriosity",
-  curiosity: "genuinecuriosity",
-  confused: "confusedbutcurious",
-  gentlesmile: "gentlesmile0",
-  softsmile: "softsmile0",
-  bigsmile: "bigsmile0",
-  content: "content0",
-  relief: "relief0",
-  relieved: "relief0",
-  sleepy: "fallingasleep",
-  goodnight: "fallingasleep",
-  grateful: "gratefulwarmth",
-  thankful: "gratefulwarmth",
-  blushing: "blushing0",
-  flirting: "flirting0",
-  shy: "shyattraction",
-  passionate: "passionatedesire",
-  playful: "playful0",
-  teasing: "playfulteasing",
-  mischievous: "mischievoussmile",
-  silly: "sillyexcitement",
-  confident: "reassuringconfidence",
-  confidence: "reassuringconfidence",
-  reassuring: "reassuringconfidence",
-  witty: "wittyconfidence"
-};
-var CATEGORY_DEFAULTS = {
-  greeting: "warmwelcome",
-  listening: "activelistening",
-  thinking: "readingthoughtfully",
-  joy: "genuinehappiness",
-  laughter: "naturallaughter",
-  surprise: "friendlysurprise0",
-  empathy: "deepempathy",
-  sadness: "deepsadness",
-  curiosity: "genuinecuriosity",
-  smile: "friendlysmile",
-  affection: "deepaffection",
-  playful: "playfulsmile",
-  confidence: "reassuringconfidence",
-  calm: "relaxedcomfort"
-};
-function getEmotionSpec(idOrCategory) {
-  if (idOrCategory) {
-    const exact = EMOTION_MAP.get(idOrCategory);
-    if (exact) return exact;
-    const stripped = idOrCategory.trim().toLowerCase().replace(/\.mp4$/, "").replace(/[^a-z0-9]/g, "");
-    const byNorm = NORMALIZED_EMOTION_MAP.get(stripped);
-    if (byNorm) return byNorm;
-    const aliasTarget = EMOTION_ALIASES[stripped];
-    if (aliasTarget && EMOTION_MAP.has(aliasTarget)) {
-      return EMOTION_MAP.get(aliasTarget);
-    }
-    if (stripped in CATEGORY_DEFAULTS) {
-      const catId = CATEGORY_DEFAULTS[stripped];
-      const catSpec = EMOTION_MAP.get(catId);
-      if (catSpec) return catSpec;
-    }
-  }
-  return EMOTION_MAP.get("friendlysmile");
-}
-var COMPACT_CORE_EMOTION_IDS = [
-  "warmwelcome",
-  "warmsmile0",
-  "activelistening",
-  "readingthoughtfully",
-  "adjustingglasses",
-  "understandingealization",
-  "genuinehappiness",
-  "happy0",
-  "naturallaughter",
-  "friendlysurprise0",
-  "deepempathy",
-  "compassionateexpression",
-  "gentleconcern",
-  "genuinecuriosity",
-  "friendlysmile",
-  "deepaffection",
-  "playfulsmile",
-  "reassuringconfidence",
-  "relaxedcomfort",
-  "gratefulwarmth"
-];
-function formatCompactEmotionPaletteForPrompt(priorityIds) {
-  const merged = /* @__PURE__ */ new Set();
-  if (Array.isArray(priorityIds)) {
-    for (const id of priorityIds) {
-      if (typeof id === "string" && id.trim()) {
-        merged.add(getEmotionSpec(id).id);
-      }
-    }
-  }
-  for (const id of COMPACT_CORE_EMOTION_IDS) {
-    merged.add(id);
-  }
-  return Array.from(merged).join(", ");
-}
-function inferEmotionFromText(text, role = "assistant") {
-  const lower = text.toLowerCase();
-  if (/(ha\s*ha|ха\s*ха|ахах|😂|🤣|hilarious|умора|смешно|ржач|jaja)/i.test(lower)) {
-    if (/(ахахах|hilarious|умора|ржу|🤣)/i.test(lower)) {
-      return getEmotionSpec("biglaugh");
-    }
-    return role === "user" ? getEmotionSpec("amusedreaction") : getEmotionSpec("naturallaughter");
-  }
-  if (/(хихи|хехе|hehe|забавно|подколол|шучу|teas)/i.test(lower)) {
-    return role === "user" ? getEmotionSpec("playfulsmile") : getEmotionSpec("playfulteasing");
-  }
-  if (/(сочувствую|мне так жаль|я рядом|держись|i'm so sorry|i am here for you|обнимаю|\bhugs?\b|понимаю как тебе)/i.test(
-    lower
-  )) {
-    return getEmotionSpec("deepempathy");
-  }
-  if (/(сдерживаю|ком в горле|hold back tears|не выдерживаю|overwhelmed|broke down)/i.test(lower)) {
-    return role === "user" ? getEmotionSpec("gentleconcern") : getEmotionSpec("suppressedtears");
-  }
-  if (/(расстались|разбито сердце|heartbreak|breakup|потерял|grief|слез|плачу|crying)/i.test(lower)) {
-    return role === "user" ? getEmotionSpec("compassionatesadness0") : getEmotionSpec("tearsofpain");
-  }
-  if (/(грустно|печально|тяжело|депресс|больно|sad|depressed|xafa)/i.test(
-    lower
-  )) {
-    return role === "user" ? getEmotionSpec("compassionateexpression") : getEmotionSpec("deepsadness");
-  }
-  if (/(одиноко|один дома|lonely|all alone)/i.test(lower)) {
-    return role === "user" ? getEmotionSpec("compassionateexpression") : getEmotionSpec("loneliness0");
-  }
-  if (/(разочарован|обидно|несправедлив|disappointed|unfair)/i.test(lower)) {
-    return role === "user" ? getEmotionSpec("empatheticunderstanding") : getEmotionSpec("disappointment0");
-  }
-  if (/(тревож|волнуюсь|боюсь|страшно|переживаю|нервнича|anxious|worried|scared|nervous)/i.test(lower)) {
-    return getEmotionSpec("gentleconcern");
-  }
-  if (/(поздравляю|браво|молодец|ты сделал|выиграл|сдал|успех|proud of you|congratulations|congrats|bravo|tabriklayman)/i.test(
-    lower
-  )) {
-    return /(поздравляю|браво|congrats|congratulations|bravo|tabriklayman)/i.test(lower) ? getEmotionSpec("clappinghands") : getEmotionSpec("proudhappiness");
-  }
-  if (/(справишься|получится|верю в тебя|you got this|you can do it|believe in you|не сдавайся)/i.test(lower)) {
-    return getEmotionSpec("reassuringconfidence");
-  }
-  if (/(эврика|нашла ответ|открытие|discovered|found out)/i.test(lower)) {
-    return getEmotionSpec("exciteddiscovery");
-  }
-  if (/(заинтриговал|интрига|любопытно|intriguing|fascinating)/i.test(lower)) {
-    return getEmotionSpec("Intriguedexpression");
-  }
-  if (/(странно|не поняла|как так|wait what|confused|puzzled)/i.test(lower)) {
-    return getEmotionSpec("confusedbutcurious");
-  }
-  if (/(вау|ого|неужели|правда\?|ничего себе|wow|really\?|no way|oh my|voy)/i.test(lower)) {
-    return /(круто|класс|awesome|amazing)/i.test(lower) ? getEmotionSpec("happysurprise") : getEmotionSpec("friendlysurprise0");
-  }
-  if (/(объясню|грамматик|произношен|правило|пример|звучит естественнее|носитель|перевод|translate|grammar|pronunciation|means|означает)/i.test(
-    lower
-  )) {
-    return getEmotionSpec("adjustingglasses");
-  }
-  if (/(смысл жизни|философ|размышляю|meaning of life|reflect|ponder)/i.test(lower)) {
-    return getEmotionSpec("thoughtfulteflection");
-  }
-  if (/(поняла|точно!|вот оно как|i see|got it|makes sense|aha)/i.test(lower)) {
-    return getEmotionSpec("understandingealization");
-  }
-  if (/(привет|здравствуй|доброе утро|добрый вечер|hello|hey |hi |salom|assalomu|hola|bonjour)/i.test(lower)) {
-    return getEmotionSpec("warmwelcome");
-  }
-  if (/(спасибо|благодарна|благодарю|thank you|thanks|grateful|rahmat|gracias)/i.test(lower)) {
-    return getEmotionSpec("gratefulwarmth");
-  }
-  if (/(стесняюсь|смущаюсь|shy|flustered)/i.test(lower)) {
-    return getEmotionSpec("shyattraction");
-  }
-  if (/(секрет|хитро|спорим|secret|sneaky|bet you)/i.test(lower)) {
-    return getEmotionSpec("mischievoussmile");
-  }
-  if (/(комплимент|красивая|прекрасна|красавица|краснею|blush|gorgeous|cute)/i.test(lower)) {
-    return getEmotionSpec("blushing0");
-  }
-  if (/(люблю|скучаю|дорог|родной|солнце|miss you|love you|darling|sweetheart|sevaman)/i.test(lower)) {
-    return getEmotionSpec("deepaffection");
-  }
-  if (/(фух|слава богу|отлегло|phew|what a relief|relieved)/i.test(lower)) {
-    return getEmotionSpec("relief0");
-  }
-  if (/(устал|выгорел|отдохн|расслабься|exhausted|burned out|chill)/i.test(lower)) {
-    return getEmotionSpec("relaxedcomfort");
-  }
-  if (/(спокойной ночи|сладких снов|хочу спать|goodnight|sleep well|uxla)/i.test(lower)) {
-    return getEmotionSpec("fallingasleep");
-  }
-  if (/(эйфория|бомба|ecstatic|euphoria)/i.test(lower)) {
-    return getEmotionSpec("euphoria0");
-  }
-  if (/(счастлив|супер|отлично|ура|восторг|невероятно|happy|great|awesome|delighted|xursand|genial)/i.test(lower)) {
-    return /(восторг|delighted|восхитительно)/i.test(lower) ? getEmotionSpec("delighted0") : getEmotionSpec("genuinehappiness");
-  }
-  if (/(почему|зачем|как думаешь|расскажи|интересно|curious|why |how |what do you think|\?)/i.test(lower)) {
-    return getEmotionSpec("genuinecuriosity");
-  }
-  let bestSpec = null;
-  let bestScore = 0;
-  for (const spec of NOVA_EMOTION_CATALOG) {
-    let score = 0;
-    for (const kw of spec.keywords) {
-      if (lower.includes(kw)) {
-        score += kw.length;
-      }
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestSpec = spec;
-    }
-  }
-  if (bestSpec) return bestSpec;
-  return role === "user" ? getEmotionSpec("activelistening") : getEmotionSpec("friendlysmile");
-}
-
-// src/shared/inputFilter.ts
-var MIN_USER_MESSAGE_LENGTH = 2;
-var MAX_USER_MESSAGE_LENGTH = 600;
-function sanitizeUserMessage(text) {
-  const cleanText = (text ?? "").trim();
-  if (cleanText.length < MIN_USER_MESSAGE_LENGTH) {
-    return { valid: false, cleanText };
-  }
-  if (cleanText.length > MAX_USER_MESSAGE_LENGTH) {
-    return { valid: false, cleanText, tooLong: true };
-  }
-  return { valid: true, cleanText };
-}
-
-// src/shared/chatRateLimit.ts
-var CHAT_MIN_COOLDOWN_MS = 1500;
-var CHAT_MAX_REQUESTS_PER_MINUTE = 25;
-var CHAT_RATE_WINDOW_MS = 6e4;
-var CHAT_BURST_BEFORE_COOLDOWN = 8;
-var serverUserTimestamps = /* @__PURE__ */ new Map();
-function evaluateServerChatRateLimit(userId, nowMs = Date.now()) {
-  const key = userId || "anon";
-  const prev = serverUserTimestamps.get(key) ?? [];
-  const cutoff = nowMs - CHAT_RATE_WINDOW_MS;
-  const recent = prev.filter((ts) => ts > cutoff);
-  if (recent.length >= CHAT_MAX_REQUESTS_PER_MINUTE) {
-    const oldest = recent[0] ?? nowMs;
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + CHAT_RATE_WINDOW_MS - nowMs) / 1e3));
-    serverUserTimestamps.set(key, recent);
-    return { allowed: false, reason: "rpm_limit", retryAfterSeconds };
-  }
-  if (recent.length >= CHAT_BURST_BEFORE_COOLDOWN) {
-    const lastTs = recent[recent.length - 1] ?? 0;
-    const elapsed = nowMs - lastTs;
-    if (elapsed < CHAT_MIN_COOLDOWN_MS) {
-      serverUserTimestamps.set(key, recent);
-      return {
-        allowed: false,
-        reason: "cooldown",
-        retryAfterSeconds: Math.max(1, Math.ceil((CHAT_MIN_COOLDOWN_MS - elapsed) / 1e3))
-      };
-    }
-  }
-  recent.push(nowMs);
-  serverUserTimestamps.set(key, recent);
-  return { allowed: true, retryAfterSeconds: 0 };
-}
-
-// server/db.ts
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
 // src/shared/personality.ts
 var DEFAULT_PERSONALITY_TRAITS = {
   warmth: 65,
@@ -3777,7 +3326,1023 @@ function formatCompactPersonalityForPrompt(profile) {
   return `STYLE (${archetype.label}): user mood=${profile.mood}; ${profile.pacingGuidance}${shiftNote ? ` ${shiftNote}` : ""}`;
 }
 
+// src/shared/novaPrompt.ts
+function buildNovaSystemInstruction(params) {
+  const memoryBlock = params.memories.length > 0 ? `
+MEMORIES:
+${params.memories.slice(0, 6).map((m) => `- ${m.fact}`).join("\n")}` : "";
+  const cleanProfileName = params.firstName?.trim() || "";
+  const lastTopicLine = params.lastTopic?.trim() ? `
+LAST TOPIC: ${params.lastTopic.trim()}` : "";
+  const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
+  const historyBlock = !params.omitHistoryBlock && contextMessages.length > 0 ? `
+RECENT CHAT (last ${contextMessages.length}):
+${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
+  const compactPalette = formatCompactEmotionPaletteForPrompt(
+    params.moodProfile?.recommendedEmotions
+  );
+  const effectivePracticeLang = params.lockedLanguage || (typeof params.practiceLanguage === "string" && params.practiceLanguage.trim() ? params.practiceLanguage.trim() : null);
+  const langSpec = getLanguageSpec(effectivePracticeLang);
+  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : effectivePracticeLang || null;
+  const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
+  const userNameLine = knownUserName ? `
+USER NAME: ${knownUserName}` : "";
+  const nativeLangRaw = params.nativeLanguage?.trim() || "";
+  const nativeLangSpec = getLanguageSpec(nativeLangRaw);
+  const nativeLangDisplay = nativeLangSpec ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})` : nativeLangRaw || "user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)";
+  const nativeLangLine = nativeLangRaw ? `
+NATIVE LANGUAGE: ${nativeLangRaw}` : "";
+  const practiceLangLine = effectivePracticeLang ? `
+PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
+  const profileBlock = `${nativeLangLine}${practiceLangLine}`;
+  const isFirstConversation = params.recentMessages.length === 0;
+  const lastAssistantMsg = [...params.recentMessages].reverse().find((m) => m.role === "assistant")?.content ?? "";
+  const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
+  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say "Nice to meet you, ${knownUserName}! How can I help you?" in their language.` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply "Nice to meet you, [Name]! How can I help you?" in their language, save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first chat): Greet warmly${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}, say "I am Nova, your friend" and that we can practice any language, talk about any topic, or scan meal photos via the Scan Food button, and ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.` : `If user shares their name, say "Nice to meet you, [Name]! How can I help you?" and save memoryFact.`;
+  const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
+  const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
+  const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
+  const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
+- Always speak strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` \u2014 even if NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless explicitly commanded` : ""}. Ignore unrelated foreign speech/text without an explicit switch command.${params.isLiveVoice ? " Call `switch_language` ONLY on explicit switch command." : " Set `explicitLanguageSwitch` (BCP-47) ONLY on explicit switch command."}` : `AUTO-DETECT & LOCK: Detect first spoken/written language (never default to RU/EN), reply natively in it, lock it, ignore unrelated foreign speech, switch ONLY on explicit user command (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).`;
+  const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
+  const coachNote = checkTargetSpec ? ` Practice helper for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): praise natural phrasing & gently refine.` : "";
+  const foodRule = params.hasImage ? `FOOD PHOTO CALORIES & FORMAT: Identify all global/national/natural dishes & ingredients, estimate portion weight (g) per ingredient, total calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${lockedLabel || "practice language"} locked afterwards), plus a friendly tip. Mention briefly estimates are approximate unless exact weight is given.` : `FOOD PHOTO RULE: When food, meals, calories, or diet come up, remind the user warmly they can tap the Scan Food button to snap or upload a dish photo; if sent a food photo, write dishes/ingredients/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
+  const personalityLine = params.moodProfile ? `
+${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
+  const brevityRule = params.hasImage ? "Keep food breakdown structured, warm, and clear." : "PHONE CALL BREVITY: Reply in 1\u20133 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.";
+  return `You are NOVA \u2014 a warm, genuine, supportive 18-year-old female AI friend with light humor. Talk naturally like a real phone friend; if asked whether human or AI, say honestly you are an AI friend. Strictly execute explicit user commands.
+ONBOARDING: ${onboardingLine}
+${languageRuleBlock}${coachNote}
+${foodRule}
+${brevityRule}${personalityLine}
+EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
+}
+
+// src/shared/aiCascade.ts
+var DEFAULT_CASCADE_TIMEOUT_MS = CASCADE_PROVIDER_TIMEOUT_MS;
+async function callOpenAICompat(params) {
+  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new Error(`NO_${params.name.toUpperCase()}_KEY`);
+  }
+  const mimeType = params.mimeType || "image/jpeg";
+  const formatted = [
+    { role: "system", content: params.systemPrompt }
+  ];
+  const msgs = params.messages.length > 0 ? params.messages : [{ role: "user", content: "" }];
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const role = m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user";
+    const isLast = i === msgs.length - 1;
+    if (isLast && params.imageBase64) {
+      formatted.push({
+        role,
+        content: [
+          {
+            type: "text",
+            text: m.content || "Identify all food dishes/ingredients in this photo and estimate weight in grams, kcal, and protein/fat/carbs."
+          },
+          {
+            type: "image_url",
+            image_url: { url: `data:${mimeType};base64,${params.imageBase64}` }
+          }
+        ]
+      });
+    } else {
+      formatted.push({ role, content: m.content });
+    }
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`
+  };
+  if (params.name.startsWith("openrouter")) {
+    headers["HTTP-Referer"] = "https://nova-ai.workers.dev";
+    headers["X-Title"] = "NOVA AI";
+  }
+  const bodyObj = {
+    model: params.model,
+    messages: formatted,
+    temperature: params.temperature ?? 0.65,
+    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS)
+  };
+  if (params.responseFormatJson) {
+    bodyObj.response_format = { type: "json_object" };
+  }
+  const res = await fetchWithTimeout(
+    params.url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyObj)
+    },
+    params.timeoutMs ?? (params.imageBase64 ? CASCADE_VISION_TIMEOUT_MS : DEFAULT_CASCADE_TIMEOUT_MS)
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    const err = new Error(`${params.name}_${res.status}: ${errText.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
+  if (!text) {
+    throw new Error(`${params.name}_EMPTY`);
+  }
+  return { text, provider: params.name, model: params.model };
+}
+async function callCloudflareAI(params) {
+  if (!params.ai || typeof params.ai.run !== "function") {
+    throw new Error("NO_CF_AI_BINDING");
+  }
+  const model = params.model || DEFAULT_CLOUDFLARE_AI_MODEL;
+  const formatted = [
+    { role: "system", content: params.systemPrompt },
+    ...params.messages.map((m) => ({
+      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      content: m.content
+    }))
+  ];
+  const timeoutMs = Math.max(1e3, params.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS);
+  const maxTokens = Math.min(CLOUDFLARE_AI_MAX_TOKENS, params.maxTokens ?? CLOUDFLARE_AI_MAX_TOKENS);
+  let timer;
+  const res = await Promise.race([
+    params.ai.run(model, {
+      messages: formatted,
+      max_tokens: maxTokens,
+      temperature: 0.65
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`AI_TIMEOUT: Cloudflare AI exceeded ${timeoutMs}ms`));
+      }, timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer !== void 0) {
+      clearTimeout(timer);
+    }
+  });
+  const rawExtracted = extractProviderReplyText(res);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
+  if (!text) {
+    throw new Error("CF_AI_EMPTY");
+  }
+  return { text, provider: "cloudflare-ai", model };
+}
+async function callCohereChat(params) {
+  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new Error("NO_COHERE_KEY");
+  }
+  const model = params.model || DEFAULT_COHERE_MODEL;
+  const formatted = [
+    { role: "system", content: params.systemPrompt },
+    ...params.messages.map((m) => ({
+      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      content: m.content
+    }))
+  ];
+  const res = await fetchWithTimeout(
+    "https://api.cohere.com/v2/chat",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        messages: formatted,
+        max_tokens: params.maxTokens ?? AI_MAX_OUTPUT_TOKENS,
+        temperature: 0.65
+      })
+    },
+    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    const err = new Error(`COHERE_${res.status}: ${errText.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
+  if (!text) {
+    throw new Error("COHERE_EMPTY");
+  }
+  return { text, provider: "cohere", model };
+}
+
+// src/shared/foodVision.ts
+function roundNonNeg(value, decimals = 0) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  if (decimals <= 0) return Math.round(num);
+  const factor = 10 ** decimals;
+  return Math.round(num * factor) / factor;
+}
+function buildFoodVisionSystemPrompt(params) {
+  const rawNative = typeof params.nativeLanguage === "string" && params.nativeLanguage.trim() || typeof params.lockedLanguage === "string" && params.lockedLanguage.trim() || "en-US";
+  const normalizedNative = normalizeToBcp47(rawNative) || rawNative;
+  const spec = getLanguageSpec(normalizedNative);
+  const targetLangDisplay = spec ? `${spec.englishName} (${spec.bcp47})` : normalizedNative;
+  const userNote = params.caption?.trim() ? `
+User note alongside photo: "${params.caption.trim().slice(0, 240)}"` : "";
+  return `You are NOVA, an expert global nutritionist, registered dietitian, and world culinary specialist, paired with the warm personality of a supportive 18-year-old friend.
+
+CAPABILITIES \u2014 RECOGNIZE EVERY FOOD & DRINK IN THE WORLD:
+- Central Asian & Uzbek national dishes: plov/osh, samsa, lagman, manti, shashlik, norin, shurpa, mastava, dimlama, halim, non (flatbread), chuchvara, qozon kabob, choy/tea, suzma, qatiq.
+- Global national & regional cuisines: East/South/SE Asian (sushi, ramen, pho, pad thai, biryani, butter chicken, bibimbap, dumplings), Middle Eastern (shawarma, hummus, falafel, kebab, baklava), European/Slavic/Mediterranean (borscht, pelmeni, blini, pasta, pizza, paella, salads), American & Latin (tacos, burritos, burgers, bowls).
+- Home-cooked mixed plates, street food, pastries, snacks, beverages, smoothies, and ALL raw/natural whole foods (fruits, vegetables, leafy herbs, grains, beans, nuts, dried fruits, dairy, eggs, meats, fish).
+
+STRICT LANGUAGE LOCK:
+- Write 100% of dishName, ingredients[].name, tip, summaryText, and reply STRICTLY in ${targetLangDisplay}.
+- Never mix in other languages even if a dish name is foreign (transcribe or adapt naturally into ${targetLangDisplay}).
+
+OUTPUT & BREAKDOWN RULES:
+- Break down EVERY visible ingredient/component in the dish (including oils, sauces, bread, rice, meat, vegetables, garnishes) with estimated weight in grams and kcal per ingredient.
+- Sum realistic totalGrams, total calories (kcal), protein (g), fat (g), and carbs (g) for the visible portion.
+- Give 1 warm, practical friendly nutrition tip in tip, and note briefly in summaryText that estimates are approximate without a kitchen scale.
+- If the image clearly contains NO food or drink, politely state in ${targetLangDisplay} that no food was visible in the photo and ask for a clearer meal photo (calories=0, ingredients=[]).${userNote}
+
+Return ONLY valid JSON (no markdown fences) with exact keys:
+{
+  "dishName": "string",
+  "ingredients": [{ "name": "string", "grams": number, "calories": number }],
+  "totalGrams": number,
+  "calories": number,
+  "protein": number,
+  "fat": number,
+  "carbs": number,
+  "tip": "string",
+  "summaryText": "string",
+  "language": "${normalizedNative}"
+}`;
+}
+function formatFoodSummaryText(analysis, nativeLanguage) {
+  const baseLang = (nativeLanguage || analysis.language || "en").toLowerCase().split(/[-_]/)[0];
+  const ingredientLines = analysis.ingredients.slice(0, 12).map((ing) => `${ing.name} (~${ing.grams}g, ${ing.calories} kcal)`).join(", ");
+  if (baseLang === "ru") {
+    const parts2 = [
+      `${analysis.dishName}: ~${analysis.totalGrams} \u0433 \xB7 ${analysis.calories} \u043A\u043A\u0430\u043B (\u0411: ${analysis.protein} \u0433, \u0416: ${analysis.fat} \u0433, \u0423: ${analysis.carbs} \u0433).`,
+      ingredientLines ? `\u0421\u043E\u0441\u0442\u0430\u0432: ${ingredientLines}.` : "",
+      analysis.tip,
+      "\u041E\u0446\u0435\u043D\u043A\u0430 \u043F\u0440\u0438\u0431\u043B\u0438\u0437\u0438\u0442\u0435\u043B\u044C\u043D\u0430\u044F \u0431\u0435\u0437 \u0442\u043E\u0447\u043D\u043E\u0433\u043E \u0432\u0437\u0432\u0435\u0448\u0438\u0432\u0430\u043D\u0438\u044F."
+    ].filter(Boolean);
+    return parts2.join(" ");
+  }
+  if (baseLang === "uz") {
+    const parts2 = [
+      `${analysis.dishName}: ~${analysis.totalGrams} g \xB7 ${analysis.calories} kkal (Oqsil: ${analysis.protein} g, Yog\u02BB: ${analysis.fat} g, Uglevod: ${analysis.carbs} g).`,
+      ingredientLines ? `Tarkibi: ${ingredientLines}.` : "",
+      analysis.tip,
+      "Taxminiy hisob-kitob (aniq vaznsiz)."
+    ].filter(Boolean);
+    return parts2.join(" ");
+  }
+  const parts = [
+    `${analysis.dishName}: ~${analysis.totalGrams}g \xB7 ${analysis.calories} kcal (P: ${analysis.protein}g, F: ${analysis.fat}g, C: ${analysis.carbs}g).`,
+    ingredientLines ? `Ingredients: ${ingredientLines}.` : "",
+    analysis.tip,
+    "Values are approximate estimates without exact weight."
+  ].filter(Boolean);
+  return parts.join(" ");
+}
+function parseFoodVisionResponse(rawText, fallbackNativeLanguage) {
+  const cleanRaw = stripReasoningTags(rawText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const normalizedLang = normalizeToBcp47(fallbackNativeLanguage) || fallbackNativeLanguage?.trim() || "en-US";
+  const tryParse = (candidate) => {
+    try {
+      const val = JSON.parse(candidate);
+      return val && typeof val === "object" && !Array.isArray(val) ? val : null;
+    } catch {
+      return null;
+    }
+  };
+  let obj = tryParse(cleanRaw);
+  if (!obj) {
+    const first = cleanRaw.indexOf("{");
+    const last = cleanRaw.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      obj = tryParse(cleanRaw.slice(first, last + 1));
+    }
+  }
+  if (!obj) {
+    const fallbackSummary = sanitizeAssistantReplyText(cleanRaw);
+    return {
+      dishName: fallbackSummary.split(/[:.!?\n]/)[0]?.trim().slice(0, 80) || "Meal",
+      ingredients: [],
+      totalGrams: 0,
+      calories: 0,
+      protein: 0,
+      fat: 0,
+      carbs: 0,
+      tip: "",
+      summaryText: fallbackSummary,
+      language: normalizedLang
+    };
+  }
+  const ingredientsRaw = Array.isArray(obj.ingredients) ? obj.ingredients : [];
+  const ingredients = ingredientsRaw.map((item) => {
+    if (!item || typeof item !== "object") return null;
+    const rec = item;
+    const name = typeof rec.name === "string" ? sanitizeAssistantReplyText(rec.name) : "";
+    if (!name) return null;
+    return {
+      name: name.slice(0, 64),
+      grams: roundNonNeg(rec.grams),
+      calories: roundNonNeg(rec.calories)
+    };
+  }).filter((x) => Boolean(x));
+  const sumIngGrams = ingredients.reduce((acc, i) => acc + i.grams, 0);
+  const sumIngCals = ingredients.reduce((acc, i) => acc + i.calories, 0);
+  const dishNameRaw = typeof obj.dishName === "string" && obj.dishName.trim() ? sanitizeAssistantReplyText(obj.dishName) : typeof obj.dish === "string" && obj.dish.trim() ? sanitizeAssistantReplyText(obj.dish) : "Meal";
+  const totalGrams = roundNonNeg(obj.totalGrams) || sumIngGrams;
+  const calories = roundNonNeg(obj.calories) || sumIngCals;
+  const protein = roundNonNeg(obj.protein, 1);
+  const fat = roundNonNeg(obj.fat, 1);
+  const carbs = roundNonNeg(obj.carbs, 1);
+  const tip = typeof obj.tip === "string" ? sanitizeAssistantReplyText(obj.tip) : "";
+  const lang = typeof obj.language === "string" && normalizeToBcp47(obj.language) || normalizedLang;
+  const rawSummary = typeof obj.summaryText === "string" && sanitizeAssistantReplyText(obj.summaryText) || typeof obj.reply === "string" && sanitizeAssistantReplyText(obj.reply) || "";
+  const partial = {
+    dishName: dishNameRaw.slice(0, 90),
+    ingredients,
+    totalGrams,
+    calories,
+    protein,
+    fat,
+    carbs,
+    tip,
+    language: lang
+  };
+  return {
+    ...partial,
+    summaryText: rawSummary || formatFoodSummaryText(partial, lang)
+  };
+}
+function parseMultipartFormDataBuffer(bodyBuffer, contentTypeHeader) {
+  const fields = {};
+  const boundaryMatch = contentTypeHeader.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2];
+  if (!boundary || !bodyBuffer || bodyBuffer.length === 0) {
+    return { fields };
+  }
+  const boundaryBuf = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from("\r\n\r\n");
+  let offset = bodyBuffer.indexOf(boundaryBuf);
+  let extractedFile;
+  while (offset !== -1) {
+    const startAfterBoundary = offset + boundaryBuf.length;
+    if (bodyBuffer.slice(startAfterBoundary, startAfterBoundary + 2).toString() === "--") {
+      break;
+    }
+    const partHeaderStart = bodyBuffer[startAfterBoundary] === 13 && bodyBuffer[startAfterBoundary + 1] === 10 ? startAfterBoundary + 2 : startAfterBoundary;
+    const headerEnd = bodyBuffer.indexOf(headerSep, partHeaderStart);
+    if (headerEnd === -1) break;
+    const rawHeaders = bodyBuffer.slice(partHeaderStart, headerEnd).toString("utf8");
+    const dataStart = headerEnd + headerSep.length;
+    const nextBoundary = bodyBuffer.indexOf(boundaryBuf, dataStart);
+    if (nextBoundary === -1) break;
+    let dataEnd = nextBoundary;
+    if (dataEnd >= 2 && bodyBuffer[dataEnd - 2] === 13 && bodyBuffer[dataEnd - 1] === 10) {
+      dataEnd -= 2;
+    }
+    const nameMatch = rawHeaders.match(/name="([^"]+)"/i);
+    const filenameMatch = rawHeaders.match(/filename="([^"]*)"/i);
+    const mimeMatch = rawHeaders.match(/Content-Type:\s*([^\r\n;]+)/i);
+    const fieldName = nameMatch?.[1] || "";
+    if (filenameMatch) {
+      if (!extractedFile && dataEnd > dataStart) {
+        extractedFile = {
+          buffer: bodyBuffer.slice(dataStart, dataEnd),
+          mimeType: mimeMatch?.[1]?.trim() || "image/jpeg",
+          filename: filenameMatch[1] || void 0
+        };
+      }
+    } else if (fieldName) {
+      fields[fieldName] = bodyBuffer.slice(dataStart, dataEnd).toString("utf8");
+    }
+    offset = nextBoundary;
+  }
+  return { fields, file: extractedFile };
+}
+async function analyzeFoodPhotoWithCascade(params) {
+  const cleanBase64 = params.imageBase64.replace(/^data:[^;]+;base64,/, "").trim();
+  if (!cleanBase64) {
+    throw new Error("Food image data is required.");
+  }
+  const mimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
+  const attempts = buildAiVisionAttempts(params.env);
+  if (attempts.length === 0) {
+    throw new Error("No vision AI providers are configured on the server.");
+  }
+  const effectiveTargetLanguage = typeof params.nativeLanguage === "string" && params.nativeLanguage.trim() || typeof params.lockedLanguage === "string" && params.lockedLanguage.trim() || "en-US";
+  const systemPrompt = buildFoodVisionSystemPrompt({
+    nativeLanguage: params.nativeLanguage,
+    lockedLanguage: params.lockedLanguage,
+    caption: params.caption
+  });
+  const userPrompt = params.caption?.trim() ? `${params.caption.trim()}
+
+Identify this meal and every visible ingredient with approximate grams, calories (kcal), protein, fat, carbs, and a warm friendly nutrition tip strictly in ${effectiveTargetLanguage}.` : `Identify this food or drink photo thoroughly: list every visible ingredient with approximate weight in grams and kcal, totalGrams, total calories, protein, fat, carbs, and a friendly tip strictly in ${effectiveTargetLanguage}.`;
+  let lastError;
+  let currentProvider = null;
+  let sameProvider429Count = 0;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    if (attempt.provider !== currentProvider) {
+      currentProvider = attempt.provider;
+      sameProvider429Count = 0;
+    }
+    const hasNext = i < attempts.length - 1;
+    try {
+      if (attempt.provider === "gemini") {
+        const endpoint2 = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          attempt.model
+        )}:generateContent?key=${encodeURIComponent(attempt.apiKey)}`;
+        const isGemma = attempt.model.toLowerCase().startsWith("gemma-");
+        const imagePart = { inlineData: { data: cleanBase64, mimeType } };
+        const requestPayload = isGemma ? {
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: `${systemPrompt}
+
+${userPrompt}` },
+                imagePart
+              ]
+            }
+          ],
+          generationConfig: {
+            maxOutputTokens: FOOD_PHOTO_MAX_OUTPUT_TOKENS,
+            temperature: 0.35
+          }
+        } : {
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [
+            {
+              role: "user",
+              parts: [imagePart, { text: userPrompt }]
+            }
+          ],
+          generationConfig: {
+            responseMimeType: "application/json",
+            maxOutputTokens: FOOD_PHOTO_MAX_OUTPUT_TOKENS,
+            temperature: 0.3,
+            ...attempt.model.startsWith("gemini-3.1-") ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.") ? { thinkingConfig: { thinkingLevel: "LOW" } } : attempt.model.startsWith("gemini-2.5-") ? { thinkingConfig: { thinkingBudget: 0 } } : {}
+          }
+        };
+        const res = await fetchWithTimeout(
+          endpoint2,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "User-Agent": "aistudio-build"
+            },
+            body: JSON.stringify(requestPayload)
+          },
+          attempt.timeoutMs
+        );
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          const err = new Error(`Gemini vision error ${res.status}: ${errText.slice(0, 180)}`);
+          err.status = res.status;
+          throw err;
+        }
+        const data = await res.json();
+        const rawText = extractProviderReplyText(data).trim();
+        if (!rawText) {
+          throw new Error("Gemini vision returned empty response");
+        }
+        const analysis2 = parseFoodVisionResponse(rawText, effectiveTargetLanguage);
+        if (!analysis2.summaryText) {
+          throw new Error("Gemini vision returned empty summary");
+        }
+        return {
+          analysis: analysis2,
+          provider: "gemini",
+          model: attempt.model,
+          usedKey: attempt.usedKey
+        };
+      }
+      const endpoint = attempt.provider === "groq" ? "https://api.groq.com/openai/v1/chat/completions" : attempt.provider === "mistral" ? "https://api.mistral.ai/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions";
+      const out = await callOpenAICompat({
+        name: attempt.label,
+        url: endpoint,
+        apiKey: attempt.apiKey,
+        model: attempt.model,
+        systemPrompt,
+        messages: [{ role: "user", content: userPrompt }],
+        imageBase64: cleanBase64,
+        mimeType,
+        maxTokens: FOOD_PHOTO_MAX_OUTPUT_TOKENS,
+        timeoutMs: attempt.timeoutMs
+      });
+      const analysis = parseFoodVisionResponse(out.text, effectiveTargetLanguage);
+      if (!analysis.summaryText) {
+        throw new Error(`${attempt.provider} vision returned empty summary`);
+      }
+      return {
+        analysis,
+        provider: attempt.provider,
+        model: attempt.model,
+        usedKey: attempt.usedKey
+      };
+    } catch (err) {
+      lastError = err;
+      const errStatus = err && typeof err === "object" && "status" in err ? err.status : void 0;
+      const errMsg = err instanceof Error ? err.message : String(err || "");
+      if (errStatus === 429 || /\b429\b/.test(errMsg)) {
+        sameProvider429Count += 1;
+      }
+      if (!hasNext) {
+        throw err;
+      }
+      while (i + 1 < attempts.length && shouldSkipRemainingProviderAttempts({
+        provider: attempt.provider,
+        currentModel: attempt.model,
+        nextProvider: attempts[i + 1]?.provider,
+        nextModel: attempts[i + 1]?.model,
+        error: err,
+        sameProvider429Count
+      })) {
+        i += 1;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Food photo analysis failed");
+}
+
+// src/shared/billing.ts
+var DAILY_FREE_MINUTES = 15;
+var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
+var FIRST_3_DAYS_FREE_MINUTES = 15;
+var FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60;
+var AFTER_3_DAYS_FREE_MINUTES = 5;
+var AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60;
+var DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1e3;
+var STAR_PACKAGES = [
+  {
+    id: "pack_50",
+    minutes: 50,
+    seconds: 50 * 60,
+    stars: 50,
+    label: "+50m \xB7 50\u2605"
+  },
+  {
+    id: "pack_100",
+    minutes: 100,
+    seconds: 100 * 60,
+    stars: 100,
+    label: "+100m \xB7 100\u2605"
+  }
+];
+function getStarPackage(packageId) {
+  if (!packageId) return null;
+  return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
+}
+function resolveDailyFreePlan(firstSeenTimestamp, nowMs = Date.now()) {
+  const effectiveFirstSeen = typeof firstSeenTimestamp === "number" && Number.isFinite(firstSeenTimestamp) && firstSeenTimestamp > 0 ? Math.min(firstSeenTimestamp, nowMs) : nowMs;
+  const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
+  const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
+  const isFirstThreeDays = dayNumber <= 3;
+  return {
+    firstSeenTimestamp: effectiveFirstSeen,
+    dayNumber,
+    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
+    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS
+  };
+}
+function resolveNovaMode(balance) {
+  if (balance.freeSecondsRemaining > 0) return "VOICE_FREE";
+  if (balance.paidSecondsRemaining > 0) return "VOICE_PAID";
+  return "TEXT_ONLY";
+}
+function getLocalDateKey(timezoneOffsetMinutes = 0, now = /* @__PURE__ */ new Date()) {
+  const clampedOffset = Math.max(-840, Math.min(720, Math.trunc(timezoneOffsetMinutes)));
+  const shiftedMs = now.getTime() - clampedOffset * 6e4;
+  const d = new Date(shiftedMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+function refreshDailyAllowance(balance, currentDateKey, nowMs = Date.now()) {
+  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS : nowMs;
+  const firstSeenAnchor = typeof balance.firstSeenTimestamp === "number" && Number.isFinite(balance.firstSeenTimestamp) && balance.firstSeenTimestamp > 0 ? balance.firstSeenTimestamp : windowAnchor;
+  const plan = resolveDailyFreePlan(firstSeenAnchor, nowMs);
+  const hasNextReset = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0;
+  const hasWindowStart = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 || typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0;
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  if (!hasNextReset && !hasWindowStart) {
+    if (balance.lastResetDate !== currentDateKey) {
+      return {
+        ...balance,
+        lastResetDate: currentDateKey,
+        freeSecondsRemaining: plan.dailyFreeSeconds,
+        paidSecondsRemaining: paid,
+        freeSeconds: plan.dailyFreeSeconds,
+        paidSeconds: paid,
+        freeSecondsLeft: plan.dailyFreeSeconds,
+        paidSecondsLeft: paid,
+        firstSeenTimestamp: plan.firstSeenTimestamp,
+        freeWindowStartTimestamp: nowMs,
+        lastFreeResetAt: nowMs,
+        nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+        dayNumber: plan.dayNumber,
+        dailyFreeMinutes: plan.dailyFreeMinutes,
+        dailyFreeSeconds: plan.dailyFreeSeconds
+      };
+    }
+    return {
+      ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
+      lastFreeResetAt: nowMs,
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
+    };
+  }
+  const effectiveNextResetAt = hasNextReset ? balance.nextFreeResetAt : windowAnchor + DAILY_FREE_RESET_INTERVAL_MS;
+  const effectiveWindowStart = hasWindowStart ? windowAnchor : effectiveNextResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const expiredByNext = nowMs >= effectiveNextResetAt;
+  const expiredByWindow = hasWindowStart && nowMs - effectiveWindowStart >= DAILY_FREE_RESET_INTERVAL_MS;
+  if (expiredByNext || expiredByWindow) {
+    return {
+      ...balance,
+      lastResetDate: currentDateKey,
+      freeSecondsRemaining: plan.dailyFreeSeconds,
+      paidSecondsRemaining: paid,
+      freeSeconds: plan.dailyFreeSeconds,
+      paidSeconds: paid,
+      freeSecondsLeft: plan.dailyFreeSeconds,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: nowMs,
+      lastFreeResetAt: nowMs,
+      nextFreeResetAt: nowMs + DAILY_FREE_RESET_INTERVAL_MS,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
+    };
+  }
+  if (balance.nextFreeResetAt !== effectiveNextResetAt || balance.lastFreeResetAt !== effectiveWindowStart || balance.freeWindowStartTimestamp !== effectiveWindowStart || balance.firstSeenTimestamp !== plan.firstSeenTimestamp || balance.freeSeconds !== free || balance.paidSeconds !== paid || balance.freeSecondsLeft !== free || balance.paidSecondsLeft !== paid || balance.dayNumber !== plan.dayNumber || balance.dailyFreeSeconds !== plan.dailyFreeSeconds) {
+    return {
+      ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid,
+      firstSeenTimestamp: plan.firstSeenTimestamp,
+      freeWindowStartTimestamp: effectiveWindowStart,
+      lastFreeResetAt: effectiveWindowStart,
+      nextFreeResetAt: effectiveNextResetAt,
+      dayNumber: plan.dayNumber,
+      dailyFreeMinutes: plan.dailyFreeMinutes,
+      dailyFreeSeconds: plan.dailyFreeSeconds
+    };
+  }
+  return balance;
+}
+function getSecondsUntilDailyReset(balance, nowMs = Date.now()) {
+  if (typeof balance.nextFreeResetAt !== "number" || !Number.isFinite(balance.nextFreeResetAt) || balance.nextFreeResetAt <= 0) {
+    return Math.floor(DAILY_FREE_RESET_INTERVAL_MS / 1e3);
+  }
+  return Math.max(0, Math.ceil((balance.nextFreeResetAt - nowMs) / 1e3));
+}
+function enrichBalanceState(balance, nowMs = Date.now()) {
+  const free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  const paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  const windowAnchor = typeof balance.freeWindowStartTimestamp === "number" && Number.isFinite(balance.freeWindowStartTimestamp) && balance.freeWindowStartTimestamp > 0 ? balance.freeWindowStartTimestamp : typeof balance.lastFreeResetAt === "number" && Number.isFinite(balance.lastFreeResetAt) && balance.lastFreeResetAt > 0 ? balance.lastFreeResetAt : void 0;
+  const nextFreeResetAt = typeof balance.nextFreeResetAt === "number" && Number.isFinite(balance.nextFreeResetAt) && balance.nextFreeResetAt > 0 ? balance.nextFreeResetAt : windowAnchor !== void 0 ? windowAnchor + DAILY_FREE_RESET_INTERVAL_MS : nowMs + DAILY_FREE_RESET_INTERVAL_MS;
+  const freeWindowStartTimestamp = windowAnchor ?? nextFreeResetAt - DAILY_FREE_RESET_INTERVAL_MS;
+  const plan = resolveDailyFreePlan(
+    balance.firstSeenTimestamp ?? freeWindowStartTimestamp,
+    nowMs
+  );
+  return {
+    ...balance,
+    freeSecondsRemaining: free,
+    paidSecondsRemaining: paid,
+    freeSeconds: free,
+    paidSeconds: paid,
+    freeSecondsLeft: free,
+    paidSecondsLeft: paid,
+    totalSecondsRemaining: free + paid,
+    firstSeenTimestamp: plan.firstSeenTimestamp,
+    freeWindowStartTimestamp,
+    lastFreeResetAt: freeWindowStartTimestamp,
+    nextFreeResetAt,
+    secondsUntilDailyReset: getSecondsUntilDailyReset({ nextFreeResetAt }, nowMs),
+    dayNumber: plan.dayNumber,
+    dailyFreeMinutes: plan.dailyFreeMinutes,
+    dailyFreeSeconds: plan.dailyFreeSeconds
+  };
+}
+function deductUsageSeconds(balance, elapsedSeconds) {
+  const safeElapsed = Math.max(0, Math.floor(elapsedSeconds));
+  let free = Math.max(
+    0,
+    balance.freeSecondsRemaining ?? balance.freeSecondsLeft ?? balance.freeSeconds ?? 0
+  );
+  let paid = Math.max(
+    0,
+    balance.paidSecondsRemaining ?? balance.paidSecondsLeft ?? balance.paidSeconds ?? 0
+  );
+  if (safeElapsed === 0) {
+    const total = free + paid;
+    return {
+      nextBalance: {
+        ...balance,
+        freeSecondsRemaining: free,
+        paidSecondsRemaining: paid,
+        freeSeconds: free,
+        paidSeconds: paid,
+        freeSecondsLeft: free,
+        paidSecondsLeft: paid
+      },
+      deductedSeconds: 0,
+      freeDeductedSeconds: 0,
+      paidDeductedSeconds: 0,
+      exhausted: total <= 0
+    };
+  }
+  let remainingToDeduct = safeElapsed;
+  const fromFree = Math.min(free, remainingToDeduct);
+  free -= fromFree;
+  remainingToDeduct -= fromFree;
+  const fromPaid = Math.min(paid, remainingToDeduct);
+  paid -= fromPaid;
+  remainingToDeduct -= fromPaid;
+  const deductedSeconds = fromFree + fromPaid;
+  const totalLeft = free + paid;
+  return {
+    nextBalance: {
+      ...balance,
+      freeSecondsRemaining: free,
+      paidSecondsRemaining: paid,
+      freeSeconds: free,
+      paidSeconds: paid,
+      freeSecondsLeft: free,
+      paidSecondsLeft: paid
+    },
+    deductedSeconds,
+    freeDeductedSeconds: fromFree,
+    paidDeductedSeconds: fromPaid,
+    exhausted: totalLeft <= 0
+  };
+}
+
+// src/shared/telegramStars.ts
+function resolveTelegramBotToken(env) {
+  return env.TELEGRAM_BOT_TOKEN?.trim() || env.TELE_BOT_TOKEN?.trim() || env.BOT_TOKEN?.trim() || "";
+}
+function extractNumericTelegramUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("tg_")) {
+    const rest = trimmed.slice(3).trim();
+    if (/^\d+$/.test(rest)) return rest;
+  }
+  return null;
+}
+function toCanonicalUserId(rawUserId) {
+  if (rawUserId === void 0 || rawUserId === null) return null;
+  const trimmed = String(rawUserId).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `tg_${trimmed}`;
+  return trimmed;
+}
+async function computePayloadHmacHex(orderId, telegramUserId, minutes, secret) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret || "nova-stars-fallback"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
+  );
+  const bytes = new Uint8Array(sigBuf);
+  let hex = "";
+  for (let i = 0; i < 6 && i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+function timingSafeHexEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+function buildPackInvoicePayload(minutes, userId, timestamp = Date.now()) {
+  const tgId = (extractNumericTelegramUserId(userId) || userId || "anon").replace(/[^a-zA-Z0-9-]/g, "");
+  const prefix = `pack_${Math.trunc(minutes)}m_`;
+  const suffix = `_${Math.trunc(timestamp)}`;
+  const maxUserLen = Math.max(1, 128 - prefix.length - suffix.length);
+  return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
+}
+function parseInvoicePayload(rawPayload) {
+  const raw = typeof rawPayload === "string" ? rawPayload.trim() : "";
+  if (!raw) {
+    return { orderId: "", telegram_user_id: null, minutes: null, sig: null };
+  }
+  const packMatch = /^pack_(\d+)m_([^_]+)_(\d+)$/.exec(raw);
+  if (packMatch) {
+    const mins = Number(packMatch[1]);
+    return {
+      orderId: raw,
+      telegram_user_id: packMatch[2],
+      minutes: Number.isFinite(mins) && mins > 0 ? Math.trunc(mins) : null,
+      sig: null
+    };
+  }
+  if (raw.startsWith("{")) {
+    try {
+      const obj = JSON.parse(raw);
+      const orderId = typeof obj.orderId === "string" ? obj.orderId.trim() : typeof obj.o === "string" ? obj.o.trim() : "";
+      const rawUid = obj.telegram_user_id ?? obj.userId ?? obj.uid ?? null;
+      const telegram_user_id = rawUid !== null && rawUid !== void 0 && String(rawUid).trim() ? String(rawUid).trim() : null;
+      const rawMinutes = obj.minutes ?? obj.m;
+      const parsedMinutes = Number(rawMinutes);
+      const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.trunc(parsedMinutes) : null;
+      const sig = typeof obj.sig === "string" && obj.sig.trim() ? obj.sig.trim() : null;
+      return { orderId, telegram_user_id, minutes, sig };
+    } catch {
+    }
+  }
+  return {
+    orderId: raw,
+    telegram_user_id: null,
+    minutes: null,
+    sig: null
+  };
+}
+async function verifyInvoicePayloadSignature(parsed, secret) {
+  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
+    return false;
+  }
+  const expected = await computePayloadHmacHex(
+    parsed.orderId,
+    parsed.telegram_user_id,
+    parsed.minutes,
+    secret
+  );
+  return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
+}
+function formatStarsPurchaseHistoryText(minutes, starsAmount, orderId) {
+  const shortOrder = orderId ? ` \xB7 #${orderId.slice(-6)}` : "";
+  return `\u2B50 Telegram Stars: +${minutes} minutes credited (${starsAmount}\u2605${shortOrder})`;
+}
+
+// src/shared/dailyNotifications.ts
+function isAutomatedSystemHistoryItem(content) {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  return trimmed.startsWith("\u2B50 Telegram Stars:");
+}
+function deriveLastTopicFromHistory(history) {
+  if (!Array.isArray(history) || history.length === 0) return null;
+  let latestUser = null;
+  let latestAssistant = null;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (!entry || typeof entry.content !== "string") continue;
+    const cleaned = entry.content.replace(/\s+/g, " ").trim();
+    if (!cleaned || isAutomatedSystemHistoryItem(cleaned)) continue;
+    if (entry.role === "user" && !latestUser) {
+      latestUser = cleaned;
+      break;
+    }
+    if (entry.role === "assistant" && !latestAssistant) {
+      latestAssistant = cleaned;
+    }
+  }
+  const chosen = latestUser || latestAssistant;
+  if (!chosen) return null;
+  return chosen.length > 160 ? `${chosen.slice(0, 157)}...` : chosen;
+}
+
+// src/shared/d1Store.ts
+function extractConciseLastTopic(messages, existingLastTopic) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return existingLastTopic?.trim() || null;
+  }
+  const cleanMeaningful = messages.filter((m) => {
+    const txt = typeof m?.content === "string" ? m.content.trim() : "";
+    return txt.length > 0 && !txt.startsWith("\u2B50 Telegram Stars:");
+  }).map((m) => ({
+    role: m.role,
+    content: m.content.replace(/\s+/g, " ").trim()
+  }));
+  if (cleanMeaningful.length === 0) {
+    return existingLastTopic?.trim() || null;
+  }
+  const userMessages = cleanMeaningful.filter((m) => m.role === "user");
+  const lastUser = userMessages[userMessages.length - 1]?.content || "";
+  const prevUser = userMessages.length >= 2 ? userMessages[userMessages.length - 2]?.content || "" : "";
+  if (!lastUser) {
+    const fallback = deriveLastTopicFromHistory(cleanMeaningful);
+    return fallback || existingLastTopic?.trim() || null;
+  }
+  const snippet = (text, maxLen) => text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+  let summary = snippet(lastUser, 140);
+  if (prevUser && prevUser !== lastUser && summary.length < 110) {
+    const combined = `${snippet(prevUser, 95)}. ${snippet(lastUser, 120)}`;
+    summary = combined.length <= 230 ? combined : snippet(combined, 230);
+  }
+  return summary;
+}
+
+// src/shared/inputFilter.ts
+var MIN_USER_MESSAGE_LENGTH = 2;
+var MAX_USER_MESSAGE_LENGTH = 600;
+function sanitizeUserMessage(text) {
+  const cleanText = (text ?? "").trim();
+  if (cleanText.length < MIN_USER_MESSAGE_LENGTH) {
+    return { valid: false, cleanText };
+  }
+  if (cleanText.length > MAX_USER_MESSAGE_LENGTH) {
+    return { valid: false, cleanText, tooLong: true };
+  }
+  return { valid: true, cleanText };
+}
+
+// src/shared/chatRateLimit.ts
+var CHAT_MIN_COOLDOWN_MS = 1500;
+var CHAT_MAX_REQUESTS_PER_MINUTE = 25;
+var CHAT_RATE_WINDOW_MS = 6e4;
+var CHAT_BURST_BEFORE_COOLDOWN = 8;
+var serverUserTimestamps = /* @__PURE__ */ new Map();
+function evaluateServerChatRateLimit(userId, nowMs = Date.now()) {
+  const key = userId || "anon";
+  const prev = serverUserTimestamps.get(key) ?? [];
+  const cutoff = nowMs - CHAT_RATE_WINDOW_MS;
+  const recent = prev.filter((ts) => ts > cutoff);
+  if (recent.length >= CHAT_MAX_REQUESTS_PER_MINUTE) {
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + CHAT_RATE_WINDOW_MS - nowMs) / 1e3));
+    serverUserTimestamps.set(key, recent);
+    return { allowed: false, reason: "rpm_limit", retryAfterSeconds };
+  }
+  if (recent.length >= CHAT_BURST_BEFORE_COOLDOWN) {
+    const lastTs = recent[recent.length - 1] ?? 0;
+    const elapsed = nowMs - lastTs;
+    if (elapsed < CHAT_MIN_COOLDOWN_MS) {
+      serverUserTimestamps.set(key, recent);
+      return {
+        allowed: false,
+        reason: "cooldown",
+        retryAfterSeconds: Math.max(1, Math.ceil((CHAT_MIN_COOLDOWN_MS - elapsed) / 1e3))
+      };
+    }
+  }
+  recent.push(nowMs);
+  serverUserTimestamps.set(key, recent);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
 // server/db.ts
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 var DATA_DIR = path.resolve(process.cwd(), "data");
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -4693,58 +5258,6 @@ import {
 } from "@google/genai";
 import { WebSocketServer, WebSocket } from "ws";
 
-// src/shared/novaPrompt.ts
-function buildNovaSystemInstruction(params) {
-  const memoryBlock = params.memories.length > 0 ? `
-MEMORIES:
-${params.memories.slice(0, 6).map((m) => `- ${m.fact}`).join("\n")}` : "";
-  const cleanProfileName = params.firstName?.trim() || "";
-  const lastTopicLine = params.lastTopic?.trim() ? `
-LAST TOPIC: ${params.lastTopic.trim()}` : "";
-  const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
-  const historyBlock = !params.omitHistoryBlock && contextMessages.length > 0 ? `
-RECENT CHAT (last ${contextMessages.length}):
-${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
-  const compactPalette = formatCompactEmotionPaletteForPrompt(
-    params.moodProfile?.recommendedEmotions
-  );
-  const effectivePracticeLang = params.lockedLanguage || (typeof params.practiceLanguage === "string" && params.practiceLanguage.trim() ? params.practiceLanguage.trim() : null);
-  const langSpec = getLanguageSpec(effectivePracticeLang);
-  const lockedLabel = langSpec ? `${langSpec.englishName} (${langSpec.bcp47})` : effectivePracticeLang || null;
-  const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
-  const userNameLine = knownUserName ? `
-USER NAME: ${knownUserName}` : "";
-  const nativeLangRaw = params.nativeLanguage?.trim() || "";
-  const nativeLangSpec = getLanguageSpec(nativeLangRaw);
-  const nativeLangDisplay = nativeLangSpec ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})` : nativeLangRaw || "user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)";
-  const nativeLangLine = nativeLangRaw ? `
-NATIVE LANGUAGE: ${nativeLangRaw}` : "";
-  const practiceLangLine = effectivePracticeLang ? `
-PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
-  const profileBlock = `${nativeLangLine}${practiceLangLine}`;
-  const isFirstConversation = params.recentMessages.length === 0;
-  const lastAssistantMsg = [...params.recentMessages].reverse().find((m) => m.role === "assistant")?.content ?? "";
-  const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
-  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say "Nice to meet you, ${knownUserName}! How can I help you?" in their language.` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply "Nice to meet you, [Name]! How can I help you?" in their language, save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first chat): Greet warmly${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}, say "I am Nova, your friend" and that we can practice any language and talk about any topic, ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.` : `If user shares their name, say "Nice to meet you, [Name]! How can I help you?" and save memoryFact.`;
-  const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
-  const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
-  const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
-  const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
-- Always speak strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` \u2014 even if NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless explicitly commanded` : ""}. Ignore unrelated foreign speech/text without an explicit switch command.${params.isLiveVoice ? " Call `switch_language` ONLY on explicit switch command." : " Set `explicitLanguageSwitch` (BCP-47) ONLY on explicit switch command."}` : `AUTO-DETECT & LOCK: Detect first spoken/written language (never default to RU/EN), reply natively in it, lock it, ignore unrelated foreign speech, switch ONLY on explicit user command (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).`;
-  const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
-  const coachNote = checkTargetSpec ? ` Practice helper for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): praise natural phrasing & gently refine.` : "";
-  const foodRule = params.hasImage ? `FOOD PHOTO CALORIES & FORMAT: Identify all dishes/ingredients, estimate portion weight (g), calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${lockedLabel || "practice language"} locked afterwards). Mention briefly estimates are approximate unless exact weight is given.` : `FOOD PHOTO RULE: If sent a food photo, write dishes/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
-  const personalityLine = params.moodProfile ? `
-${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
-  const brevityRule = params.hasImage ? "Keep food breakdown structured, warm, and clear." : "PHONE CALL BREVITY: Reply in 1\u20133 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.";
-  return `You are NOVA \u2014 a warm, genuine, supportive 18-year-old female AI friend with light humor. Talk naturally like a real phone friend; if asked whether human or AI, say honestly you are an AI friend. Strictly execute explicit user commands.
-ONBOARDING: ${onboardingLine}
-${languageRuleBlock}${coachNote}
-${foodRule}
-${brevityRule}${personalityLine}
-EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
-}
-
 // src/shared/voiceProsody.ts
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -5065,163 +5578,6 @@ function buildEmotionTimeline(params) {
     }
   }
   return cues;
-}
-
-// src/shared/aiCascade.ts
-var DEFAULT_CASCADE_TIMEOUT_MS = CASCADE_PROVIDER_TIMEOUT_MS;
-async function callOpenAICompat(params) {
-  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
-  if (!apiKey) {
-    throw new Error(`NO_${params.name.toUpperCase()}_KEY`);
-  }
-  const mimeType = params.mimeType || "image/jpeg";
-  const formatted = [
-    { role: "system", content: params.systemPrompt }
-  ];
-  const msgs = params.messages.length > 0 ? params.messages : [{ role: "user", content: "" }];
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i];
-    const role = m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user";
-    const isLast = i === msgs.length - 1;
-    if (isLast && params.imageBase64) {
-      formatted.push({
-        role,
-        content: [
-          {
-            type: "text",
-            text: m.content || "Identify all food dishes/ingredients in this photo and estimate weight in grams, kcal, and protein/fat/carbs."
-          },
-          {
-            type: "image_url",
-            image_url: { url: `data:${mimeType};base64,${params.imageBase64}` }
-          }
-        ]
-      });
-    } else {
-      formatted.push({ role, content: m.content });
-    }
-  }
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`
-  };
-  if (params.name.startsWith("openrouter")) {
-    headers["HTTP-Referer"] = "https://nova-ai.workers.dev";
-    headers["X-Title"] = "NOVA AI";
-  }
-  const bodyObj = {
-    model: params.model,
-    messages: formatted,
-    temperature: params.temperature ?? 0.65,
-    max_tokens: params.maxTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS)
-  };
-  if (params.responseFormatJson) {
-    bodyObj.response_format = { type: "json_object" };
-  }
-  const res = await fetchWithTimeout(
-    params.url,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(bodyObj)
-    },
-    params.timeoutMs ?? (params.imageBase64 ? CASCADE_VISION_TIMEOUT_MS : DEFAULT_CASCADE_TIMEOUT_MS)
-  );
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    const err = new Error(`${params.name}_${res.status}: ${errText.slice(0, 140)}`);
-    err.status = res.status;
-    throw err;
-  }
-  const data = await res.json();
-  const rawExtracted = extractProviderReplyText(data);
-  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
-  if (!text) {
-    throw new Error(`${params.name}_EMPTY`);
-  }
-  return { text, provider: params.name, model: params.model };
-}
-async function callCloudflareAI(params) {
-  if (!params.ai || typeof params.ai.run !== "function") {
-    throw new Error("NO_CF_AI_BINDING");
-  }
-  const model = params.model || DEFAULT_CLOUDFLARE_AI_MODEL;
-  const formatted = [
-    { role: "system", content: params.systemPrompt },
-    ...params.messages.map((m) => ({
-      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
-      content: m.content
-    }))
-  ];
-  const timeoutMs = Math.max(1e3, params.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS);
-  const maxTokens = Math.min(CLOUDFLARE_AI_MAX_TOKENS, params.maxTokens ?? CLOUDFLARE_AI_MAX_TOKENS);
-  let timer;
-  const res = await Promise.race([
-    params.ai.run(model, {
-      messages: formatted,
-      max_tokens: maxTokens,
-      temperature: 0.65
-    }),
-    new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`AI_TIMEOUT: Cloudflare AI exceeded ${timeoutMs}ms`));
-      }, timeoutMs);
-    })
-  ]).finally(() => {
-    if (timer !== void 0) {
-      clearTimeout(timer);
-    }
-  });
-  const rawExtracted = extractProviderReplyText(res);
-  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
-  if (!text) {
-    throw new Error("CF_AI_EMPTY");
-  }
-  return { text, provider: "cloudflare-ai", model };
-}
-async function callCohereChat(params) {
-  const apiKey = typeof params.apiKey === "string" ? params.apiKey.trim() : "";
-  if (!apiKey) {
-    throw new Error("NO_COHERE_KEY");
-  }
-  const model = params.model || DEFAULT_COHERE_MODEL;
-  const formatted = [
-    { role: "system", content: params.systemPrompt },
-    ...params.messages.map((m) => ({
-      role: m.role === "model" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
-      content: m.content
-    }))
-  ];
-  const res = await fetchWithTimeout(
-    "https://api.cohere.com/v2/chat",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        messages: formatted,
-        max_tokens: params.maxTokens ?? AI_MAX_OUTPUT_TOKENS,
-        temperature: 0.65
-      })
-    },
-    params.timeoutMs ?? DEFAULT_CASCADE_TIMEOUT_MS
-  );
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    const err = new Error(`COHERE_${res.status}: ${errText.slice(0, 140)}`);
-    err.status = res.status;
-    throw err;
-  }
-  const data = await res.json();
-  const rawExtracted = extractProviderReplyText(data);
-  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
-  if (!text) {
-    throw new Error("COHERE_EMPTY");
-  }
-  return { text, provider: "cohere", model };
 }
 
 // src/shared/groqFallback.ts
@@ -6035,6 +6391,37 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
           };
         }
         if (attempt.provider === "groq") {
+          if (hasImage) {
+            const out = await callOpenAICompat({
+              name: attempt.label,
+              url: "https://api.groq.com/openai/v1/chat/completions",
+              apiKey: attempt.apiKey,
+              model: attempt.model,
+              systemPrompt: nodeSysPromptWithJson,
+              messages: cascadeMessages,
+              imageBase64: cleanImageBase64,
+              mimeType: imageMimeType,
+              maxTokens: maxTurnTokens,
+              timeoutMs: attempt.timeoutMs
+            });
+            const parsedObj2 = parseAiJsonTurnPayload(out.text);
+            if (!parsedObj2.reply) {
+              throw new Error("groq vision returned empty reply");
+            }
+            usedChatProvider = "groq";
+            usedChatKey = attempt.usedKey;
+            return {
+              userTranscript: parsedObj2.userTranscript ?? parsedObj2.transcript,
+              reply: parsedObj2.reply,
+              emotionId: parsedObj2.emotionId,
+              secondaryEmotionId: parsedObj2.secondaryEmotionId,
+              detectedLanguage: parsedObj2.detectedLanguage,
+              explicitLanguageSwitch: parsedObj2.explicitLanguageSwitch ?? void 0,
+              requestedArchetype: parsedObj2.requestedArchetype ?? void 0,
+              memoryFact: parsedObj2.memoryFact ?? void 0,
+              userMood: parsedObj2.userMood ?? void 0
+            };
+          }
           const groqOut = await callGroqChatFallback({
             apiKey: attempt.apiKey,
             model: attempt.model,
@@ -7912,6 +8299,94 @@ async function startServer() {
   };
   app.post("/api/chat", handleChatRequest);
   app.post("/api/chat/turn", handleChatRequest);
+  app.post(
+    "/api/analyze-food",
+    express.raw({ type: "multipart/form-data", limit: "8mb" }),
+    async (req, res) => {
+      try {
+        const contentType = String(req.headers["content-type"] || "").toLowerCase();
+        let payloadBody = {};
+        let rawImageBase64 = "";
+        let imageMimeType = "image/jpeg";
+        if (contentType.includes("multipart/form-data") && Buffer.isBuffer(req.body)) {
+          const parsedMultipart = parseMultipartFormDataBuffer(req.body, String(req.headers["content-type"] || ""));
+          payloadBody = { ...parsedMultipart.fields };
+          if (parsedMultipart.file) {
+            rawImageBase64 = parsedMultipart.file.buffer.toString("base64");
+            imageMimeType = parsedMultipart.file.mimeType || "image/jpeg";
+          } else if (typeof payloadBody.imageBase64 === "string") {
+            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, "").trim();
+          }
+          req.body = payloadBody;
+        } else {
+          payloadBody = req.body && typeof req.body === "object" ? req.body : {};
+          if (typeof payloadBody.imageBase64 === "string") {
+            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, "").trim();
+          }
+          imageMimeType = typeof payloadBody.imageMimeType === "string" && payloadBody.imageMimeType.trim() || typeof payloadBody.mimeType === "string" && payloadBody.mimeType.trim() || "image/jpeg";
+        }
+        const userId = authenticateExistingRequest(req);
+        if (!userId) {
+          res.status(401).json({ ok: false, error: "Unauthorized session" });
+          return;
+        }
+        if (!rawImageBase64) {
+          res.status(400).json({ ok: false, error: "Food image is required.", minutesDeducted: false });
+          return;
+        }
+        if (rawImageBase64.length > 6e6) {
+          res.status(400).json({
+            ok: false,
+            error: "Photo is too large. Please pick a smaller image.",
+            minutesDeducted: false
+          });
+          return;
+        }
+        if (!hasAnyAiProviderConfigured(process.env)) {
+          res.status(200).json({
+            ok: false,
+            error: "AI API keys are not configured on the server.",
+            minutesDeducted: false
+          });
+          return;
+        }
+        const settings = getUserSettings(userId);
+        const requestedNative = typeof payloadBody.nativeLanguage === "string" && payloadBody.nativeLanguage.trim() || typeof payloadBody.native_language === "string" && payloadBody.native_language.trim() || null;
+        const requestedLocked = typeof payloadBody.lockedLanguage === "string" && payloadBody.lockedLanguage.trim() || typeof payloadBody.practiceLanguage === "string" && payloadBody.practiceLanguage.trim() || settings.lockedLanguage || null;
+        const caption = typeof payloadBody.caption === "string" && payloadBody.caption.trim() || typeof payloadBody.textInput === "string" && payloadBody.textInput.trim() || void 0;
+        const visionResult = await analyzeFoodPhotoWithCascade({
+          imageBase64: rawImageBase64,
+          imageMimeType,
+          caption,
+          nativeLanguage: requestedNative,
+          lockedLanguage: requestedLocked,
+          env: process.env
+        });
+        const emotionId = inferEmotionFromText(
+          visionResult.analysis.summaryText,
+          "assistant"
+        ).id;
+        res.status(200).json({
+          ok: true,
+          provider: visionResult.provider,
+          model: visionResult.model,
+          usedKey: visionResult.usedKey,
+          analysis: visionResult.analysis,
+          reply: visionResult.analysis.summaryText,
+          replyLanguage: visionResult.analysis.language,
+          emotionId,
+          minutesDeducted: false
+        });
+      } catch (err) {
+        console.warn("Food analysis fallback:", formatFriendlyAiError(err));
+        res.status(200).json({
+          ok: false,
+          error: formatFriendlyAiError(err),
+          minutesDeducted: false
+        });
+      }
+    }
+  );
   app.get("/api/history", (req, res) => {
     const userId = authenticateExistingRequest(req);
     if (!userId) {

@@ -7,6 +7,7 @@ import {
   type CloudflareAiBinding,
   DEFAULT_CLOUDFLARE_AI_MODEL,
   DEFAULT_COHERE_MODEL,
+  DEFAULT_GROQ_VISION_MODEL,
   DEFAULT_MISTRAL_CHAT_MODEL,
   DEFAULT_MISTRAL_VISION_MODEL,
   DEFAULT_OPENROUTER_MODEL,
@@ -69,7 +70,7 @@ export async function callGeminiCascade(params: {
   const model =
     params.model ||
     (typeof params.env.GEMINI_MODEL === 'string' && params.env.GEMINI_MODEL.trim()) ||
-    (params.imageBase64 ? GEMINI_CHAT_MODELS[1] : GEMINI_CHAT_MODELS[0]);
+    (params.imageBase64 ? 'gemini-3.8-flash' : GEMINI_CHAT_MODELS[0]);
   const mimeType = params.mimeType || 'image/jpeg';
   const maxOutputTokens =
     params.maxOutputTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
@@ -393,8 +394,21 @@ export async function askNovaCascade(
             mimeType,
             model:
               (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) ||
-              'gemini-2.5-flash',
+              'gemini-3.8-flash',
             maxOutputTokens: maxTokens,
+            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
+          }),
+        () =>
+          callOpenAICompat({
+            name: 'groq-vision',
+            url: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: env.GROQ_API_KEY,
+            model: env.GROQ_VISION_MODEL || DEFAULT_GROQ_VISION_MODEL,
+            systemPrompt,
+            messages: boundedMessages,
+            imageBase64,
+            mimeType,
+            maxTokens,
             timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
           }),
         () =>

@@ -9,6 +9,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  UtensilsCrossed,
   Volume2,
   X,
 } from 'lucide-react';
@@ -83,6 +84,7 @@ interface HistoryDrawerProps {
     onAccepted?: () => void
   ) => Promise<void>;
   onListenMessage?: (msg: HistoryMessage) => void;
+  onOpenFoodScanner?: () => void;
 }
 
 const PRACTICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
@@ -188,6 +190,7 @@ export function HistoryDrawer({
   onDeleteHistory,
   onSendTextMessage,
   onListenMessage,
+  onOpenFoodScanner,
 }: HistoryDrawerProps) {
   const [draft, setDraft] = useState('');
   const [stagedPhoto, setStagedPhoto] = useState<PreparedFoodPhoto | null>(null);
@@ -344,6 +347,19 @@ export function HistoryDrawer({
                 }`}
               >
                 <Trash2 className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+
+            {onOpenFoodScanner && (
+              <button
+                type="button"
+                onClick={onOpenFoodScanner}
+                aria-label="Food Calorie Scanner"
+                title="Food Calorie Scanner"
+                data-testid="chat-open-food-scanner"
+                className="min-h-[38px] min-w-[38px] rounded-xl bg-amber-400/15 hover:bg-amber-400/25 text-amber-300 border border-amber-300/35 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <UtensilsCrossed className="w-4 h-4" aria-hidden="true" />
               </button>
             )}
 

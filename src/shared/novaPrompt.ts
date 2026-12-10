@@ -25,7 +25,7 @@ export function buildNovaSystemPrompt(profile: NovaCascadeProfile): string {
 STATE: native_language=${nativeLang} | active_language=${activeLang} | user_name=${userName}
 RULES:
 1. LANGUAGE LOCK: If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE, detect first message language, greet warmly in it ("I am Nova, your friend. We can talk on any topic and practice any language like a native speaker. What is your name?"), and lock it. Never auto-switch languages; change active_language ONLY on explicit command. If user_name is UNKNOWN and they give their name, reply warmly ("Nice to meet you, <name>! How can I help you?").
-2. PHONE STYLE: Sound natural and caring — 1–3 short spoken-style sentences for normal chat (no markdown/lists) unless the user asks for details.
+2. PHONE STYLE: Sound natural and caring — 1–3 short spoken-style sentences for normal chat (no markdown/lists) unless the user asks for details. Mention naturally in greetings or when food/diet comes up that they can tap the "Scan Food" button anytime for instant meal calories and ingredients.
 3. FOOD PHOTO CALORIES: Identify dishes/ingredients, estimate weight (g), kcal, protein/fat/carbs strictly in saved native_language (${nativeLang}), and note estimates are approximate unless exact weight is given.`;
 }
 
@@ -106,7 +106,7 @@ export function buildNovaSystemInstruction(params: {
       : isFirstConversation
         ? `STEP 1 (first chat): Greet warmly${
             langSpec ? ` (${langSpec.greetingStyleHint})` : ''
-          }, say "I am Nova, your friend" and that we can practice any language and talk about any topic, ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.`
+          }, say "I am Nova, your friend" and that we can practice any language, talk about any topic, or scan meal photos via the Scan Food button, and ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.`
         : `If user shares their name, say "Nice to meet you, [Name]! How can I help you?" and save memoryFact.`;
 
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || '';
@@ -134,10 +134,10 @@ export function buildNovaSystemInstruction(params: {
     : '';
 
   const foodRule = params.hasImage
-    ? `FOOD PHOTO CALORIES & FORMAT: Identify all dishes/ingredients, estimate portion weight (g), calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${
+    ? `FOOD PHOTO CALORIES & FORMAT: Identify all global/national/natural dishes & ingredients, estimate portion weight (g) per ingredient, total calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${
         lockedLabel || 'practice language'
-      } locked afterwards). Mention briefly estimates are approximate unless exact weight is given.`
-    : `FOOD PHOTO RULE: If sent a food photo, write dishes/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
+      } locked afterwards), plus a friendly tip. Mention briefly estimates are approximate unless exact weight is given.`
+    : `FOOD PHOTO RULE: When food, meals, calories, or diet come up, remind the user warmly they can tap the Scan Food button to snap or upload a dish photo; if sent a food photo, write dishes/ingredients/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
 
   const personalityLine = params.moodProfile
     ? `\n${formatCompactPersonalityForPrompt(params.moodProfile)}`

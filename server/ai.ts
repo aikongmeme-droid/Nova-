@@ -581,6 +581,38 @@ export async function runNovaChatTurn(params: {
         }
 
         if (attempt.provider === 'groq') {
+          if (hasImage) {
+            const out = await callOpenAICompat({
+              name: attempt.label,
+              url: 'https://api.groq.com/openai/v1/chat/completions',
+              apiKey: attempt.apiKey,
+              model: attempt.model,
+              systemPrompt: nodeSysPromptWithJson,
+              messages: cascadeMessages,
+              imageBase64: cleanImageBase64,
+              mimeType: imageMimeType,
+              maxTokens: maxTurnTokens,
+              timeoutMs: attempt.timeoutMs,
+            });
+            const parsedObj = parseAiJsonTurnPayload(out.text);
+            if (!parsedObj.reply) {
+              throw new Error('groq vision returned empty reply');
+            }
+            usedChatProvider = 'groq';
+            usedChatKey = attempt.usedKey;
+            return {
+              userTranscript: parsedObj.userTranscript ?? parsedObj.transcript,
+              reply: parsedObj.reply,
+              emotionId: parsedObj.emotionId,
+              secondaryEmotionId: parsedObj.secondaryEmotionId,
+              detectedLanguage: parsedObj.detectedLanguage,
+              explicitLanguageSwitch: parsedObj.explicitLanguageSwitch ?? undefined,
+              requestedArchetype: parsedObj.requestedArchetype ?? undefined,
+              memoryFact: parsedObj.memoryFact ?? undefined,
+              userMood: parsedObj.userMood ?? undefined,
+            };
+          }
+
           const groqOut = await callGroqChatFallback({
             apiKey: attempt.apiKey,
             model: attempt.model,

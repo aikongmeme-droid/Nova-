@@ -8,12 +8,31 @@ export interface TelegramWebAppUser {
   language_code?: string;
 }
 
+export interface TelegramCloudStorageBridge {
+  setItem: (
+    key: string,
+    value: string,
+    callback?: (error: string | null, success?: boolean) => void
+  ) => void;
+  getItem: (
+    key: string,
+    callback: (error: string | null, value?: string) => void
+  ) => void;
+  removeItem?: (
+    key: string,
+    callback?: (error: string | null, success?: boolean) => void
+  ) => void;
+}
+
 export interface TelegramWebAppBridge {
   initData?: string;
   platform?: string;
+  version?: string;
+  isVersionAtLeast?: (version: string) => boolean;
   initDataUnsafe?: {
     user?: TelegramWebAppUser;
   };
+  CloudStorage?: TelegramCloudStorageBridge;
   ready?: () => void;
   expand?: () => void;
   openInvoice?: (url: string, callback?: (status: string) => void) => void;
