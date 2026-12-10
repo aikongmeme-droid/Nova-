@@ -34,6 +34,7 @@ export interface Env {
   GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
+  GROQ_VISION_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
   MISTRAL_API_KEY?: string;
   MISTRAL_MODEL?: string;

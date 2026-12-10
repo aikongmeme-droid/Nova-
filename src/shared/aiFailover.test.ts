@@ -18,10 +18,14 @@ import {
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildGeminiLiveWebSocketUrls,
+  clearAiCooldownsForTests,
   extractProviderReplyText,
+  filterActiveAiAttempts,
   formatFriendlyAiError,
+  getAttemptCooldownRemainingMs,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
+  markAiAttemptCooldown,
   parseAiJsonTurnPayload,
   restoreFailedTurnSeconds,
   sanitizeAssistantReplyText,
@@ -29,44 +33,42 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 single-key Groq models second', () => {
+test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 single-key Groq models second', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
   });
 
-  assert.equal(HISTORY_CONTEXT_LIMIT, 8);
-  assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
-  assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 220);
+  assert.equal(HISTORY_CONTEXT_LIMIT, 6);
+  assert.equal(AI_MAX_OUTPUT_TOKENS, 180);
+  assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 200);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/qwen/qwen3.8-27b');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
     'gemma-3-27b-it',
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
     'llama-3.1-8b-instant',
-    'openai/gpt-oss-20b',
     'llama-3.3-70b-versatile',
-    'openai/gpt-oss-120b',
-    'qwen/qwen3.8-27b',
+    'openai/gpt-oss-20b',
+    'qwen/qwen3-32b',
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 4200);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 3600);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 4000);
-  assert.equal(attempts.length, 10);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3500);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 3000);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3200);
+  assert.equal(attempts.length, 8);
 
-  // First 5 attempts: single-key Gemini free-tier cascade
+  // First 4 attempts: single-key Gemini free-tier cascade
   assert.equal(attempts[0].provider, 'gemini');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 4200);
+  assert.equal(attempts[0].timeoutMs, 3500);
 
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].usedKey, 'key1');
@@ -79,35 +81,27 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
 
   assert.equal(attempts[3].provider, 'gemini');
   assert.equal(attempts[3].label, 'gemini_quaternary');
-  assert.equal(attempts[3].model, 'gemini-3.8-flash');
+  assert.equal(attempts[3].model, 'gemma-3-27b-it');
 
-  assert.equal(attempts[4].provider, 'gemini');
-  assert.equal(attempts[4].label, 'gemini_fallback');
-  assert.equal(attempts[4].model, 'gemma-3-27b-it');
+  // Next 4 attempts: single-key Groq free-tier cascade
+  assert.equal(attempts[4].provider, 'groq');
+  assert.equal(attempts[4].usedKey, 'key2');
+  assert.equal(attempts[4].apiKey, 'single-groq-key');
+  assert.equal(attempts[4].label, 'groq_primary');
+  assert.equal(attempts[4].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[4].timeoutMs, 3000);
 
-  // Next 5 attempts: single-key Groq free-tier cascade
   assert.equal(attempts[5].provider, 'groq');
-  assert.equal(attempts[5].usedKey, 'key2');
-  assert.equal(attempts[5].apiKey, 'single-groq-key');
-  assert.equal(attempts[5].label, 'groq_primary');
-  assert.equal(attempts[5].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[5].timeoutMs, 3600);
+  assert.equal(attempts[5].label, 'groq_secondary');
+  assert.equal(attempts[5].model, 'llama-3.3-70b-versatile');
 
   assert.equal(attempts[6].provider, 'groq');
-  assert.equal(attempts[6].label, 'groq_secondary');
+  assert.equal(attempts[6].label, 'groq_tertiary');
   assert.equal(attempts[6].model, 'openai/gpt-oss-20b');
 
   assert.equal(attempts[7].provider, 'groq');
-  assert.equal(attempts[7].label, 'groq_tertiary');
-  assert.equal(attempts[7].model, 'llama-3.3-70b-versatile');
-
-  assert.equal(attempts[8].provider, 'groq');
-  assert.equal(attempts[8].label, 'groq_quaternary');
-  assert.equal(attempts[8].model, 'openai/gpt-oss-120b');
-
-  assert.equal(attempts[9].provider, 'groq');
-  assert.equal(attempts[9].label, 'groq_fallback');
-  assert.equal(attempts[9].model, 'qwen/qwen3.8-27b');
+  assert.equal(attempts[7].label, 'groq_quaternary');
+  assert.equal(attempts[7].model, 'qwen/qwen3-32b');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -115,25 +109,25 @@ test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_K
     GROQ_API_KEY: 'only-groq-key',
   });
 
-  assert.equal(attempts.length, 5);
+  assert.equal(attempts.length, 4);
   assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'only-groq-key');
   assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[4].model, 'qwen/qwen3.8-27b');
+  assert.equal(attempts[3].model, 'qwen/qwen3-32b');
 });
 
-test('buildAiChatAttempts adds all 5 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
+test('buildAiChatAttempts adds all 4 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'only-primary-key',
   });
 
-  assert.equal(attempts.length, 5);
+  assert.equal(attempts.length, 4);
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[4].label, 'gemini_fallback');
-  assert.equal(attempts[4].apiKey, 'only-primary-key');
-  assert.equal(attempts[4].model, 'gemma-3-27b-it');
+  assert.equal(attempts[3].label, 'gemini_quaternary');
+  assert.equal(attempts[3].apiKey, 'only-primary-key');
+  assert.equal(attempts[3].model, 'gemma-3-27b-it');
 });
 
 test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {
@@ -163,7 +157,7 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
-test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 8, and supports omitHistoryBlock', () => {
+test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
   const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${String(idx + 1).padStart(2, '0')}`,
@@ -189,8 +183,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('1–3 short spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
-  assert.ok(!voicePrompt.includes('MSG_02'));
-  assert.ok(voicePrompt.includes('MSG_03'));
+  assert.ok(!voicePrompt.includes('MSG_04'));
+  assert.ok(voicePrompt.includes('MSG_05'));
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
   assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
@@ -358,6 +352,12 @@ test('extractProviderReplyText & sanitizeAssistantReplyText normalize multi-prov
     'OpenAI array reply'
   );
   assert.equal(
+    extractProviderReplyText({
+      content: [{ type: 'text', text: 'Top-level content array reply' }],
+    }),
+    'Top-level content array reply'
+  );
+  assert.equal(
     sanitizeAssistantReplyText('<think>hidden</think>\n### Header\n* **Bold** `code` text'),
     'Header\nBold code text'
   );
@@ -413,4 +413,62 @@ test('shouldSkipRemainingProviderAttempts fast-skips bad keys and exhausted quot
     }),
     true
   );
+});
+
+test('60s provider/model cooldown registry protects free-tier quota across sequential turns', () => {
+  clearAiCooldownsForTests();
+  try {
+    const t0 = 1_000_000;
+    const attempts = buildAiChatAttempts({
+      GEMINI_API_KEY: 'gem-key',
+      GROQ_API_KEY: 'groq-key',
+      MISTRAL_API_KEY: 'mis-key',
+    });
+
+    // 429 on gemini-2.5-flash-lite cools down ONLY that model
+    markAiAttemptCooldown({
+      provider: 'gemini',
+      model: 'gemini-2.5-flash-lite',
+      apiKey: 'gem-key',
+      error: Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 }),
+      nowMs: t0,
+    });
+    const afterModel429 = filterActiveAiAttempts(attempts, t0 + 5000);
+    assert.equal(afterModel429[0].model, 'gemini-2.5-flash');
+    assert.equal(
+      afterModel429.some((a) => a.model === 'gemini-2.5-flash-lite'),
+      false
+    );
+
+    // 401 on groq cools down ALL groq models for that key
+    markAiAttemptCooldown({
+      provider: 'groq',
+      model: 'llama-3.1-8b-instant',
+      apiKey: 'groq-key',
+      error: Object.assign(new Error('401 invalid_api_key'), { status: 401 }),
+      nowMs: t0,
+    });
+    const afterGroq401 = filterActiveAiAttempts(attempts, t0 + 1000);
+    assert.equal(
+      afterGroq401.some((a) => a.provider === 'groq'),
+      false
+    );
+    assert.equal(
+      afterGroq401.some((a) => a.provider === 'mistral'),
+      true
+    );
+
+    // After 60 seconds, cooldowns expire cleanly
+    assert.equal(
+      getAttemptCooldownRemainingMs(
+        { provider: 'groq', model: 'llama-3.3-70b-versatile', apiKey: 'groq-key' },
+        t0 + 61_000
+      ),
+      0
+    );
+    const recovered = filterActiveAiAttempts(attempts, t0 + 61_000);
+    assert.equal(recovered.length, attempts.length);
+  } finally {
+    clearAiCooldownsForTests();
+  }
 });

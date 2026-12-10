@@ -69,10 +69,12 @@ import {
   buildAiVisionAttempts,
   extractProviderReplyText,
   fetchWithTimeout,
+  filterActiveAiAttempts,
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   isRetryableAiStatus,
+  markAiAttemptCooldown,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
   shouldSkipRemainingProviderAttempts,
@@ -150,6 +152,7 @@ export interface EdgeApiEnv {
   GEMINI_PRIMARY_TIMEOUT_MS?: string | number;
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
+  GROQ_VISION_MODEL?: string;
   GROQ_WHISPER_MODEL?: string;
   MISTRAL_API_KEY?: string;
   MISTRAL_MODEL?: string;
@@ -2060,9 +2063,11 @@ async function callGeminiTtsEdge(params: {
   styleDirective: string;
   voiceName?: 'Kore' | 'Zephyr' | 'Aoede' | 'Leda';
 }): Promise<string> {
-  const attempts = buildAiTtsAttempts(params.env, {
-    defaultPrimaryModel: DEFAULT_TTS_MODEL,
-  });
+  const attempts = filterActiveAiAttempts(
+    buildAiTtsAttempts(params.env, {
+      defaultPrimaryModel: DEFAULT_TTS_MODEL,
+    })
+  );
   if (attempts.length === 0) return '';
 
   const langSpec = getLanguageSpec(params.language);
@@ -2120,11 +2125,23 @@ async function callGeminiTtsEdge(params: {
         break;
       }
 
+      markAiAttemptCooldown({
+        provider: attempt.provider,
+        model: attempt.model,
+        apiKey: attempt.apiKey,
+        error: { status: attemptRes.status },
+      });
       const hasMore = i < attempts.length - 1;
       if (!hasMore || (!isRetryableAiStatus(attemptRes.status) && attemptRes.status !== 404)) {
         return '';
       }
     } catch (err) {
+      markAiAttemptCooldown({
+        provider: attempt.provider,
+        model: attempt.model,
+        apiKey: attempt.apiKey,
+        error: err,
+      });
       const hasMore = i < attempts.length - 1;
       if (!hasMore) {
         return '';
@@ -2205,9 +2222,9 @@ async function callSingleGeminiChatEdge(params: {
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
           maxOutputTokens,
-          ...(params.model.startsWith('gemini-3.1-')
+          ...(params.model.startsWith('gemini-3.5-')
             ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
-            : params.model.startsWith('gemini-4-') || params.model.startsWith('gemini-3.')
+            : params.model.startsWith('gemini-4-')
               ? { thinkingConfig: { thinkingLevel: 'LOW' } }
               : params.model.startsWith('gemini-2.5-')
                 ? { thinkingConfig: { thinkingBudget: 0 } }
@@ -2402,16 +2419,17 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     });
   }
 
-  const attempts = hasImage
+  const rawAttempts = hasImage
     ? buildAiVisionAttempts(params.env)
     : buildAiChatAttempts(params.env);
-  if (attempts.length === 0) {
+  if (rawAttempts.length === 0) {
     throw new Error(
       hasImage
         ? 'No vision AI providers are configured on the server.'
         : 'AI keys are not configured on the server.'
     );
   }
+  const attempts = filterActiveAiAttempts(rawAttempts);
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
   let groqPreLang: string | null = null;
@@ -2636,6 +2654,12 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       };
     } catch (err) {
       lastError = err;
+      markAiAttemptCooldown({
+        provider: attempt.provider,
+        model: attempt.model,
+        apiKey: 'apiKey' in attempt ? attempt.apiKey : undefined,
+        error: err,
+      });
       const errStatus =
         err && typeof err === 'object' && 'status' in err
           ? (err as { status?: unknown }).status

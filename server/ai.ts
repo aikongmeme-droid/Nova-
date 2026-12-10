@@ -62,6 +62,7 @@ import {
 import {
   AI_MAX_OUTPUT_TOKENS,
   CLOUDFLARE_AI_MAX_TOKENS,
+  DEFAULT_GEMINI_CHAT_MODEL,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
@@ -70,8 +71,10 @@ import {
   buildAiTtsAttempts,
   buildAiVisionAttempts,
   extractProviderReplyText,
+  filterActiveAiAttempts,
   formatFriendlyAiError,
   isRetryableAiFailure,
+  markAiAttemptCooldown,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
   shouldSkipRemainingProviderAttempts,
@@ -156,11 +159,20 @@ async function withTimeout<T>(
 }
 
 async function executeOrderedAttempts<T>(
-  attempts: Array<{ label: string; provider?: string; model?: string; run: () => Promise<T> }>
+  rawAttempts: Array<{
+    label: string;
+    provider?: string;
+    model?: string;
+    apiKey?: string;
+    run: () => Promise<T>;
+  }>
 ): Promise<T> {
-  if (attempts.length === 0) {
+  if (rawAttempts.length === 0) {
     throw new Error('AI service is not configured on the server.');
   }
+  const attempts = filterActiveAiAttempts(
+    rawAttempts.map((a) => ({ ...a, provider: a.provider || 'unknown' }))
+  );
   let lastError: unknown;
   let currentProviderName: string | null = null;
   let sameProvider429Count = 0;
@@ -177,6 +189,14 @@ async function executeOrderedAttempts<T>(
       return await attempt.run();
     } catch (err) {
       lastError = err;
+      if (attempt.provider && attempt.provider !== 'unknown') {
+        markAiAttemptCooldown({
+          provider: attempt.provider,
+          model: attempt.model,
+          apiKey: attempt.apiKey,
+          error: err,
+        });
+      }
       const errStatus =
         err && typeof err === 'object' && 'status' in err
           ? (err as { status?: unknown }).status
@@ -512,13 +532,13 @@ export async function runNovaChatTurn(params: {
       label: attempt.label,
       provider: attempt.provider,
       model: attempt.model,
+      apiKey: 'apiKey' in attempt ? attempt.apiKey : undefined,
       run: async () => {
         if (attempt.provider === 'gemini') {
           const client = getAiClient(attempt.apiKey);
           const isGemma = attempt.model.toLowerCase().startsWith('gemma-');
-          const isGemini31 = attempt.model.startsWith('gemini-3.1-');
-          const needsThinking =
-            attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.');
+          const isGemini35 = attempt.model.startsWith('gemini-3.5-');
+          const isGemini4 = attempt.model.startsWith('gemini-4-');
           const isGemini25 = attempt.model.startsWith('gemini-2.5-');
           const response = await withTimeout(
             (abortSignal) =>
@@ -547,9 +567,9 @@ export async function runNovaChatTurn(params: {
                         ...chatConfig,
                         abortSignal,
                         maxOutputTokens: maxTurnTokens,
-                        ...(isGemini31
+                        ...(isGemini35
                           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                          : needsThinking
+                          : isGemini4
                             ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                             : isGemini25
                               ? { thinkingConfig: { thinkingBudget: 0 } }
@@ -1044,12 +1064,12 @@ async function detectLanguageWithAi(sampleText: string): Promise<string | null> 
   try {
     const res = await withTimeout(
       getAiClient().models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: DEFAULT_GEMINI_CHAT_MODEL,
         contents: `Identify the exact BCP-47 language tag (for example: en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES, fr-FR, de-DE, zh-CN, ja-JP, ko-KR, fi-FI, cs-CZ, id-ID) of this message. Return only JSON.\n\nMessage: ${JSON.stringify(
           sampleText.slice(0, 320)
         )}`,
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1196,10 +1216,10 @@ async function extractMemoryInBackground(userId: string, userText: string, assis
 
     const ai = getAiClient();
     const resp = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
+      model: DEFAULT_GEMINI_CHAT_MODEL,
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.\n\nUser: ${userText}\nNOVA: ${assistantText}`,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

@@ -2,7 +2,6 @@ export const GEMINI_CHAT_MODELS = [
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
   'gemma-3-27b-it',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
@@ -13,22 +12,21 @@ export const GEMINI_LIVE_MODEL = 'models/gemini-4-live';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
   'llama-3.1-8b-instant',
-  'openai/gpt-oss-20b',
   'llama-3.3-70b-versatile',
-  'openai/gpt-oss-120b',
-  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
 ] as const;
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 3600;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 4200;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 3800;
+export const GROQ_FAST_TIMEOUT_MS = 3000;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 3500;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 3000;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
-export const HISTORY_CONTEXT_LIMIT = 8;
-export const AI_MAX_OUTPUT_TOKENS = 160;
-export const CLOUDFLARE_AI_MAX_TOKENS = 220;
+export const HISTORY_CONTEXT_LIMIT = 6;
+export const AI_MAX_OUTPUT_TOKENS = 180;
+export const CLOUDFLARE_AI_MAX_TOKENS = 200;
 export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
 export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
@@ -36,8 +34,9 @@ export const DEFAULT_GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instr
 export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen3.8-27b';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
-export const CASCADE_PROVIDER_TIMEOUT_MS = 4000;
+export const CASCADE_PROVIDER_TIMEOUT_MS = 3200;
 export const CASCADE_VISION_TIMEOUT_MS = 8500;
+export const PROVIDER_COOLDOWN_MS = 60_000;
 
 export interface CloudflareAiBinding {
   run: (
@@ -291,15 +290,149 @@ export function shouldSkipRemainingProviderAttempts(params: {
     }
   }
 
+  // On Gemini, 3+ 429s on Flash models skips remaining Flash models, while preserving Gemma's separate quota pool
+  if (params.provider === 'gemini' && (status === 429 || /\b429\b/.test(msg))) {
+    const nextIsGemma = Boolean(params.nextModel?.startsWith('gemma-'));
+    if (
+      msg.includes('daily') ||
+      msg.includes('billing') ||
+      (params.sameProvider429Count >= 3 && !nextIsGemma)
+    ) {
+      return true;
+    }
+  }
+
   return false;
+}
+
+const providerCooldownUntil = new Map<string, number>();
+
+function hashKeyFingerprint(apiKey?: string): string {
+  const clean = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!clean) return 'nokey';
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i += 1) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function buildCooldownEntries(params: {
+  provider: string;
+  model?: string;
+  apiKey?: string;
+}): { modelKey: string; providerKey: string } {
+  const fp = hashKeyFingerprint(params.apiKey);
+  const cleanModel = (params.model || '').trim() || '*';
+  return {
+    modelKey: `${params.provider}:${cleanModel}:${fp}`,
+    providerKey: `${params.provider}:*:${fp}`,
+  };
+}
+
+export function clearAiCooldownsForTests(): void {
+  providerCooldownUntil.clear();
+}
+
+export function markAiAttemptCooldown(params: {
+  provider: string;
+  model?: string;
+  apiKey?: string;
+  error: unknown;
+  cooldownMs?: number;
+  nowMs?: number;
+}): void {
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlMs = Math.max(1000, params.cooldownMs ?? PROVIDER_COOLDOWN_MS);
+  const errObj =
+    params.error && typeof params.error === 'object'
+      ? (params.error as { status?: unknown; code?: unknown; message?: unknown })
+      : null;
+  const status =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.code === 'number'
+        ? errObj.code
+        : null;
+  const msg = (
+    params.error instanceof Error ? params.error.message : String(params.error || '')
+  ).toLowerCase();
+
+  const isAuthOrBillingHardStop =
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    /\b(401|402|403)\b/.test(msg) ||
+    msg.includes('invalid_api_key') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('insufficient_quota') ||
+    msg.includes('billing') ||
+    msg.includes('tokens per day') ||
+    msg.includes('requests per day');
+
+  const isCoolable =
+    isAuthOrBillingHardStop ||
+    status === 404 ||
+    status === 429 ||
+    isRetryableAiFailure(params.error) ||
+    msg.includes('empty');
+
+  if (!isCoolable) return;
+
+  const { modelKey, providerKey } = buildCooldownEntries(params);
+  const until = nowMs + ttlMs;
+  if (isAuthOrBillingHardStop) {
+    providerCooldownUntil.set(providerKey, until);
+  }
+  providerCooldownUntil.set(modelKey, until);
+}
+
+export function getAttemptCooldownRemainingMs(
+  attempt: { provider: string; model?: string; apiKey?: string },
+  nowMs = Date.now()
+): number {
+  const { modelKey, providerKey } = buildCooldownEntries(attempt);
+  const pUntil = providerCooldownUntil.get(providerKey) ?? 0;
+  const mUntil = providerCooldownUntil.get(modelKey) ?? 0;
+  const maxUntil = Math.max(pUntil, mUntil);
+  if (maxUntil <= nowMs) {
+    if (pUntil > 0 && pUntil <= nowMs) providerCooldownUntil.delete(providerKey);
+    if (mUntil > 0 && mUntil <= nowMs) providerCooldownUntil.delete(modelKey);
+    return 0;
+  }
+  return maxUntil - nowMs;
+}
+
+export function filterActiveAiAttempts<
+  T extends { provider: string; model?: string; apiKey?: string },
+>(attempts: readonly T[], nowMs = Date.now()): T[] {
+  if (attempts.length <= 1) {
+    return [...attempts];
+  }
+  const active: T[] = [];
+  for (const attempt of attempts) {
+    if (getAttemptCooldownRemainingMs(attempt, nowMs) === 0) {
+      active.push(attempt);
+    }
+  }
+  if (active.length > 0) {
+    return active;
+  }
+  // If every single configured provider hit cooldown within 60s, fall back to full list
+  // ordered by shortest remaining cooldown so recovery is immediate without deadlocking.
+  return [...attempts].sort(
+    (a, b) => getAttemptCooldownRemainingMs(a, nowMs) - getAttemptCooldownRemainingMs(b, nowMs)
+  );
 }
 
 /**
  * Builds the strict sequential single-key failover chain (never parallel, no multi-account key pools):
  * 1. Gemini cascade FIRST using strictly ONE `GEMINI_API_KEY`:
- *    `gemini-2.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemma-3-27b-it`
+ *    `gemini-2.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> `gemma-3-27b-it`
  * 2. Groq cascade SECOND using strictly ONE `GROQ_API_KEY`:
- *    `llama-3.1-8b-instant` -> `openai/gpt-oss-20b` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-120b` -> `qwen/qwen3.8-27b`
+ *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `qwen/qwen3-32b`
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -432,7 +565,7 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
 
 /**
  * Builds the 4-level Vision failover chain for food photo calorie & ingredient analysis:
- * 1. Gemini multimodal (`gemini-3.8-flash` -> `gemini-3.5-flash-lite` -> `gemma-4-31b-it` -> `gemini-2.5-flash` -> `gemini-2.5-flash-lite`)
+ * 1. Gemini multimodal (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-3.5-flash-lite` -> `gemma-3-27b-it`)
  * 2. Groq Vision (`meta-llama/llama-4-scout-17b-16e-instruct`)
  * 3. Mistral Vision (`pixtral-12b-latest`)
  * 4. OpenRouter Vision (`openrouter/free`)
@@ -451,11 +584,10 @@ export function buildAiVisionAttempts(
       ...(explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith('gemma-')
         ? [explicitGeminiModel]
         : []),
-      'gemini-3.8-flash',
-      'gemini-3.5-flash-lite',
-      'gemma-4-31b-it',
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemma-3-27b-it',
     ];
     const seen = new Set<string>();
     const labels: Array<GeminiAttemptTarget['label']> = [
@@ -955,6 +1087,10 @@ export function extractProviderReplyText(payload: unknown): string {
   }
   if (typeof obj.content === 'string') {
     return stripReasoningTags(obj.content);
+  }
+  const topContentArr = collectArrayText(obj.content);
+  if (topContentArr) {
+    return stripReasoningTags(topContentArr);
   }
 
   return '';

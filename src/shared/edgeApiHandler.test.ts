@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { clearAiCooldownsForTests } from './aiFailover';
 import {
   handleEdgeApiRequest,
   type EdgeApiEnv,
   type EdgeKvNamespace,
 } from './edgeApiHandler';
+
+test.beforeEach(() => {
+  clearAiCooldownsForTests();
+});
 
 function createMemoryKv(): EdgeKvNamespace {
   const map = new Map<string, string>();
@@ -120,7 +125,7 @@ test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY
   assert.equal(fallbackData.fallbackRequired, true);
 });
 
-test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
+test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
   const env: EdgeApiEnv = {
     NOVA_KV: createMemoryKv(),
     SESSION_SECRET: 'test-secret-123',
@@ -138,7 +143,7 @@ test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging
       messages?: Array<{ role: string; content: string }>;
     };
     calledModels.push(parsed.model || '');
-    if (calledModels.length <= 4) {
+    if (calledModels.length <= 3) {
       return new Response('rate limit / overloaded', {
         status: calledModels.length === 1 ? 429 : 503,
       });
@@ -191,13 +196,13 @@ test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging
     assert.equal(data.reply, 'Привет! Я на связи.');
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
-      'openai/gpt-oss-20b',
       'llama-3.3-70b-versatile',
-      'openai/gpt-oss-120b',
-      'qwen/qwen3.8-27b',
+      'openai/gpt-oss-20b',
+      'qwen/qwen3-32b',
     ]);
     assert.ok(seenMessagesCount <= 10);
 
+    clearAiCooldownsForTests();
     calledModels.length = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const parsed = JSON.parse(String(init?.body || '{}')) as { model?: string };
@@ -232,10 +237,9 @@ test('POST /api/chat runs 5 Groq models sequentially on 429/503 without charging
     assert.equal(failData.balance?.totalSecondsRemaining, 900);
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
-      'openai/gpt-oss-20b',
       'llama-3.3-70b-versatile',
-      'openai/gpt-oss-120b',
-      'qwen/qwen3.8-27b',
+      'openai/gpt-oss-20b',
+      'qwen/qwen3-32b',
     ]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -321,7 +325,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     assert.equal(json.ok, true);
     assert.equal(json.persistenceDeferred, true);
     assert.equal(putCount, 0);
-    assert.equal(callNum, 5);
+    assert.equal(callNum, 4);
     assert.ok(json.history.some((m) => m.content === 'Hey! Good to hear from you.'));
     const capturedPayload = gemmaPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
@@ -331,7 +335,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, undefined);
     assert.equal(genCfg.thinkingConfig, undefined);
-    assert.equal(genCfg.maxOutputTokens, 160);
+    assert.equal(genCfg.maxOutputTokens, 180);
   } finally {
     globalThis.fetch = originalFetch;
   }

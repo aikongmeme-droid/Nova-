@@ -19,6 +19,8 @@ import {
   PRIMARY_GEMINI_TIMEOUT_MS,
   extractProviderReplyText,
   fetchWithTimeout,
+  filterActiveAiAttempts,
+  markAiAttemptCooldown,
   sanitizeAssistantReplyText,
   stripReasoningTags,
 } from './aiFailover';
@@ -70,7 +72,7 @@ export async function callGeminiCascade(params: {
   const model =
     params.model ||
     (typeof params.env.GEMINI_MODEL === 'string' && params.env.GEMINI_MODEL.trim()) ||
-    (params.imageBase64 ? 'gemini-3.8-flash' : GEMINI_CHAT_MODELS[0]);
+    (params.imageBase64 ? 'gemini-2.5-flash' : GEMINI_CHAT_MODELS[0]);
   const mimeType = params.mimeType || 'image/jpeg';
   const maxOutputTokens =
     params.maxOutputTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
@@ -104,7 +106,7 @@ export async function callGeminiCascade(params: {
 
   const isGemma = model.toLowerCase().startsWith('gemma-');
   const isGemini25 = model.startsWith('gemini-2.5-');
-  const isGemini31 = model.startsWith('gemini-3.1-');
+  const isGemini35 = model.startsWith('gemini-3.5-');
   const bodyPayload = isGemma
     ? {
         contents: [
@@ -127,7 +129,7 @@ export async function callGeminiCascade(params: {
           maxOutputTokens,
           ...(isGemini25
             ? { thinkingConfig: { thinkingBudget: 0 } }
-            : isGemini31
+            : isGemini35
               ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
               : {}),
         },
@@ -383,128 +385,240 @@ export async function askNovaCascade(
   const maxTokens =
     options?.maxTokens ?? (imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
 
-  const pipeline: Array<() => Promise<CascadeCallResult>> = imageBase64
+  const visionGeminiModel =
+    (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || 'gemini-2.5-flash';
+  const textGeminiModel =
+    (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
+  const groqTextModel = env.GROQ_MODEL || GROQ_CHAT_MODELS[0];
+  const groqVisionModel = env.GROQ_VISION_MODEL || DEFAULT_GROQ_VISION_MODEL;
+  const mistralTextModel = env.MISTRAL_MODEL || DEFAULT_MISTRAL_CHAT_MODEL;
+  const mistralVisionModel = env.MISTRAL_VISION_MODEL || DEFAULT_MISTRAL_VISION_MODEL;
+  const cfModel = env.CLOUDFLARE_AI_MODEL || DEFAULT_CLOUDFLARE_AI_MODEL;
+  const openRouterModel = env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL;
+  const cohereModel = env.COHERE_MODEL || DEFAULT_COHERE_MODEL;
+
+  const rawPipeline: Array<{
+    provider: string;
+    model: string;
+    apiKey?: string;
+    run: () => Promise<CascadeCallResult>;
+  }> = imageBase64
     ? [
-        () =>
-          callGeminiCascade({
-            env,
-            systemPrompt,
-            messages: boundedMessages,
-            imageBase64,
-            mimeType,
-            model:
-              (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) ||
-              'gemini-3.8-flash',
-            maxOutputTokens: maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'groq-vision',
-            url: 'https://api.groq.com/openai/v1/chat/completions',
-            apiKey: env.GROQ_API_KEY,
-            model: env.GROQ_VISION_MODEL || DEFAULT_GROQ_VISION_MODEL,
-            systemPrompt,
-            messages: boundedMessages,
-            imageBase64,
-            mimeType,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'mistral-vision',
-            url: 'https://api.mistral.ai/v1/chat/completions',
-            apiKey: env.MISTRAL_API_KEY,
-            model: env.MISTRAL_VISION_MODEL || DEFAULT_MISTRAL_VISION_MODEL,
-            systemPrompt,
-            messages: boundedMessages,
-            imageBase64,
-            mimeType,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'openrouter-vision',
-            url: 'https://openrouter.ai/api/v1/chat/completions',
-            apiKey: env.OPENROUTER_API_KEY,
-            model: env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL,
-            systemPrompt,
-            messages: boundedMessages,
-            imageBase64,
-            mimeType,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-          }),
+        ...(env.GEMINI_API_KEY?.trim()
+          ? [
+              {
+                provider: 'gemini',
+                model: visionGeminiModel,
+                apiKey: env.GEMINI_API_KEY,
+                run: () =>
+                  callGeminiCascade({
+                    env,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    imageBase64,
+                    mimeType,
+                    model: visionGeminiModel,
+                    maxOutputTokens: maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.GROQ_API_KEY?.trim()
+          ? [
+              {
+                provider: 'groq',
+                model: groqVisionModel,
+                apiKey: env.GROQ_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'groq-vision',
+                    url: 'https://api.groq.com/openai/v1/chat/completions',
+                    apiKey: env.GROQ_API_KEY,
+                    model: groqVisionModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    imageBase64,
+                    mimeType,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.MISTRAL_API_KEY?.trim()
+          ? [
+              {
+                provider: 'mistral',
+                model: mistralVisionModel,
+                apiKey: env.MISTRAL_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'mistral-vision',
+                    url: 'https://api.mistral.ai/v1/chat/completions',
+                    apiKey: env.MISTRAL_API_KEY,
+                    model: mistralVisionModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    imageBase64,
+                    mimeType,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.OPENROUTER_API_KEY?.trim()
+          ? [
+              {
+                provider: 'openrouter',
+                model: openRouterModel,
+                apiKey: env.OPENROUTER_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'openrouter-vision',
+                    url: 'https://openrouter.ai/api/v1/chat/completions',
+                    apiKey: env.OPENROUTER_API_KEY,
+                    model: openRouterModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    imageBase64,
+                    mimeType,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
       ]
     : [
-        () =>
-          callGeminiCascade({
-            env,
-            systemPrompt,
-            messages: boundedMessages,
-            maxOutputTokens: maxTokens,
-            timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'groq',
-            url: 'https://api.groq.com/openai/v1/chat/completions',
-            apiKey: env.GROQ_API_KEY,
-            model: env.GROQ_MODEL || GROQ_CHAT_MODELS[0],
-            systemPrompt,
-            messages: boundedMessages,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? GROQ_FAST_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'mistral',
-            url: 'https://api.mistral.ai/v1/chat/completions',
-            apiKey: env.MISTRAL_API_KEY,
-            model: env.MISTRAL_MODEL || DEFAULT_MISTRAL_CHAT_MODEL,
-            systemPrompt,
-            messages: boundedMessages,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-          }),
-        () =>
-          callCloudflareAI({
-            ai: env.AI,
-            systemPrompt,
-            messages: boundedMessages,
-            model: env.CLOUDFLARE_AI_MODEL || DEFAULT_CLOUDFLARE_AI_MODEL,
-            maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
-            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-          }),
-        () =>
-          callOpenAICompat({
-            name: 'openrouter',
-            url: 'https://openrouter.ai/api/v1/chat/completions',
-            apiKey: env.OPENROUTER_API_KEY,
-            model: env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL,
-            systemPrompt,
-            messages: boundedMessages,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-          }),
-        () =>
-          callCohereChat({
-            apiKey: env.COHERE_API_KEY,
-            systemPrompt,
-            messages: boundedMessages,
-            model: env.COHERE_MODEL || DEFAULT_COHERE_MODEL,
-            maxTokens,
-            timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-          }),
+        ...(env.GEMINI_API_KEY?.trim()
+          ? [
+              {
+                provider: 'gemini',
+                model: textGeminiModel,
+                apiKey: env.GEMINI_API_KEY,
+                run: () =>
+                  callGeminiCascade({
+                    env,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    model: textGeminiModel,
+                    maxOutputTokens: maxTokens,
+                    timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.GROQ_API_KEY?.trim()
+          ? [
+              {
+                provider: 'groq',
+                model: groqTextModel,
+                apiKey: env.GROQ_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'groq',
+                    url: 'https://api.groq.com/openai/v1/chat/completions',
+                    apiKey: env.GROQ_API_KEY,
+                    model: groqTextModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? GROQ_FAST_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.MISTRAL_API_KEY?.trim()
+          ? [
+              {
+                provider: 'mistral',
+                model: mistralTextModel,
+                apiKey: env.MISTRAL_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'mistral',
+                    url: 'https://api.mistral.ai/v1/chat/completions',
+                    apiKey: env.MISTRAL_API_KEY,
+                    model: mistralTextModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.AI && typeof env.AI.run === 'function'
+          ? [
+              {
+                provider: 'cloudflare-ai',
+                model: cfModel,
+                run: () =>
+                  callCloudflareAI({
+                    ai: env.AI,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    model: cfModel,
+                    maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.OPENROUTER_API_KEY?.trim()
+          ? [
+              {
+                provider: 'openrouter',
+                model: openRouterModel,
+                apiKey: env.OPENROUTER_API_KEY,
+                run: () =>
+                  callOpenAICompat({
+                    name: 'openrouter',
+                    url: 'https://openrouter.ai/api/v1/chat/completions',
+                    apiKey: env.OPENROUTER_API_KEY,
+                    model: openRouterModel,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.COHERE_API_KEY?.trim()
+          ? [
+              {
+                provider: 'cohere',
+                model: cohereModel,
+                apiKey: env.COHERE_API_KEY,
+                run: () =>
+                  callCohereChat({
+                    apiKey: env.COHERE_API_KEY,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    model: cohereModel,
+                    maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
       ];
 
+  const pipeline = filterActiveAiAttempts(rawPipeline);
   const errors: string[] = [];
   for (const step of pipeline) {
     try {
-      return await step();
+      return await step.run();
     } catch (err) {
+      markAiAttemptCooldown({
+        provider: step.provider,
+        model: step.model,
+        apiKey: step.apiKey,
+        error: err,
+      });
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }

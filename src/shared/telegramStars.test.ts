@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { clearAiCooldownsForTests } from './aiFailover';
 import {
   buildPackInvoicePayload,
   buildSignedInvoicePayload,
@@ -9,6 +10,10 @@ import {
   verifyInvoicePayloadSignature,
 } from './telegramStars';
 import { handleEdgeApiRequest, type EdgeKvNamespace } from './edgeApiHandler';
+
+test.beforeEach(() => {
+  clearAiCooldownsForTests();
+});
 
 function signTestTelegramInitData(botToken: string, tgUserId: number): string {
   const userJson = JSON.stringify({ id: tgUserId, first_name: 'Tester' });
@@ -1266,10 +1271,10 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.ok(json.reply.includes("I'm doing great"));
     // Key #1 Gemini succeeded on first model, so reserve Groq MUST NOT be called
     assert.deepEqual(callSequence, ['gemini']);
-    // System prompt includes only last 8 messages (HIST_05..HIST_12), NOT HIST_01..HIST_04
+    // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
-    assert.ok(!geminiPayloadSerialized.includes('HIST_04'));
-    assert.ok(geminiPayloadSerialized.includes('HIST_05'));
+    assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
+    assert.ok(geminiPayloadSerialized.includes('HIST_07'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
     // Full conversation history (12 seeded + 2 new = 14) remains stored in NOVA_KV
     assert.equal(json.history.length, 14);
@@ -1546,7 +1551,6 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 5 G
       'key1:gemini:gemini-2.5-flash-lite',
       'key1:gemini:gemini-2.5-flash',
       'key1:gemini:gemini-3.5-flash-lite',
-      'key1:gemini:gemini-3.8-flash',
       'key1:gemini:gemma-3-27b-it',
       'key2:groq:llama-3.1-8b-instant',
     ]);

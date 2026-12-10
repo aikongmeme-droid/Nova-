@@ -402,3 +402,63 @@ test('sanitizeSpeechText strips <think> tags and markdown symbols cleanly', () =
     'Hello Nova! 1 item'
   );
 });
+
+test('SpeechSyncController setExternalSpeaking suppresses recognition echo during server audio fallback', () => {
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+  let recRef: { onresult: ((ev: unknown) => void) | null } | null = null;
+
+  class MockRec {
+    lang = 'en-US';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    start() {
+      recRef = this;
+    }
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockRec;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const transcripts: string[] = [];
+    controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: (t) => transcripts.push(t),
+    });
+
+    controller.setExternalSpeaking(true);
+    assert.equal(controller.isSpeaking(), true);
+    assert.equal(controller.getSessionState().isSpeaking, true);
+    assert.equal(controller.getSessionState().isListening, false);
+
+    // Delayed recognition echo during server <audio> playback must be ignored
+    (recRef as { onresult: ((ev: unknown) => void) | null } | null)?.onresult?.({
+      resultIndex: 0,
+      results: [Object.assign([{ transcript: 'Fallback audio echo' }], { isFinal: true })],
+    });
+    assert.deepEqual(transcripts, []);
+
+    controller.setExternalSpeaking(false);
+    controller.resumeRecognition('en-US');
+    assert.equal(controller.isSpeaking(), false);
+    assert.equal(controller.getSessionState().isListening, true);
+
+    (recRef as { onresult: ((ev: unknown) => void) | null } | null)?.onresult?.({
+      resultIndex: 0,
+      results: [Object.assign([{ transcript: 'User real speech' }], { isFinal: true })],
+    });
+    assert.deepEqual(transcripts, ['User real speech']);
+
+    controller.stopRecognition();
+  } finally {
+    env.restore();
+  }
+});

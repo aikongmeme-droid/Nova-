@@ -348,21 +348,25 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
       clientSideHistory.push(...cJson.history);
     }
 
-    // Turn 7 system prompt caps context to last 8 client messages (TODAY_MSG_3..TODAY_MSG_6)
+    // Turn 7 system prompt caps context to last 6 client messages (TODAY_MSG_4..TODAY_MSG_6)
     assert.ok(
       !capturedGeminiPromptText.includes('TODAY_MSG_1'),
-      'Expected prompt to slice context to last 8 messages instead of sending TODAY_MSG_1'
+      'Expected prompt to slice context to last 6 messages instead of sending TODAY_MSG_1'
     );
     assert.ok(
-      capturedGeminiPromptText.includes('TODAY_MSG_3'),
-      'Expected TODAY_MSG_3 inside 8-message context window'
+      !capturedGeminiPromptText.includes('TODAY_MSG_3'),
+      'Expected prompt to exclude TODAY_MSG_3 outside 6-message context window'
+    );
+    assert.ok(
+      capturedGeminiPromptText.includes('TODAY_MSG_4'),
+      'Expected TODAY_MSG_4 inside 6-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_6'),
       'Expected TODAY_MSG_6 in /api/chat context'
     );
 
-    // 3. Request /api/live-token with clientHistory -> systemInstruction contains last 8 messages (TODAY_MSG_4..TODAY_MSG_7)
+    // 3. Request /api/live-token with clientHistory -> systemInstruction contains last 6 messages (TODAY_MSG_5..TODAY_MSG_7)
     const liveRes = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/live-token', {
         method: 'POST',
@@ -378,7 +382,7 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
     const liveJson = (await liveRes!.json()) as { ok: boolean; systemInstruction: string };
     assert.equal(liveJson.ok, true);
     assert.ok(!liveJson.systemInstruction.includes('TODAY_MSG_1'));
-    assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_4'));
+    assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_5'));
     assert.ok(liveJson.systemInstruction.includes('TODAY_MSG_7'));
 
     // 4. Deduct 210s via /api/usage/tick and /api/user-state stop flush; verify D1 returns empty history (`[]`)

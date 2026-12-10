@@ -4,11 +4,16 @@ import { createHmac } from 'node:crypto';
 import {
   buildAiChatAttempts,
   buildAiVisionAttempts,
+  clearAiCooldownsForTests,
   hasAnyAiProviderConfigured,
 } from './aiFailover';
 import { askNovaCascade } from './aiCascade';
 import { buildNovaSystemInstruction, buildNovaSystemPrompt } from './novaPrompt';
 import { handleEdgeApiRequest, type EdgeKvNamespace } from './edgeApiHandler';
+
+test.beforeEach(() => {
+  clearAiCooldownsForTests();
+});
 
 function createMockKv(): EdgeKvNamespace {
   const map = new Map<string, string>();
@@ -82,21 +87,21 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(hasAnyAiProviderConfigured({ COHERE_API_KEY: 'c' }), true);
 
   const chatAttempts = buildAiChatAttempts(fullEnv);
-  assert.equal(chatAttempts.length, 14); // 5 Gemini + 5 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
+  assert.equal(chatAttempts.length, 12); // 4 Gemini + 4 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
   for (const attempt of chatAttempts) {
     assert.ok(
-      attempt.timeoutMs >= 3500 && attempt.timeoutMs <= 4500,
-      `Expected fast 3500-4500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
+      attempt.timeoutMs >= 3000 && attempt.timeoutMs <= 3500,
+      `Expected fast 3000-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
     );
   }
-  assert.equal(chatAttempts[10].provider, 'mistral');
-  assert.equal(chatAttempts[10].model, 'mistral-small-latest');
-  assert.equal(chatAttempts[11].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[11].model, '@cf/qwen/qwen3.8-27b');
-  assert.equal(chatAttempts[12].provider, 'openrouter');
-  assert.equal(chatAttempts[12].model, 'openrouter/free');
-  assert.equal(chatAttempts[13].provider, 'cohere');
-  assert.equal(chatAttempts[13].model, 'command-a-03-2025');
+  assert.equal(chatAttempts[8].provider, 'mistral');
+  assert.equal(chatAttempts[8].model, 'mistral-small-latest');
+  assert.equal(chatAttempts[9].provider, 'cloudflare-ai');
+  assert.equal(chatAttempts[9].model, '@cf/qwen/qwen3.8-27b');
+  assert.equal(chatAttempts[10].provider, 'openrouter');
+  assert.equal(chatAttempts[10].model, 'openrouter/free');
+  assert.equal(chatAttempts[11].provider, 'cohere');
+  assert.equal(chatAttempts[11].model, 'command-a-03-2025');
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
@@ -107,7 +112,7 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(providers[providers.length - 1], 'openrouter:openrouter/free');
 });
 
-test('askNovaCascade fails over sequentially across all 6 free providers down to Cohere and caps history to 8', async () => {
+test('askNovaCascade fails over sequentially across all 6 free providers down to Cohere and caps history to 6', async () => {
   const originalFetch = globalThis.fetch;
   const called: string[] = [];
   let cohereMessagesCount = 0;
@@ -137,7 +142,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
         messages?: Array<{ role: string; content: string }>;
       };
       assert.equal(body.model, 'command-a-03-2025');
-      // 1 system prompt + 8 bounded messages = 9 total
+      // 1 system prompt + 6 bounded messages = 7 total
       cohereMessagesCount = body.messages?.length || 0;
       return new Response(
         JSON.stringify({ message: { content: [{ text: 'Привет! Всё получилось через Cohere.' }] } }),
@@ -184,21 +189,21 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'openrouter',
       'cohere',
     ]);
-    assert.equal(cfSeenMaxTokens, 220);
-    assert.equal(cohereMessagesCount, 9);
+    assert.equal(cfSeenMaxTokens, 200);
+    assert.equal(cohereMessagesCount, 7);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=220 and strips think tags cleanly', async () => {
+test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=200 and strips think tags cleanly', async () => {
   const cfAi = {
     async run(
       model: string,
       input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }
     ) {
       assert.equal(model, '@cf/qwen/qwen3.8-27b');
-      assert.equal(input.max_tokens, 220);
+      assert.equal(input.max_tokens, 200);
       return {
         response: '<think>brief reasoning</think>\nПривет! Я здесь, расскажи как проходит твой день.',
       };
@@ -430,6 +435,45 @@ test('POST /api/chat fast-skips 401 Groq straight to Mistral without burning all
     assert.equal(json.ok, true);
     assert.equal(json.provider, 'mistral');
     assert.deepEqual(calledProviders, ['groq', 'mistral']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('askNovaCascade enforces 60s cooldown so next immediate turn skips already-401 Groq and goes straight to Mistral', async () => {
+  const originalFetch = globalThis.fetch;
+  const calledProviders: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('api.groq.com')) {
+      calledProviders.push('groq');
+      return new Response(JSON.stringify({ error: { message: 'invalid_api_key' } }), { status: 401 });
+    }
+    if (urlStr.includes('api.mistral.ai')) {
+      calledProviders.push('mistral');
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Mistral reply with zero wasted Groq retries!' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const env = { GROQ_API_KEY: 'bad-key-cooldown', MISTRAL_API_KEY: 'ok-mistral-key' };
+    const profile = { native_language: 'en-US', active_language: 'en-US', user_name: 'Sam' };
+
+    const turn1 = await askNovaCascade(env, profile, [{ role: 'user', content: 'Turn 1' }]);
+    assert.equal(turn1.provider, 'mistral');
+    assert.deepEqual(calledProviders, ['groq', 'mistral']);
+
+    calledProviders.length = 0;
+    const turn2 = await askNovaCascade(env, profile, [{ role: 'user', content: 'Turn 2' }]);
+    assert.equal(turn2.provider, 'mistral');
+    assert.deepEqual(calledProviders, ['mistral']);
   } finally {
     globalThis.fetch = originalFetch;
   }

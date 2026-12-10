@@ -55,7 +55,7 @@ export function buildNovaSystemInstruction(params: {
     ? `\nLAST TOPIC: ${params.lastTopic.trim()}`
     : '';
 
-  // Keep only the last 6–8 recent turns of conversation history for fast inference
+  // Keep only the last 6 recent turns of conversation history for fast inference
   const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
 
   const historyBlock =

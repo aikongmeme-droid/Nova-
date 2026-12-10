@@ -373,6 +373,7 @@ export class SpeechSyncController {
   private permissionState: MicPermissionState = 'unknown';
   private micPermissionGranted = false;
   private isSpeakingNow = false;
+  private externalSpeaking = false;
 
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private voicesListenerAttached = false;
@@ -464,7 +465,20 @@ export class SpeechSyncController {
   }
 
   public isSpeaking(): boolean {
-    return this.isSpeakingNow;
+    return this.isSpeakingNow || this.externalSpeaking;
+  }
+
+  public setExternalSpeaking(speaking: boolean): void {
+    this.externalSpeaking = speaking;
+    if (speaking) {
+      if (this.recognitionActive) {
+        this.pauseRecognition('SPEAKING');
+      } else {
+        this.loopState = 'SPEAKING';
+      }
+    } else if (!this.isSpeakingNow && !this.recognitionActive) {
+      this.loopState = 'IDLE';
+    }
   }
 
   public setLoopState(next: VoiceLoopState): void {
@@ -487,15 +501,16 @@ export class SpeechSyncController {
     hasRecognitionInstance: boolean;
     loopState: VoiceLoopState;
   } {
+    const speaking = this.isSpeaking();
     return {
       callActive: this.recognitionActive,
       micPermissionGranted: this.micPermissionGranted || this.permissionState === 'granted',
       isListening:
         this.recognitionActive &&
         !this.recognitionPaused &&
-        !this.isSpeakingNow &&
+        !speaking &&
         this.loopState === 'LISTENING',
-      isSpeaking: this.isSpeakingNow,
+      isSpeaking: speaking,
       isPaused: this.recognitionPaused,
       hasRecognitionInstance: Boolean(this.recognition),
       loopState: this.loopState,
@@ -602,7 +617,7 @@ export class SpeechSyncController {
         this.recognition !== rec ||
         !this.recognitionActive ||
         this.recognitionPaused ||
-        this.isSpeakingNow ||
+        this.isSpeaking() ||
         this.loopState !== 'LISTENING'
       ) {
         return;
@@ -617,7 +632,7 @@ export class SpeechSyncController {
         this.recognition !== rec ||
         !this.recognitionActive ||
         this.recognitionPaused ||
-        this.isSpeakingNow ||
+        this.isSpeaking() ||
         this.loopState !== 'LISTENING'
       ) {
         return;
@@ -632,7 +647,7 @@ export class SpeechSyncController {
         this.recognition !== rec ||
         !this.recognitionActive ||
         this.recognitionPaused ||
-        this.isSpeakingNow ||
+        this.isSpeaking() ||
         this.loopState !== 'LISTENING'
       ) {
         return;
@@ -715,7 +730,7 @@ export class SpeechSyncController {
       if (
         !this.recognitionActive ||
         this.recognitionPaused ||
-        this.isSpeakingNow ||
+        this.isSpeaking() ||
         this.loopState !== 'LISTENING'
       ) {
         return;
@@ -748,7 +763,7 @@ export class SpeechSyncController {
             this.recognition === rec &&
             this.recognitionActive &&
             !this.recognitionPaused &&
-            !this.isSpeakingNow &&
+            !this.isSpeaking() &&
             this.loopState === 'LISTENING'
           ) {
             this.startPersistentRecognition();
@@ -765,7 +780,7 @@ export class SpeechSyncController {
     if (
       !this.recognitionActive ||
       this.recognitionPaused ||
-      this.isSpeakingNow ||
+      this.isSpeaking() ||
       this.loopState !== 'LISTENING' ||
       !this.recognitionOptions
     ) {
@@ -814,7 +829,7 @@ export class SpeechSyncController {
           if (
             this.recognitionActive &&
             !this.recognitionPaused &&
-            !this.isSpeakingNow &&
+            !this.isSpeaking() &&
             this.loopState === 'LISTENING'
           ) {
             this.startPersistentRecognition(retryCount + 1);
@@ -863,7 +878,7 @@ export class SpeechSyncController {
   public pauseRecognition(targetState: 'THINKING' | 'SPEAKING' | 'MUTED' | 'PAUSED' = 'THINKING'): void {
     if (!this.recognitionActive) return;
     this.recognitionPaused = true;
-    this.loopState = this.isSpeakingNow ? 'SPEAKING' : targetState;
+    this.loopState = this.isSpeaking() ? 'SPEAKING' : targetState;
     this.clearRestartTimer();
     this.stopListeningKeepPersistentInstance();
   }
@@ -874,6 +889,7 @@ export class SpeechSyncController {
       this.setLanguage(nextLang);
     }
     this.isSpeakingNow = false;
+    this.externalSpeaking = false;
     this.loopState = 'LISTENING';
     if (!this.recognitionPaused && this.recognitionStarted && this.recognition) return;
     this.recognitionPaused = false;
@@ -1112,6 +1128,7 @@ export class SpeechSyncController {
 
   public cancelSynthesis(): void {
     this.isSpeakingNow = false;
+    this.externalSpeaking = false;
     const cleanup = this.activeSynthCleanup;
     this.activeSynthCleanup = null;
     cleanup?.(true);

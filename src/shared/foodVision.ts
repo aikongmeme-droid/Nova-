@@ -4,6 +4,8 @@ import {
   buildAiVisionAttempts,
   extractProviderReplyText,
   fetchWithTimeout,
+  filterActiveAiAttempts,
+  markAiAttemptCooldown,
   sanitizeAssistantReplyText,
   shouldSkipRemainingProviderAttempts,
   stripReasoningTags,
@@ -336,10 +338,11 @@ export async function analyzeFoodPhotoWithCascade(params: {
   }
   const mimeType = (params.imageMimeType || 'image/jpeg').trim() || 'image/jpeg';
 
-  const attempts = buildAiVisionAttempts(params.env);
-  if (attempts.length === 0) {
+  const rawAttempts = buildAiVisionAttempts(params.env);
+  if (rawAttempts.length === 0) {
     throw new Error('No vision AI providers are configured on the server.');
   }
+  const attempts = filterActiveAiAttempts(rawAttempts);
 
   const effectiveTargetLanguage =
     (typeof params.nativeLanguage === 'string' && params.nativeLanguage.trim()) ||
@@ -401,9 +404,9 @@ export async function analyzeFoodPhotoWithCascade(params: {
                 responseMimeType: 'application/json',
                 maxOutputTokens: FOOD_PHOTO_MAX_OUTPUT_TOKENS,
                 temperature: 0.3,
-                ...(attempt.model.startsWith('gemini-3.1-')
+                ...(attempt.model.startsWith('gemini-3.5-')
                   ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
-                  : attempt.model.startsWith('gemini-4-') || attempt.model.startsWith('gemini-3.')
+                  : attempt.model.startsWith('gemini-4-')
                     ? { thinkingConfig: { thinkingLevel: 'LOW' } }
                     : attempt.model.startsWith('gemini-2.5-')
                       ? { thinkingConfig: { thinkingBudget: 0 } }
@@ -481,6 +484,12 @@ export async function analyzeFoodPhotoWithCascade(params: {
       };
     } catch (err) {
       lastError = err;
+      markAiAttemptCooldown({
+        provider: attempt.provider,
+        model: attempt.model,
+        apiKey: attempt.apiKey,
+        error: err,
+      });
       const errStatus =
         err && typeof err === 'object' && 'status' in err
           ? (err as { status?: unknown }).status

@@ -1160,6 +1160,7 @@ export default function App() {
           return false;
         }
         stopFallbackAudio();
+        speechSyncRef.current.setExternalSpeaking(true);
         const audio = new Audio(
           `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`
         );
@@ -1173,6 +1174,7 @@ export default function App() {
       } catch {
         return false;
       } finally {
+        speechSyncRef.current.setExternalSpeaking(false);
         stopFallbackAudio();
       }
     },
@@ -2025,6 +2027,7 @@ export default function App() {
 
     setSubtitleNeedsTapToHear(false);
     setSubtitleTtsError(null);
+    speechSyncRef.current.unlockAudioOnTap();
     stopFallbackAudio();
 
     if (wasInCall && !wasMutedOrPaused) {
@@ -2548,6 +2551,7 @@ export default function App() {
         secondaryEmotionTimerRef.current = null;
       }
 
+      speechSyncRef.current.unlockAudioOnTap();
       stopFallbackAudio();
 
       const targetLang = resolveMessagePlaybackLanguage(
