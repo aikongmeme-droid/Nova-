@@ -7,7 +7,8 @@ import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
-import { sanitizeUserMessage } from './src/shared/inputFilter';
+import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './src/shared/inputFilter';
+import { evaluateServerChatRateLimit } from './src/shared/chatRateLimit';
 import {
   inferDominantLanguageWithConfidence,
   resolveNextConversationLanguage,
@@ -692,9 +693,20 @@ async function startServer() {
       }
 
       let cleanTextInput = rawTextInput;
-      if (typeof rawTextInput === 'string' && !audioBase64 && !hasImage) {
-        const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
-        if (!valid) {
+      if (typeof rawTextInput === 'string' && !audioBase64) {
+        const sanitized = sanitizeUserMessage(rawTextInput);
+        if (sanitized.tooLong) {
+          res.status(200).json({
+            ok: false,
+            code: 'MESSAGE_TOO_LONG',
+            error: `Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters). Please shorten it a bit.`,
+            minutesDeducted: false,
+            mode: resolveNovaMode(balance),
+            balance,
+          });
+          return;
+        }
+        if (!sanitized.valid && !hasImage) {
           res.json({
             ok: true,
             ignored: true,
@@ -707,7 +719,23 @@ async function startServer() {
           });
           return;
         }
-        cleanTextInput = cleanText;
+        cleanTextInput = sanitized.valid ? sanitized.cleanText : undefined;
+      }
+
+      if (isTextOnlyTurn && !hasImage) {
+        const rateDecision = evaluateServerChatRateLimit(userId);
+        if (!rateDecision.allowed) {
+          res.status(200).json({
+            ok: false,
+            code: 'RATE_LIMITED',
+            retryAfterSeconds: rateDecision.retryAfterSeconds,
+            error: 'Sending messages too fast. Please wait a second before sending the next one.',
+            minutesDeducted: false,
+            mode: resolveNovaMode(balance),
+            balance,
+          });
+          return;
+        }
       }
 
       const effectiveGenerateVoice =

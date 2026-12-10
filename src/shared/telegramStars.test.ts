@@ -1266,13 +1266,99 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.ok(json.reply.includes("I'm doing great"));
     // Key #1 Gemini succeeded on first model, so reserve Groq MUST NOT be called
     assert.deepEqual(callSequence, ['gemini']);
-    // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
+    // System prompt includes only last 8 messages (HIST_05..HIST_12), NOT HIST_01..HIST_04
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
-    assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
-    assert.ok(geminiPayloadSerialized.includes('HIST_07'));
+    assert.ok(!geminiPayloadSerialized.includes('HIST_04'));
+    assert.ok(geminiPayloadSerialized.includes('HIST_05'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
     // Full conversation history (12 seeded + 2 new = 14) remains stored in NOVA_KV
     assert.equal(json.history.length, 14);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('edgeApiHandler /api/chat rejects >600-char messages and enforces anti-spam rate limit without calling AI', async () => {
+  const kv = createMockKv();
+  const botToken = '991122:TEST_LIMIT_BOT';
+  const tgUserId = 88997766;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  const env = {
+    NOVA_KV: kv,
+    TELEGRAM_BOT_TOKEN: botToken,
+    GEMINI_API_KEY: 'primary-key-ok',
+  };
+
+  let fetchCount = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetchCount += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    transcript: 'ok',
+                    reply: 'Hi friend!',
+                    emotionId: 'happy',
+                    detectedLanguage: 'en-US',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const longRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          textInput: 'x'.repeat(601),
+          generateVoice: false,
+        }),
+      }),
+      env
+    );
+    assert.equal(longRes!.status, 200);
+    const longJson = (await longRes!.json()) as { ok: boolean; code?: string; minutesDeducted?: boolean };
+    assert.equal(longJson.ok, false);
+    assert.equal(longJson.code, 'MESSAGE_TOO_LONG');
+    assert.equal(longJson.minutesDeducted, false);
+    assert.equal(fetchCount, 0);
+
+    let rateLimitedSeen = false;
+    for (let i = 0; i < 10; i++) {
+      const res = await handleEdgeApiRequest(
+        new Request('https://nova.example.workers.dev/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            telegram_user_id: String(tgUserId),
+            tgInitData: initData,
+            textInput: `Quick ping ${i}`,
+            generateVoice: false,
+          }),
+        }),
+        env
+      );
+      const j = (await res!.json()) as { ok: boolean; code?: string };
+      if (!j.ok && j.code === 'RATE_LIMITED') {
+        rateLimitedSeen = true;
+        break;
+      }
+    }
+    assert.equal(rateLimitedSeen, true);
   } finally {
     globalThis.fetch = originalFetch;
   }

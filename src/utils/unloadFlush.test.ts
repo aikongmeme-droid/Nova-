@@ -4,7 +4,7 @@ import {
   buildKeepaliveUserStateBody,
   dispatchUserStateFlush,
 } from './unloadFlush';
-import { mergeChatHistoryLocally } from './userStateStorage';
+import { LOCAL_CHAT_HISTORY_LIMIT, mergeChatHistoryLocally } from './userStateStorage';
 
 test('buildKeepaliveUserStateBody omits chat history so balance flushes stay lightweight and never send transcripts to D1', () => {
   const smallBody = buildKeepaliveUserStateBody({
@@ -81,6 +81,19 @@ test('mergeChatHistoryLocally preserves >8 permanent local messages across reloa
   // Re-merging identical turn does not create duplicates
   const deduped = mergeChatHistoryLocally(merged, incomingTurn);
   assert.equal(deduped.length, 12);
+
+  // Local history caps cleanly at LOCAL_CHAT_HISTORY_LIMIT (300) for fast mobile storage
+  assert.equal(LOCAL_CHAT_HISTORY_LIMIT, 300);
+  const oversized = Array.from({ length: 340 }, (_, idx) => ({
+    id: idx + 1,
+    role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `Cap test msg #${idx + 1}`,
+    createdAt: 1_700_000_000_000 + idx * 1000,
+  }));
+  const capped = mergeChatHistoryLocally(oversized, []);
+  assert.equal(capped.length, 300);
+  assert.equal(capped[0].content, 'Cap test msg #41');
+  assert.equal(capped[299].content, 'Cap test msg #340');
 });
 
 test('dispatchUserStateFlush uses sendBeacon on unload and falls back cleanly to keepalive fetch if sendBeacon fails', async () => {

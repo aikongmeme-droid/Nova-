@@ -16,7 +16,8 @@ import {
   getEmotionSpec,
   inferEmotionFromText,
 } from './emotions';
-import { sanitizeUserMessage } from './inputFilter';
+import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './inputFilter';
+import { evaluateServerChatRateLimit } from './chatRateLimit';
 import {
   detectExplicitLanguageSwitch,
   detectNativeCheckRequest,
@@ -4071,7 +4072,19 @@ export async function handleEdgeApiRequest(
         );
       }
 
-      const cleanText = rawText ? sanitizeUserMessage(rawText).cleanText : '';
+      const sanitizedInput = rawText ? sanitizeUserMessage(rawText) : null;
+      if (sanitizedInput?.tooLong) {
+        return edgeJsonResponse({
+          ok: false,
+          code: 'MESSAGE_TOO_LONG',
+          error: `Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters). Please shorten it a bit.`,
+          minutesDeducted: false,
+          mode: resolveNovaMode(balanceNow),
+          balance: balanceNow,
+        });
+      }
+
+      const cleanText = sanitizedInput?.valid ? sanitizedInput.cleanText : '';
       if (!cleanText && !body.audioBase64 && !hasImage) {
         return edgeJsonResponse({
           ok: true,
@@ -4083,6 +4096,21 @@ export async function handleEdgeApiRequest(
           history: record.history,
           memories: record.memories,
         });
+      }
+
+      if (isTextOnlyTurn && !hasImage) {
+        const rateDecision = evaluateServerChatRateLimit(userId);
+        if (!rateDecision.allowed) {
+          return edgeJsonResponse({
+            ok: false,
+            code: 'RATE_LIMITED',
+            retryAfterSeconds: rateDecision.retryAfterSeconds,
+            error: 'Sending messages too fast. Please wait a second before sending the next one.',
+            minutesDeducted: false,
+            mode: resolveNovaMode(balanceNow),
+            balance: balanceNow,
+          });
+        }
       }
 
       const clientHist = Array.isArray(body.clientHistory) ? body.clientHistory : [];

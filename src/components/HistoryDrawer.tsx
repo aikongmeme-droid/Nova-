@@ -13,8 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import { format24hCountdown, getSecondsUntilDailyReset } from '../shared/billing';
-import { sanitizeUserMessage } from '../shared/inputFilter';
+import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from '../shared/inputFilter';
 import { getLanguageSpec } from '../shared/languageLock';
+import { unlockChatSoundAudio } from '../utils/chatSounds';
 import {
   PERSONALITY_ARCHETYPES,
   type PersonalityArchetypeId,
@@ -58,6 +59,8 @@ interface HistoryDrawerProps {
   minuteLedger?: MinuteLedgerItem[];
   memoryEnabled: boolean;
   subtitlesEnabled: boolean;
+  chatSoundsEnabled?: boolean;
+  chatNotice?: string | null;
   lockedLanguage: string | null;
   personalityArchetype: PersonalityArchetypeId;
   personalityTraits: PersonalityTraits;
@@ -68,13 +71,16 @@ interface HistoryDrawerProps {
   onClose: () => void;
   onToggleMemory: (enabled: boolean) => void;
   onToggleSubtitles: (enabled: boolean) => void;
+  onToggleChatSounds?: (enabled: boolean) => void;
+  onClearChatNotice?: () => void;
   onChangePracticeLanguage?: (lang: string | null) => void;
   onSelectArchetype: (archetypeId: PersonalityArchetypeId) => void;
   onResetPersonality: () => void;
   onDeleteHistory: () => Promise<void>;
   onSendTextMessage: (
     text: string,
-    image?: { base64: string; mimeType: string; previewUrl?: string }
+    image?: { base64: string; mimeType: string; previewUrl?: string },
+    onAccepted?: () => void
   ) => Promise<void>;
   onListenMessage?: (msg: HistoryMessage) => void;
 }
@@ -162,6 +168,8 @@ export function HistoryDrawer({
   minuteLedger = [],
   memoryEnabled,
   subtitlesEnabled,
+  chatSoundsEnabled = true,
+  chatNotice = null,
   lockedLanguage,
   personalityArchetype,
   personalityTraits,
@@ -172,6 +180,8 @@ export function HistoryDrawer({
   onClose,
   onToggleMemory,
   onToggleSubtitles,
+  onToggleChatSounds,
+  onClearChatNotice,
   onChangePracticeLanguage,
   onSelectArchetype,
   onResetPersonality,
@@ -182,6 +192,7 @@ export function HistoryDrawer({
   const [draft, setDraft] = useState('');
   const [stagedPhoto, setStagedPhoto] = useState<PreparedFoodPhoto | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
+  const [localLimitNotice, setLocalLimitNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
@@ -204,8 +215,10 @@ export function HistoryDrawer({
     } else {
       setConfirmClear(false);
       setPhotoError(null);
+      setLocalLimitNotice(null);
+      onClearChatNotice?.();
     }
-  }, [open, initialSettingsOpen]);
+  }, [open, initialSettingsOpen, onClearChatNotice]);
 
   useEffect(() => {
     if (!open) return;
@@ -249,14 +262,19 @@ export function HistoryDrawer({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const { valid, cleanText } = sanitizeUserMessage(draft);
+    const { valid, cleanText, tooLong } = sanitizeUserMessage(draft);
     const activePhoto = stagedPhoto;
+    if (tooLong) {
+      setLocalLimitNotice(`Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters).`);
+      return;
+    }
     if ((!valid && !activePhoto) || sendingText) {
       return;
     }
-    setDraft('');
-    setStagedPhoto(null);
+    unlockChatSoundAudio();
+    setLocalLimitNotice(null);
     setPhotoError(null);
+    onClearChatNotice?.();
     await onSendTextMessage(
       valid ? cleanText : '',
       activePhoto
@@ -265,7 +283,11 @@ export function HistoryDrawer({
             mimeType: activePhoto.mimeType,
             previewUrl: activePhoto.previewUrl,
           }
-        : undefined
+        : undefined,
+      () => {
+        setDraft('');
+        setStagedPhoto(null);
+      }
     );
   };
 
@@ -308,6 +330,23 @@ export function HistoryDrawer({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {(history.length > 0 || memories.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setConfirmClear((v) => !v)}
+                aria-label="Clear chat"
+                title="Clear chat history"
+                data-testid="header-clear-chat-button"
+                className={`min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                  confirmClear
+                    ? 'bg-rose-500/20 text-rose-300 border border-rose-400/40'
+                    : 'bg-white/[0.06] hover:bg-rose-500/15 text-white/75 hover:text-rose-200 border border-white/10'
+                }`}
+              >
+                <Trash2 className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setSettingsOpen((v) => !v)}
@@ -335,6 +374,34 @@ export function HistoryDrawer({
             </button>
           </div>
         </div>
+
+        {confirmClear && (
+          <div
+            data-testid="header-clear-confirm-bar"
+            className="px-4 py-2 bg-[#1b1620] border-b border-rose-400/25 flex items-center justify-between gap-2 shrink-0"
+          >
+            <span className="text-xs text-rose-200 font-medium">Clear chat history?</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                data-testid="header-clear-cancel"
+                className="min-h-[30px] px-2.5 rounded-lg bg-white/10 text-xs text-white hover:bg-white/15 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={() => void handleConfirmClear()}
+                data-testid="header-clear-confirm"
+                className="min-h-[30px] px-2.5 rounded-lg bg-rose-500 text-xs font-semibold text-white hover:bg-rose-400 cursor-pointer"
+              >
+                {clearing ? 'Clearing...' : 'Clear'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Collapsible Style, Personality & Memory Settings Panel */}
         {settingsOpen && (
@@ -385,6 +452,34 @@ export function HistoryDrawer({
                 />
               </button>
             </div>
+
+            {onToggleChatSounds && (
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="toggle-chat-sounds"
+                  className="text-xs sm:text-sm text-white/85 cursor-pointer"
+                >
+                  Message send &amp; receive sounds
+                </label>
+                <button
+                  id="toggle-chat-sounds"
+                  data-testid="toggle-chat-sounds"
+                  type="button"
+                  role="switch"
+                  aria-checked={chatSoundsEnabled}
+                  onClick={() => onToggleChatSounds(!chatSoundsEnabled)}
+                  className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                    chatSoundsEnabled ? 'bg-[#24ff82]' : 'bg-white/15'
+                  }`}
+                >
+                  <span
+                    className={`block w-5 h-5 rounded-full bg-slate-950 transition-transform ${
+                      chatSoundsEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
 
             {onChangePracticeLanguage && (
               <div className="pt-2 border-t border-white/10 space-y-1.5">
@@ -819,6 +914,27 @@ export function HistoryDrawer({
               {photoError}
             </p>
           )}
+          {(localLimitNotice || chatNotice) && (
+            <p
+              role="status"
+              data-testid="chat-limit-notice"
+              className="text-[11px] font-medium text-amber-300 text-center"
+            >
+              {localLimitNotice || chatNotice}
+            </p>
+          )}
+          {draft.length >= Math.floor(MAX_USER_MESSAGE_LENGTH * 0.8) && (
+            <div className="flex justify-end px-1">
+              <span
+                data-testid="chat-char-counter"
+                className={`text-[10px] tabular-nums ${
+                  draft.length >= MAX_USER_MESSAGE_LENGTH ? 'text-amber-300 font-semibold' : 'text-[#8aa4bc]'
+                }`}
+              >
+                {draft.length}/{MAX_USER_MESSAGE_LENGTH}
+              </span>
+            </div>
+          )}
           {stagedPhoto && (
             <div
               data-testid="staged-photo-preview"
@@ -871,8 +987,13 @@ export function HistoryDrawer({
             </button>
             <input
               type="text"
+              maxLength={MAX_USER_MESSAGE_LENGTH}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                if (localLimitNotice) setLocalLimitNotice(null);
+                if (chatNotice) onClearChatNotice?.();
+              }}
               disabled={sendingText}
               placeholder={
                 sendingText

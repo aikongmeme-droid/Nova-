@@ -33,7 +33,7 @@ var PRIMARY_GEMINI_TIMEOUT_MS = 4200;
 var FALLBACK_GEMINI_TIMEOUT_MS = 3800;
 var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
-var HISTORY_CONTEXT_LIMIT = 6;
+var HISTORY_CONTEXT_LIMIT = 8;
 var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 220;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
@@ -3161,12 +3161,50 @@ function inferEmotionFromText(text, role = "assistant") {
 
 // src/shared/inputFilter.ts
 var MIN_USER_MESSAGE_LENGTH = 2;
+var MAX_USER_MESSAGE_LENGTH = 600;
 function sanitizeUserMessage(text) {
   const cleanText = (text ?? "").trim();
   if (cleanText.length < MIN_USER_MESSAGE_LENGTH) {
     return { valid: false, cleanText };
   }
+  if (cleanText.length > MAX_USER_MESSAGE_LENGTH) {
+    return { valid: false, cleanText, tooLong: true };
+  }
   return { valid: true, cleanText };
+}
+
+// src/shared/chatRateLimit.ts
+var CHAT_MIN_COOLDOWN_MS = 1500;
+var CHAT_MAX_REQUESTS_PER_MINUTE = 25;
+var CHAT_RATE_WINDOW_MS = 6e4;
+var CHAT_BURST_BEFORE_COOLDOWN = 8;
+var serverUserTimestamps = /* @__PURE__ */ new Map();
+function evaluateServerChatRateLimit(userId, nowMs = Date.now()) {
+  const key = userId || "anon";
+  const prev = serverUserTimestamps.get(key) ?? [];
+  const cutoff = nowMs - CHAT_RATE_WINDOW_MS;
+  const recent = prev.filter((ts) => ts > cutoff);
+  if (recent.length >= CHAT_MAX_REQUESTS_PER_MINUTE) {
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + CHAT_RATE_WINDOW_MS - nowMs) / 1e3));
+    serverUserTimestamps.set(key, recent);
+    return { allowed: false, reason: "rpm_limit", retryAfterSeconds };
+  }
+  if (recent.length >= CHAT_BURST_BEFORE_COOLDOWN) {
+    const lastTs = recent[recent.length - 1] ?? 0;
+    const elapsed = nowMs - lastTs;
+    if (elapsed < CHAT_MIN_COOLDOWN_MS) {
+      serverUserTimestamps.set(key, recent);
+      return {
+        allowed: false,
+        reason: "cooldown",
+        retryAfterSeconds: Math.max(1, Math.ceil((CHAT_MIN_COOLDOWN_MS - elapsed) / 1e3))
+      };
+    }
+  }
+  recent.push(nowMs);
+  serverUserTimestamps.set(key, recent);
+  return { allowed: true, retryAfterSeconds: 0 };
 }
 
 // server/db.ts
@@ -7727,9 +7765,20 @@ async function startServer() {
         return;
       }
       let cleanTextInput = rawTextInput;
-      if (typeof rawTextInput === "string" && !audioBase64 && !hasImage) {
-        const { valid, cleanText } = sanitizeUserMessage(rawTextInput);
-        if (!valid) {
+      if (typeof rawTextInput === "string" && !audioBase64) {
+        const sanitized = sanitizeUserMessage(rawTextInput);
+        if (sanitized.tooLong) {
+          res.status(200).json({
+            ok: false,
+            code: "MESSAGE_TOO_LONG",
+            error: `Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters). Please shorten it a bit.`,
+            minutesDeducted: false,
+            mode: resolveNovaMode(balance),
+            balance
+          });
+          return;
+        }
+        if (!sanitized.valid && !hasImage) {
           res.json({
             ok: true,
             ignored: true,
@@ -7742,7 +7791,22 @@ async function startServer() {
           });
           return;
         }
-        cleanTextInput = cleanText;
+        cleanTextInput = sanitized.valid ? sanitized.cleanText : void 0;
+      }
+      if (isTextOnlyTurn && !hasImage) {
+        const rateDecision = evaluateServerChatRateLimit(userId);
+        if (!rateDecision.allowed) {
+          res.status(200).json({
+            ok: false,
+            code: "RATE_LIMITED",
+            retryAfterSeconds: rateDecision.retryAfterSeconds,
+            error: "Sending messages too fast. Please wait a second before sending the next one.",
+            minutesDeducted: false,
+            mode: resolveNovaMode(balance),
+            balance
+          });
+          return;
+        }
       }
       const effectiveGenerateVoice = balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
       const trimmedClientHistory = Array.isArray(clientHistory) ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : void 0;

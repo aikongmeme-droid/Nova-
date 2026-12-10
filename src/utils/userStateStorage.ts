@@ -29,6 +29,7 @@ export interface LocalUserStateSnapshot {
 }
 
 const STORAGE_PREFIX = 'nova_user_state_v1:';
+export const LOCAL_CHAT_HISTORY_LIMIT = 300;
 
 function getStorageKey(rawUserId: string): string {
   const tgId = extractNumericTelegramUserId(rawUserId);
@@ -65,7 +66,7 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
             ? Math.max(0, Math.floor(parsed.balance.secondsUntilDailyReset))
             : undefined,
       },
-      history: Array.isArray(parsed.history) ? parsed.history.slice(-1500) : [],
+      history: Array.isArray(parsed.history) ? parsed.history.slice(-LOCAL_CHAT_HISTORY_LIMIT) : [],
       memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
       payments: Array.isArray(parsed.payments) ? parsed.payments.slice(0, 300) : [],
       minuteLedger: Array.isArray(parsed.minuteLedger) ? parsed.minuteLedger.slice(0, 500) : [],
@@ -109,7 +110,7 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
         nextFreeResetAt: snapshot.balance.nextFreeResetAt,
         secondsUntilDailyReset: snapshot.balance.secondsUntilDailyReset,
       },
-      history: snapshot.history.slice(-1500),
+      history: snapshot.history.slice(-LOCAL_CHAT_HISTORY_LIMIT),
       memories: snapshot.memories.slice(0, 100),
       payments: snapshot.payments.slice(0, 300),
       minuteLedger: snapshot.minuteLedger.slice(0, 500),
@@ -126,7 +127,7 @@ export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
 export function mergeChatHistoryLocally(
   existing: HistoryMessage[],
   incoming: HistoryMessage[],
-  maxItems = 1500
+  maxItems = LOCAL_CHAT_HISTORY_LIMIT
 ): HistoryMessage[] {
   const safeExisting = Array.isArray(existing) ? existing : [];
   const safeIncoming = Array.isArray(incoming) ? incoming : [];

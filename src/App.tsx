@@ -17,8 +17,9 @@ import {
   selectEditorialThinkingEmotion,
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
-import { handleUserMessage, sanitizeUserMessage } from './shared/inputFilter';
+import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
+import { evaluateClientChatCooldown } from './shared/chatRateLimit';
 import {
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
@@ -68,6 +69,13 @@ import {
 } from './utils/micStreamSingleton';
 import type { VoiceInitPhase } from './utils/voicePipeline';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
+import {
+  isChatSoundsEnabled,
+  playIncomingChatSound,
+  playOutgoingChatSound,
+  setChatSoundsEnabled as persistChatSoundsEnabled,
+  unlockChatSoundAudio,
+} from './utils/chatSounds';
 import {
   loadLocalUserState,
   mergeChatHistoryLocally,
@@ -181,6 +189,9 @@ export default function App() {
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(false);
   const [chatInitialSettingsOpen, setChatInitialSettingsOpen] = useState<boolean>(false);
   const [sendingText, setSendingText] = useState<boolean>(false);
+  const [chatSoundsEnabled, setChatSoundsEnabled] = useState<boolean>(() => isChatSoundsEnabled());
+  const [chatNotice, setChatNotice] = useState<string | null>(null);
+  const lastTextChatSentAtRef = useRef<number>(0);
   const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
   const [listenErrors, setListenErrors] = useState<Record<number, string>>({});
   const speakingMessageIdRef = useRef<number | null>(null);
@@ -1262,6 +1273,9 @@ export default function App() {
 
         if (!res.ok || data.ok === false || (typeof data.reply === 'string' && !data.reply.trim() && !data.ignored)) {
           refundFailedHeldTurnSeconds();
+          if (!payload.fromVoiceSession && typeof data.error === 'string' && data.error.trim()) {
+            setChatNotice(data.error.trim());
+          }
           const baseLang = (activePracticeLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
             typeof data.error === 'string' && data.error.trim()
@@ -1533,6 +1547,9 @@ export default function App() {
           await playbackPromise;
         }
       } else {
+        if (!payload.fromVoiceSession && data.reply && !data.ignored) {
+          playIncomingChatSound();
+        }
         if (!isActiveRef.current) {
           dispatchVoiceEvent({ type: 'STOP_SESSION' });
         } else if (payload.fromVoiceSession) {
@@ -2227,20 +2244,49 @@ export default function App() {
     }
   };
 
+  const handleToggleChatSounds = useCallback((enabled: boolean) => {
+    setChatSoundsEnabled(enabled);
+    persistChatSoundsEnabled(enabled);
+    if (enabled) {
+      unlockChatSoundAudio();
+    }
+  }, []);
+
+  const handleClearChatNotice = useCallback(() => {
+    setChatNotice(null);
+  }, []);
+
   const handleSendTextMessage = async (
     text: string,
-    image?: { base64: string; mimeType: string; previewUrl?: string }
+    image?: { base64: string; mimeType: string; previewUrl?: string },
+    onAccepted?: () => void
   ) => {
     let acceptedText = '';
     if (text.trim()) {
-      const ok = handleUserMessage(text, (clean) => {
-        acceptedText = clean;
-      });
-      if (!ok && !image?.base64) return;
+      const sanitized = sanitizeUserMessage(text);
+      if (sanitized.tooLong) {
+        setChatNotice(`Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters).`);
+        return;
+      }
+      if (!sanitized.valid && !image?.base64) return;
+      acceptedText = sanitized.valid ? sanitized.cleanText : '';
     } else if (!image?.base64) {
       return;
     }
 
+    if (!image?.base64) {
+      const cooldown = evaluateClientChatCooldown(lastTextChatSentAtRef.current);
+      if (!cooldown.allowed) {
+        setChatNotice('Please wait a moment before sending another message.');
+        return;
+      }
+    }
+
+    setChatNotice(null);
+    lastTextChatSentAtRef.current = Date.now();
+    unlockChatSoundAudio();
+    playOutgoingChatSound();
+    onAccepted?.();
     setSendingText(true);
     try {
       await runTurnRequest({
@@ -2620,6 +2666,8 @@ export default function App() {
         minuteLedger={minuteLedger}
         memoryEnabled={memoryEnabled}
         subtitlesEnabled={subtitlesEnabled}
+        chatSoundsEnabled={chatSoundsEnabled}
+        chatNotice={chatNotice}
         lockedLanguage={lockedLanguage}
         personalityArchetype={personalityArchetype}
         personalityTraits={personalityTraits}
@@ -2630,6 +2678,8 @@ export default function App() {
         onClose={() => setHistoryDrawerOpen(false)}
         onToggleMemory={(val) => void handleToggleMemory(val)}
         onToggleSubtitles={(val) => void handleToggleSubtitles(val)}
+        onToggleChatSounds={handleToggleChatSounds}
+        onClearChatNotice={handleClearChatNotice}
         onChangePracticeLanguage={(lang) => void handleChangePracticeLanguage(lang)}
         onSelectArchetype={(id) => void handleSelectArchetype(id)}
         onResetPersonality={() => void handleResetPersonality()}

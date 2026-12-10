@@ -137,7 +137,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
         messages?: Array<{ role: string; content: string }>;
       };
       assert.equal(body.model, 'command-a-03-2025');
-      // 1 system prompt + 6 bounded messages = 7 total
+      // 1 system prompt + 8 bounded messages = 9 total
       cohereMessagesCount = body.messages?.length || 0;
       return new Response(
         JSON.stringify({ message: { content: [{ text: 'Привет! Всё получилось через Cohere.' }] } }),
@@ -185,7 +185,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'cohere',
     ]);
     assert.equal(cfSeenMaxTokens, 220);
-    assert.equal(cohereMessagesCount, 7);
+    assert.equal(cohereMessagesCount, 9);
   } finally {
     globalThis.fetch = originalFetch;
   }
