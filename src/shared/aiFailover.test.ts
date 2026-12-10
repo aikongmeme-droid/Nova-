@@ -40,8 +40,8 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   });
 
   assert.equal(HISTORY_CONTEXT_LIMIT, 6);
-  assert.equal(AI_MAX_OUTPUT_TOKENS, 180);
-  assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 200);
+  assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
+  assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/qwen/qwen3.8-27b');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
@@ -57,9 +57,9 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3500);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 3000);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3200);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3200);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 2800);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3000);
   assert.equal(attempts.length, 8);
 
   // First 4 attempts: single-key Gemini free-tier cascade
@@ -68,7 +68,7 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 3500);
+  assert.equal(attempts[0].timeoutMs, 3200);
 
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].usedKey, 'key1');
@@ -89,7 +89,7 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   assert.equal(attempts[4].apiKey, 'single-groq-key');
   assert.equal(attempts[4].label, 'groq_primary');
   assert.equal(attempts[4].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[4].timeoutMs, 3000);
+  assert.equal(attempts[4].timeoutMs, 2800);
 
   assert.equal(attempts[5].provider, 'groq');
   assert.equal(attempts[5].label, 'groq_secondary');
@@ -180,7 +180,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     isLiveVoice: true,
   });
 
-  assert.ok(voicePrompt.includes('1–3 short spoken-style sentences'));
+  assert.ok(voicePrompt.includes('1–2 short spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
   assert.ok(!voicePrompt.includes('MSG_04'));
@@ -188,7 +188,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
   assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
-  assert.ok(livePrompt.includes('1–3 short spoken-style sentences'));
+  assert.ok(livePrompt.includes('1–2 short spoken-style sentences'));
   assert.ok(livePrompt.includes('I am Nova, your friend'));
   assert.ok(livePrompt.includes('practice any language'));
   assert.ok(livePrompt.includes('What is your name?'));

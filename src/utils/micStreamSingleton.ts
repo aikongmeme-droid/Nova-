@@ -82,10 +82,16 @@ export async function acquireMicStreamSingleton(): Promise<MicAcquireResult> {
         err && typeof err === 'object' && 'name' in err
           ? String((err as { name?: unknown }).name || '')
           : '';
+      const errMsg =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as { message?: unknown }).message || '').toLowerCase()
+          : '';
       if (
-        errName === 'NotAllowedError' ||
-        errName === 'PermissionDeniedError' ||
-        errName === 'SecurityError'
+        (errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'SecurityError') &&
+        !errMsg.includes('cannot record') &&
+        !errMsg.includes('telegram is recording')
       ) {
         lastMicErrorCode = 'not-allowed';
         return { ok: false, errorCode: 'not-allowed' };

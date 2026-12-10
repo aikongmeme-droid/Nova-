@@ -78,3 +78,38 @@ test('micStreamSingleton acquires getUserMedia once per session, mutes via track
     }
   }
 });
+
+test('micStreamSingleton classifies "cannot record now as Telegram is recording" as audio-capture rather than permission denial', async () => {
+  const origNav = (globalThis as { navigator?: unknown }).navigator;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      mediaDevices: {
+        async getUserMedia() {
+          const err = new Error('cannot record now as Telegram is recording');
+          err.name = 'NotAllowedError';
+          throw err;
+        },
+      },
+    },
+  });
+
+  try {
+    releaseMicStreamSingleton();
+    const res = await acquireMicStreamSingleton();
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'audio-capture');
+  } finally {
+    releaseMicStreamSingleton();
+    if (origNav === undefined) {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    } else {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: origNav,
+      });
+    }
+  }
+});

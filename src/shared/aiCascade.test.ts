@@ -56,7 +56,7 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce food photo ca
   assert.ok(prompt.includes('native_language=ru'));
   assert.ok(prompt.includes('active_language=en-US'));
   assert.ok(prompt.includes('user_name=Amir'));
-  assert.ok(prompt.includes('1–3 short spoken-style sentences'));
+  assert.ok(prompt.includes('1–2 short spoken-style sentences'));
   assert.ok(prompt.includes('FOOD PHOTO CALORIES'));
   assert.ok(prompt.includes('strictly in saved native_language (ru)'));
 
@@ -90,8 +90,8 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(chatAttempts.length, 12); // 4 Gemini + 4 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
   for (const attempt of chatAttempts) {
     assert.ok(
-      attempt.timeoutMs >= 3000 && attempt.timeoutMs <= 3500,
-      `Expected fast 3000-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
+      attempt.timeoutMs >= 2500 && attempt.timeoutMs <= 3500,
+      `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
     );
   }
   assert.equal(chatAttempts[8].provider, 'mistral');
@@ -189,21 +189,21 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'openrouter',
       'cohere',
     ]);
-    assert.equal(cfSeenMaxTokens, 200);
+    assert.equal(cfSeenMaxTokens, 180);
     assert.equal(cohereMessagesCount, 7);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=200 and strips think tags cleanly', async () => {
+test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=180 and strips think tags cleanly', async () => {
   const cfAi = {
     async run(
       model: string,
       input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }
     ) {
       assert.equal(model, '@cf/qwen/qwen3.8-27b');
-      assert.equal(input.max_tokens, 200);
+      assert.equal(input.max_tokens, 180);
       return {
         response: '<think>brief reasoning</think>\nПривет! Я здесь, расскажи как проходит твой день.',
       };

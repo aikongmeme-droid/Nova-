@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SPEECH_CONFLICT_BACKOFF_MS,
   SpeechSyncController,
+  classifySpeechRecognitionError,
   sanitizeSpeechText,
   unlockMobileSpeechSynthesis,
 } from './speechSync';
@@ -456,6 +458,96 @@ test('SpeechSyncController setExternalSpeaking suppresses recognition echo durin
       results: [Object.assign([{ transcript: 'User real speech' }], { isFinal: true })],
     });
     assert.deepEqual(transcripts, ['User real speech']);
+
+    controller.stopRecognition();
+  } finally {
+    env.restore();
+  }
+});
+
+test('classifySpeechRecognitionError and SpeechSyncController back off 1800ms on Telegram recording conflicts without tight-looping or ending call', () => {
+  assert.equal(SPEECH_CONFLICT_BACKOFF_MS, 1800);
+  const tgErr = classifySpeechRecognitionError({
+    error: 'aborted',
+    message: 'cannot record now as Telegram is recording',
+  });
+  assert.equal(tgErr.kind, 'telegram-recording');
+  assert.equal(tgErr.isConflict, true);
+
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+  const scheduledTimers: Array<{ delay: number; fn: () => void }> = [];
+  win.setTimeout = (fn: () => void, delay = 0) => {
+    scheduledTimers.push({ delay, fn });
+    return scheduledTimers.length;
+  };
+  win.clearTimeout = () => {};
+
+  let startCalls = 0;
+  let recRef: {
+    onerror: ((ev: { error?: string; message?: string }) => void) | null;
+    onend: (() => void) | null;
+  } | null = null;
+
+  class MockTelegramConflictRec {
+    lang = 'en-US';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: { error?: string; message?: string }) => void) | null = null;
+    onend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    start() {
+      startCalls += 1;
+      recRef = this;
+    }
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockTelegramConflictRec;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const hints: Array<{ kind: string; retrying: boolean }> = [];
+    const errors: string[] = [];
+
+    const started = controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: () => {},
+      onConflictHint: (info) => hints.push({ kind: info.kind, retrying: info.retrying }),
+      onError: (code) => errors.push(code),
+    });
+    assert.equal(started, true);
+    assert.equal(startCalls, 1);
+
+    // 1) Fire "cannot record now as Telegram is recording" + immediate onend
+    recRef!.onerror?.({ error: 'audio-capture', message: 'cannot record now as Telegram is recording' });
+    recRef!.onend?.();
+
+    // Must schedule 1800ms backoff (NEVER 150ms tight loop) and keep call active
+    assert.equal(scheduledTimers.length, 1);
+    assert.equal(scheduledTimers[0].delay, 1800);
+    assert.equal(controller.getSessionState().callActive, true);
+    assert.deepEqual(hints[0], { kind: 'telegram-recording', retrying: true });
+
+    // Execute retry #1 -> fire conflict again -> backs off 2000ms
+    scheduledTimers[0].fn();
+    assert.equal(startCalls, 2);
+    recRef!.onerror?.({ error: 'audio-capture', message: 'cannot record now as Telegram is recording' });
+    recRef!.onend?.();
+    assert.equal(scheduledTimers.length, 2);
+    assert.equal(scheduledTimers[1].delay, 2000);
+
+    // Execute retry #2 -> fire conflict again -> pauses gracefully WITHOUT destroying the call!
+    scheduledTimers[1].fn();
+    assert.equal(startCalls, 3);
+    recRef!.onerror?.({ error: 'audio-capture', message: 'cannot record now as Telegram is recording' });
+    assert.equal(controller.getSessionState().callActive, true);
+    assert.equal(controller.getSessionState().loopState, 'PAUSED');
+    assert.deepEqual(hints[hints.length - 1], { kind: 'telegram-recording', retrying: false });
+    assert.deepEqual(errors, ['telegram-recording']);
 
     controller.stopRecognition();
   } finally {

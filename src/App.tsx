@@ -1141,7 +1141,7 @@ export default function App() {
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          signal: AbortSignal.timeout(7000),
+          signal: AbortSignal.timeout(2800),
           body: JSON.stringify({
             userId,
             telegram_user_id: telegramUserId,
@@ -1665,18 +1665,23 @@ export default function App() {
       return;
     }
     if (!streamResult.ok) {
-      stopAllAudioPipeline({ skipServerStop: true });
+      if (streamResult.errorCode === 'not-allowed') {
+        stopAllAudioPipeline({ skipServerStop: true });
+        showMicPermissionToast(
+          'Microphone access denied. Allow microphone permission in your browser settings or type in Chat.'
+        );
+        return;
+      }
+      // Telegram/Android recording lock ('audio-capture'): keep call alive with non-blocking hint
       showMicPermissionToast(
-        streamResult.errorCode === 'not-allowed'
-          ? 'Microphone access denied. Allow microphone permission in your browser settings and try again.'
-          : 'No microphone detected. You can continue chatting in Chat below.'
+        'Microphone busy in Telegram — trying voice connection smoothly or open Chat.'
       );
-      return;
     }
 
     setVoiceInitPhase('streaming');
 
     const pulseAudioActivity = () => {
+      dismissMicToast();
       silenceTrackerRef.current.onVoiceActivity();
       setAudioLevel(0.62);
       if (audioPulseTimerRef.current !== null) {
@@ -1695,6 +1700,19 @@ export default function App() {
       onPermissionChange: (perm) => {
         setMicPermission(perm);
       },
+      onConflictHint: (info) => {
+        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
+        showMicPermissionToast(info.message);
+        if (!info.retrying) {
+          inFlightVoiceTurnRef.current = false;
+          setAudioLevel(0);
+          silenceTrackerRef.current.reset();
+          dispatchVoiceEvent({ type: 'PAUSE_MIC' });
+          applyEmotionState(
+            getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
+          );
+        }
+      },
       onAutoPause: () => {
         if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
         inFlightVoiceTurnRef.current = false;
@@ -1708,7 +1726,7 @@ export default function App() {
           void flushBufferedUserState();
         }
         showMicPermissionToast(
-          'Microphone paused after repeated stream drops. Tap Resume or open Chat.'
+          'Microphone paused — tap Resume to retry or continue in Chat.'
         );
       },
       onAudioActivity: pulseAudioActivity,
@@ -1804,21 +1822,6 @@ export default function App() {
       },
       onError: (code) => {
         if (voiceSessionSeqRef.current !== mySeq) return;
-        if (code === 'not-allowed') {
-          setMicPermission('denied');
-          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-          showMicPermissionToast(
-            'Microphone access denied. Allow microphone permission in your browser settings and try again.'
-          );
-          return;
-        }
-        if (code === 'audio-capture') {
-          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-          showMicPermissionToast(
-            'No microphone detected. You can continue chatting in Chat below.'
-          );
-          return;
-        }
         if (code === 'unsupported') {
           setMicPermission('unsupported');
           stopAllAudioPipeline({ skipServerStop: true });
@@ -1827,16 +1830,32 @@ export default function App() {
           );
           return;
         }
-        if (code === 'network') {
-          stopAllAudioPipeline({ skipServerStop: !activeServerSessionStartedRef.current });
-          showMicPermissionToast(
-            'Voice recognition connection interrupted. Tap Mic to try again or use Chat.'
+        // Keep the call session alive for Telegram/Android recording conflicts, audio-capture, not-allowed, or network drops
+        if (code === 'not-allowed') {
+          setMicPermission('denied');
+        }
+        inFlightVoiceTurnRef.current = false;
+        setAudioLevel(0);
+        silenceTrackerRef.current.reset();
+        if (isActiveRef.current && statusRef.current !== 'paused' && statusRef.current !== 'muted') {
+          dispatchVoiceEvent({ type: 'PAUSE_MIC' });
+          applyEmotionState(
+            getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
           );
         }
+        showMicPermissionToast(
+          code === 'telegram-recording'
+            ? 'Microphone busy in Telegram — tap Resume to retry or use Chat.'
+            : code === 'not-allowed'
+              ? 'Microphone access paused — tap Resume after allowing mic or use Chat.'
+              : code === 'network'
+                ? 'Voice network interrupted — tap Resume to retry or use Chat.'
+                : 'Microphone paused — tap Resume to retry or continue in Chat.'
+        );
       },
     });
 
-    if (!startedRecognition) {
+    if (!startedRecognition && !isActiveRef.current) {
       releaseActiveMicStream();
       return;
     }
@@ -1930,13 +1949,15 @@ export default function App() {
           return;
         }
         if (!streamRes.ok) {
-          stopAllAudioPipeline();
+          if (streamRes.errorCode === 'not-allowed') {
+            showMicPermissionToast(
+              'Microphone permission denied — allow mic access or continue in Chat.'
+            );
+            return;
+          }
           showMicPermissionToast(
-            streamRes.errorCode === 'not-allowed'
-              ? 'Microphone access denied. Allow microphone permission in your browser settings and try again.'
-              : 'No microphone detected. You can continue chatting in Chat below.'
+            'Telegram may be using the microphone — trying voice connection or tap Chat.'
           );
-          return;
         }
         silenceTrackerRef.current.reset();
         silenceTrackerRef.current.onVoiceActivity();

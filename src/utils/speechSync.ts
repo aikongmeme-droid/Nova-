@@ -227,7 +227,11 @@ export function unlockMobileSpeechSynthesis(): void {
   }
 }
 
+export const SPEECH_CONFLICT_BACKOFF_MS = 1800;
+export const MAX_SPEECH_CONFLICT_RETRIES = 2;
+
 export type SpeechRecognitionErrorKind =
+  | 'telegram-recording'
   | 'not-allowed'
   | 'audio-capture'
   | 'network'
@@ -251,6 +255,52 @@ export interface SpeechRecognitionEventLike {
 
 export interface SpeechRecognitionErrorEventLike {
   error?: string;
+  message?: string;
+}
+
+export function classifySpeechRecognitionError(errOrEvent: unknown): {
+  kind: SpeechRecognitionErrorKind;
+  isConflict: boolean;
+  rawMessage: string;
+} {
+  const obj =
+    errOrEvent && typeof errOrEvent === 'object'
+      ? (errOrEvent as { error?: unknown; name?: unknown; message?: unknown })
+      : null;
+  const code = String(obj?.error || obj?.name || '').trim().toLowerCase();
+  const rawMessage = String(
+    obj?.message ?? (typeof errOrEvent === 'string' ? errOrEvent : '')
+  ).trim();
+  const combined = `${code} ${rawMessage}`.toLowerCase();
+
+  if (
+    /cannot record|telegram is recording|already recording|mic.*busy|audio.*busy|device in use/i.test(
+      combined
+    )
+  ) {
+    return { kind: 'telegram-recording', isConflict: true, rawMessage };
+  }
+  if (
+    code === 'not-allowed' ||
+    code === 'service-not-allowed' ||
+    code === 'notallowederror' ||
+    code === 'permissiondeniederror' ||
+    /permission denied|not-allowed/i.test(combined)
+  ) {
+    return { kind: 'not-allowed', isConflict: true, rawMessage };
+  }
+  if (
+    code === 'audio-capture' ||
+    code === 'notreadableerror' ||
+    code === 'trackstarterror' ||
+    /audio-capture|could not start audio source/i.test(combined)
+  ) {
+    return { kind: 'audio-capture', isConflict: true, rawMessage };
+  }
+  if (code === 'network') {
+    return { kind: 'network', isConflict: false, rawMessage };
+  }
+  return { kind: 'aborted', isConflict: false, rawMessage };
 }
 
 export interface SpeechRecognitionInstanceLike {
@@ -314,6 +364,11 @@ export interface SpeechRecognitionStartOptions {
   onStatusChange?: (listening: boolean) => void;
   onPermissionChange?: (state: MicPermissionState) => void;
   onAutoPause?: (reason: 'rapid-end-loop' | 'error') => void;
+  onConflictHint?: (info: {
+    kind: SpeechRecognitionErrorKind;
+    message: string;
+    retrying: boolean;
+  }) => void;
   onError?: (code: SpeechRecognitionErrorKind) => void;
 }
 
@@ -364,6 +419,9 @@ export class SpeechSyncController {
   private loopState: VoiceLoopState = 'IDLE';
   private recognitionOptions: SpeechRecognitionStartOptions | null = null;
   private recognitionRestartTimer: number | null = null;
+  private conflictBackoffTimer: number | null = null;
+  private pendingConflictBackoffUntilMs = 0;
+  private conflictBackoffRetries = 0;
   private consecutiveNetworkErrors = 0;
   private rapidEmptyEndsCount = 0;
   private lastStartAttemptAtMs = 0;
@@ -540,6 +598,85 @@ export class SpeechSyncController {
     }
   }
 
+  private clearConflictBackoffTimer(): void {
+    if (this.conflictBackoffTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.conflictBackoffTimer);
+      this.conflictBackoffTimer = null;
+    }
+  }
+
+  private clearConflictBackoffState(): void {
+    this.clearConflictBackoffTimer();
+    this.pendingConflictBackoffUntilMs = 0;
+    this.conflictBackoffRetries = 0;
+  }
+
+  private handleRecognitionConflict(
+    kind: SpeechRecognitionErrorKind,
+    opts: SpeechRecognitionStartOptions | null
+  ): void {
+    this.clearRestartTimer();
+    this.clearConflictBackoffTimer();
+    this.recognitionStarted = false;
+
+    if (!this.recognitionActive) {
+      return;
+    }
+
+    if (kind === 'not-allowed') {
+      this.setPermissionState('denied');
+      this.pendingConflictBackoffUntilMs = Date.now() + SPEECH_CONFLICT_BACKOFF_MS;
+      this.pauseRecognition('PAUSED');
+      opts?.onConflictHint?.({
+        kind: 'not-allowed',
+        message: 'Microphone permission needed — tap Resume or open Chat.',
+        retrying: false,
+      });
+      opts?.onError?.('not-allowed');
+      return;
+    }
+
+    if (this.conflictBackoffRetries < MAX_SPEECH_CONFLICT_RETRIES && typeof window !== 'undefined') {
+      this.conflictBackoffRetries += 1;
+      const delayMs = SPEECH_CONFLICT_BACKOFF_MS + (this.conflictBackoffRetries - 1) * 200;
+      this.pendingConflictBackoffUntilMs = Date.now() + delayMs;
+      opts?.onConflictHint?.({
+        kind,
+        message:
+          kind === 'telegram-recording'
+            ? 'Telegram is using the microphone — retrying in a moment or tap Chat.'
+            : 'Microphone busy — retrying in a moment or tap Chat.',
+        retrying: true,
+      });
+      this.conflictBackoffTimer = window.setTimeout(() => {
+        this.conflictBackoffTimer = null;
+        this.pendingConflictBackoffUntilMs = 0;
+        if (
+          this.recognitionActive &&
+          !this.recognitionPaused &&
+          !this.isSpeaking() &&
+          this.loopState === 'LISTENING'
+        ) {
+          this.startPersistentRecognition();
+        }
+      }, delayMs);
+      return;
+    }
+
+    // Max retries reached — keep the call alive in PAUSED state so the user can Resume or use Chat
+    this.pendingConflictBackoffUntilMs = Date.now() + SPEECH_CONFLICT_BACKOFF_MS;
+    this.pauseRecognition('PAUSED');
+    opts?.onConflictHint?.({
+      kind,
+      message:
+        kind === 'telegram-recording'
+          ? 'Microphone busy in Telegram — tap Resume or continue in Chat.'
+          : 'Microphone unavailable right now — tap Resume or continue in Chat.',
+      retrying: false,
+    });
+    opts?.onError?.(kind);
+  }
+
   private resetTranscriptDeduplicationWindow(): void {
     this.sessionWindowEpoch += 1;
     this.processedFinalIndices.clear();
@@ -623,6 +760,7 @@ export class SpeechSyncController {
         return;
       }
       this.rapidEmptyEndsCount = 0;
+      this.clearConflictBackoffState();
       this.setPermissionState('granted');
       this.recognitionOptions?.onAudioActivity?.();
     };
@@ -638,6 +776,7 @@ export class SpeechSyncController {
         return;
       }
       this.rapidEmptyEndsCount = 0;
+      this.clearConflictBackoffState();
       this.setPermissionState('granted');
       this.recognitionOptions?.onAudioActivity?.();
     };
@@ -656,6 +795,7 @@ export class SpeechSyncController {
       if (!opts) return;
 
       this.rapidEmptyEndsCount = 0;
+      this.clearConflictBackoffState();
       this.setPermissionState('granted');
       const results = event?.results;
       if (!results || typeof results.length !== 'number') return;
@@ -699,27 +839,25 @@ export class SpeechSyncController {
     rec.onerror = (ev) => {
       if (this.recognition !== rec) return;
       const opts = this.recognitionOptions;
-      const code = String(ev?.error || '').toLowerCase();
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
-        this.setPermissionState('denied');
-        this.stopRecognition();
-        opts?.onError?.('not-allowed');
+      const classified = classifySpeechRecognitionError(ev);
+      if (classified.isConflict) {
+        this.handleRecognitionConflict(classified.kind, opts);
         return;
       }
-      if (code === 'audio-capture') {
-        this.stopRecognition();
-        opts?.onError?.('audio-capture');
-        return;
-      }
-      if (code === 'network') {
+      if (classified.kind === 'network') {
         this.consecutiveNetworkErrors += 1;
         if (this.consecutiveNetworkErrors >= 3) {
-          this.stopRecognition();
+          this.pauseRecognition('PAUSED');
+          opts?.onConflictHint?.({
+            kind: 'network',
+            message: 'Speech network interrupted — tap Resume or open Chat.',
+            retrying: false,
+          });
           opts?.onError?.('network');
         }
         return;
       }
-      // 'no-speech' and 'aborted' are non-fatal; onend restarts the persistent instance cleanly
+      // 'no-speech' and plain 'aborted' are non-fatal; onend restarts the persistent instance cleanly
     };
 
     rec.onend = () => {
@@ -733,6 +871,11 @@ export class SpeechSyncController {
         this.isSpeaking() ||
         this.loopState !== 'LISTENING'
       ) {
+        return;
+      }
+
+      // If an Android/Telegram recording conflict backoff is pending, NEVER tight-loop at 150ms
+      if (this.pendingConflictBackoffUntilMs > Date.now() || this.conflictBackoffTimer !== null) {
         return;
       }
 
@@ -822,6 +965,11 @@ export class SpeechSyncController {
         opts.onStatusChange?.(true);
         return true;
       }
+      const classified = classifySpeechRecognitionError(startErr);
+      if (classified.isConflict) {
+        this.handleRecognitionConflict(classified.kind, opts);
+        return this.recognitionActive;
+      }
       if (retryCount < 1 && typeof window !== 'undefined') {
         this.clearRestartTimer();
         this.recognitionRestartTimer = window.setTimeout(() => {
@@ -834,13 +982,17 @@ export class SpeechSyncController {
           ) {
             this.startPersistentRecognition(retryCount + 1);
           }
-        }, VOICE_RECOGNITION_RESTART_DELAY_MS);
+        }, SPEECH_CONFLICT_BACKOFF_MS);
         return true;
       }
-      this.stopRecognition();
-      opts.onStatusChange?.(false);
+      this.pauseRecognition('PAUSED');
+      opts.onConflictHint?.({
+        kind: 'audio-capture',
+        message: 'Microphone busy — tap Resume or continue in Chat.',
+        retrying: false,
+      });
       opts.onError?.('audio-capture');
-      return false;
+      return this.recognitionActive;
     }
   }
 
@@ -865,6 +1017,7 @@ export class SpeechSyncController {
     }
 
     this.clearRestartTimer();
+    this.clearConflictBackoffState();
     this.recognitionActive = true;
     this.recognitionPaused = false;
     this.loopState = 'LISTENING';
@@ -880,6 +1033,8 @@ export class SpeechSyncController {
     this.recognitionPaused = true;
     this.loopState = this.isSpeaking() ? 'SPEAKING' : targetState;
     this.clearRestartTimer();
+    this.clearConflictBackoffTimer();
+    this.pendingConflictBackoffUntilMs = 0;
     this.stopListeningKeepPersistentInstance();
   }
 
@@ -896,6 +1051,7 @@ export class SpeechSyncController {
     this.rapidEmptyEndsCount = 0;
     this.consecutiveNetworkErrors = 0;
     this.clearRestartTimer();
+    this.clearConflictBackoffState();
     this.startPersistentRecognition();
   }
 
@@ -908,6 +1064,7 @@ export class SpeechSyncController {
     this.consecutiveNetworkErrors = 0;
     this.rapidEmptyEndsCount = 0;
     this.clearRestartTimer();
+    this.clearConflictBackoffState();
     this.detachAndDestroyRecognition();
     this.recognitionOptions = null;
     this.resetTranscriptDeduplicationWindow();
