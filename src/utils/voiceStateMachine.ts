@@ -29,7 +29,7 @@ export type VoiceLoopEvent =
   | { type: 'TIME_EXHAUSTED' }
   | { type: 'SILENCE_TIMEOUT' };
 
-export const VOICE_RECOGNITION_RESTART_DELAY_MS = 200;
+export const VOICE_RECOGNITION_RESTART_DELAY_MS = 150;
 export const VOICE_TTS_TIMEOUT_MS = 5000;
 
 export function mapVoiceStateToUiStatus(state: VoiceLoopState): VoiceUiStatus {

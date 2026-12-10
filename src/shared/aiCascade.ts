@@ -16,7 +16,9 @@ import {
   GROQ_FAST_TIMEOUT_MS,
   HISTORY_CONTEXT_LIMIT,
   PRIMARY_GEMINI_TIMEOUT_MS,
+  extractProviderReplyText,
   fetchWithTimeout,
+  sanitizeAssistantReplyText,
   stripReasoningTags,
 } from './aiFailover';
 import { buildNovaSystemPrompt, type NovaCascadeProfile } from './novaPrompt';
@@ -155,10 +157,8 @@ export async function callGeminiCascade(params: {
     throw err;
   }
 
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const text = stripReasoningTags(data?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+  const data = (await res.json()) as unknown;
+  const text = sanitizeAssistantReplyText(extractProviderReplyText(data));
   if (!text) {
     throw new Error('GEMINI_EMPTY');
   }
@@ -243,10 +243,11 @@ export async function callOpenAICompat(
     throw err;
   }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const text = stripReasoningTags(data?.choices?.[0]?.message?.content || '');
+  const data = (await res.json()) as unknown;
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith('{')
+    ? stripReasoningTags(rawExtracted)
+    : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error(`${params.name}_EMPTY`);
   }
@@ -293,7 +294,10 @@ export async function callCloudflareAI(params: {
     }
   });
 
-  const text = stripReasoningTags(typeof res?.response === 'string' ? res.response : '');
+  const rawExtracted = extractProviderReplyText(res);
+  const text = rawExtracted.trim().startsWith('{')
+    ? stripReasoningTags(rawExtracted)
+    : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error('CF_AI_EMPTY');
   }
@@ -348,10 +352,11 @@ export async function callCohereChat(params: {
     throw err;
   }
 
-  const data = (await res.json()) as {
-    message?: { content?: Array<{ text?: string }> };
-  };
-  const text = stripReasoningTags(data?.message?.content?.[0]?.text || '');
+  const data = (await res.json()) as unknown;
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith('{')
+    ? stripReasoningTags(rawExtracted)
+    : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error('COHERE_EMPTY');
   }

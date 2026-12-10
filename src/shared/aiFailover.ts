@@ -21,13 +21,13 @@ export const GROQ_CHAT_MODELS = [
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 2800;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 3200;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 3000;
+export const GROQ_FAST_TIMEOUT_MS = 3600;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 4200;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 3800;
 export const PRIMARY_TTS_TIMEOUT_MS = 4500;
 export const FALLBACK_TTS_TIMEOUT_MS = 4500;
-export const HISTORY_CONTEXT_LIMIT = 8;
-export const AI_MAX_OUTPUT_TOKENS = 100;
+export const HISTORY_CONTEXT_LIMIT = 6;
+export const AI_MAX_OUTPUT_TOKENS = 160;
 export const CLOUDFLARE_AI_MAX_TOKENS = 220;
 export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
@@ -35,7 +35,7 @@ export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
 export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen3.8-27b';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
-export const CASCADE_PROVIDER_TIMEOUT_MS = 3200;
+export const CASCADE_PROVIDER_TIMEOUT_MS = 4000;
 export const CASCADE_VISION_TIMEOUT_MS = 6500;
 
 export interface CloudflareAiBinding {
@@ -227,6 +227,69 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
     msg.includes('etimedout') ||
     msg.includes('eai_again')
   );
+}
+
+/**
+ * Determines whether remaining sub-models of the SAME provider should be skipped
+ * immediately (so failover advances straight to the next provider instead of
+ * wasting timeout budget on an unauthorized/quota-exhausted key).
+ */
+export function shouldSkipRemainingProviderAttempts(params: {
+  provider: string;
+  currentModel?: string;
+  nextProvider?: string;
+  nextModel?: string;
+  error: unknown;
+  sameProvider429Count: number;
+}): boolean {
+  if (!params.nextProvider || params.nextProvider !== params.provider) {
+    return false;
+  }
+
+  const errObj =
+    params.error && typeof params.error === 'object'
+      ? (params.error as { status?: unknown; code?: unknown; message?: unknown })
+      : null;
+  const status =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.code === 'number'
+        ? errObj.code
+        : null;
+  const msg = (
+    params.error instanceof Error ? params.error.message : String(params.error || '')
+  ).toLowerCase();
+
+  // Bad / unauthorized / billing-disabled key -> immediately skip remaining models on this provider
+  if (
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    /\b(401|402|403)\b/.test(msg) ||
+    msg.includes('invalid_api_key') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('insufficient_quota') ||
+    msg.includes('billing')
+  ) {
+    return true;
+  }
+
+  // On Groq, hard daily/org quota exhaustion or 2+ 429s jumps straight to Mistral
+  if (params.provider === 'groq' && (status === 429 || /\b429\b/.test(msg))) {
+    if (
+      params.sameProvider429Count >= 2 ||
+      msg.includes('tokens per day') ||
+      msg.includes('requests per day') ||
+      msg.includes('daily') ||
+      msg.includes('tpd') ||
+      msg.includes('organization')
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -768,6 +831,115 @@ export function stripReasoningTags(rawText: string): string {
     .trim();
 }
 
+export function sanitizeAssistantReplyText(rawText: string): string {
+  const withoutThink = stripReasoningTags(rawText);
+  return withoutThink
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    .replace(/```/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[*•]\s+/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Extracts text safely across OpenAI-compat, Gemini, Cloudflare Workers AI, and Cohere v2 shapes.
+ */
+export function extractProviderReplyText(payload: unknown): string {
+  if (typeof payload === 'string') {
+    return stripReasoningTags(payload);
+  }
+  if (!payload || typeof payload !== 'object') {
+    return '';
+  }
+
+  const obj = payload as Record<string, unknown>;
+
+  const collectArrayText = (arr: unknown): string => {
+    if (!Array.isArray(arr)) return '';
+    return arr
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part) {
+          const txt = (part as { text?: unknown }).text;
+          return typeof txt === 'string' ? txt : '';
+        }
+        return '';
+      })
+      .join('');
+  };
+
+  // Cloudflare Workers AI (`{ response }`, `{ result: { response } }`)
+  if (typeof obj.response === 'string') {
+    return stripReasoningTags(obj.response);
+  }
+  if (obj.result && typeof obj.result === 'object') {
+    const resObj = obj.result as Record<string, unknown>;
+    if (typeof resObj.response === 'string') {
+      return stripReasoningTags(resObj.response);
+    }
+    if (typeof resObj.text === 'string') {
+      return stripReasoningTags(resObj.text);
+    }
+  }
+
+  // OpenAI / Groq / Mistral / OpenRouter (`{ choices: [{ message: { content } }] }`)
+  if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+    const first = obj.choices[0] as Record<string, unknown> | undefined;
+    const msg = first?.message as Record<string, unknown> | undefined;
+    if (typeof msg?.content === 'string') {
+      return stripReasoningTags(msg.content);
+    }
+    const contentArr = collectArrayText(msg?.content);
+    if (contentArr) {
+      return stripReasoningTags(contentArr);
+    }
+    if (typeof first?.text === 'string') {
+      return stripReasoningTags(first.text);
+    }
+  }
+
+  // Cohere v2 Chat (`{ message: { content: [{ text }] } }`)
+  if (obj.message && typeof obj.message === 'object') {
+    const msg = obj.message as Record<string, unknown>;
+    if (typeof msg.content === 'string') {
+      return stripReasoningTags(msg.content);
+    }
+    const cohereArr = collectArrayText(msg.content);
+    if (cohereArr) {
+      return stripReasoningTags(cohereArr);
+    }
+  }
+
+  // Gemini REST (`{ candidates: [{ content: { parts: [{ text }] } }] }`)
+  if (Array.isArray(obj.candidates) && obj.candidates.length > 0) {
+    const first = obj.candidates[0] as Record<string, unknown> | undefined;
+    const content = first?.content as Record<string, unknown> | undefined;
+    const gemText = collectArrayText(content?.parts);
+    if (gemText) {
+      return stripReasoningTags(gemText);
+    }
+  }
+
+  if (typeof obj.output_text === 'string') {
+    return stripReasoningTags(obj.output_text);
+  }
+  if (typeof obj.text === 'string') {
+    return stripReasoningTags(obj.text);
+  }
+  if (typeof obj.output === 'string') {
+    return stripReasoningTags(obj.output);
+  }
+  if (typeof obj.content === 'string') {
+    return stripReasoningTags(obj.content);
+  }
+
+  return '';
+}
+
 /**
  * Parses model output reliably into unified `{ transcript, reply, ... }` JSON
  * even when upstream wraps JSON in markdown fences or extra prose.
@@ -802,7 +974,7 @@ export function parseAiJsonTurnPayload(rawText: string): NormalizedAiTurnJson {
   }
 
   if (!obj) {
-    return { reply: trimmed };
+    return { reply: sanitizeAssistantReplyText(trimmed) };
   }
 
   const pickStr = (key: string): string | undefined =>
@@ -811,10 +983,11 @@ export function parseAiJsonTurnPayload(rawText: string): NormalizedAiTurnJson {
     obj?.[key] === null ? null : typeof obj?.[key] === 'string' ? (obj[key] as string) : undefined;
 
   const transcript = pickStr('transcript') ?? pickStr('userTranscript');
+  const rawReply = pickStr('reply') ?? pickStr('text') ?? pickStr('message') ?? '';
   return {
     transcript,
     userTranscript: pickStr('userTranscript') ?? transcript,
-    reply: pickStr('reply') ?? pickStr('text') ?? pickStr('message') ?? '',
+    reply: sanitizeAssistantReplyText(rawReply),
     emotionId: pickStr('emotionId'),
     secondaryEmotionId: pickStr('secondaryEmotionId'),
     detectedLanguage: pickStr('detectedLanguage'),

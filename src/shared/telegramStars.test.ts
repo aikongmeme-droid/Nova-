@@ -1266,10 +1266,10 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.ok(json.reply.includes("I'm doing great"));
     // Key #1 Gemini succeeded on first model, so reserve Groq MUST NOT be called
     assert.deepEqual(callSequence, ['gemini']);
-    // System prompt includes only last 8 messages (HIST_05..HIST_12), NOT HIST_01..HIST_04
+    // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
-    assert.ok(!geminiPayloadSerialized.includes('HIST_04'));
-    assert.ok(geminiPayloadSerialized.includes('HIST_05'));
+    assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
+    assert.ok(geminiPayloadSerialized.includes('HIST_07'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
     // Full conversation history (12 seeded + 2 new = 14) remains stored in NOVA_KV
     assert.equal(json.history.length, 14);

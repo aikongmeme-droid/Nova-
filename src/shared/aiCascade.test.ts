@@ -85,8 +85,8 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(chatAttempts.length, 14); // 5 Gemini + 5 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
   for (const attempt of chatAttempts) {
     assert.ok(
-      attempt.timeoutMs >= 2500 && attempt.timeoutMs <= 3500,
-      `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
+      attempt.timeoutMs >= 3500 && attempt.timeoutMs <= 4500,
+      `Expected fast 3500-4500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
     );
   }
   assert.equal(chatAttempts[10].provider, 'mistral');
@@ -137,7 +137,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
         messages?: Array<{ role: string; content: string }>;
       };
       assert.equal(body.model, 'command-a-03-2025');
-      // 1 system prompt + 8 bounded messages = 9 total
+      // 1 system prompt + 6 bounded messages = 7 total
       cohereMessagesCount = body.messages?.length || 0;
       return new Response(
         JSON.stringify({ message: { content: [{ text: 'Привет! Всё получилось через Cohere.' }] } }),
@@ -185,7 +185,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'cohere',
     ]);
     assert.equal(cfSeenMaxTokens, 220);
-    assert.equal(cohereMessagesCount, 9);
+    assert.equal(cohereMessagesCount, 7);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -364,6 +364,72 @@ test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge
     assert.equal(json.history[json.history.length - 1].language, 'ru-RU');
     assert.ok(visionCalls.includes('gemini'));
     assert.equal(visionCalls[visionCalls.length - 1], 'mistral');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('POST /api/chat fast-skips 401 Groq straight to Mistral without burning all 5 Groq models', async () => {
+  const originalFetch = globalThis.fetch;
+  const calledProviders: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('api.groq.com')) {
+      calledProviders.push('groq');
+      return new Response(JSON.stringify({ error: { message: 'invalid_api_key' } }), { status: 401 });
+    }
+    if (urlStr.includes('api.mistral.ai')) {
+      calledProviders.push('mistral');
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  transcript: 'Привет',
+                  reply: 'Привет! Быстро переключилась на резервный канал.',
+                  emotionId: 'friendlysmile',
+                  detectedLanguage: 'ru-RU',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const kv = createMockKv();
+    const botToken = '12345:FAST_SKIP_BOT';
+    const tgUserId = 77889911;
+    const initData = signTestTelegramInitData(botToken, tgUserId);
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          textInput: 'Привет',
+        }),
+      }),
+      {
+        NOVA_KV: kv,
+        TELEGRAM_BOT_TOKEN: botToken,
+        GROQ_API_KEY: 'bad-groq-key',
+        MISTRAL_API_KEY: 'good-mistral-key',
+      }
+    );
+
+    assert.equal(res?.status, 200);
+    const json = (await res!.json()) as { ok: boolean; provider: string; reply: string };
+    assert.equal(json.ok, true);
+    assert.equal(json.provider, 'mistral');
+    assert.deepEqual(calledProviders, ['groq', 'mistral']);
   } finally {
     globalThis.fetch = originalFetch;
   }

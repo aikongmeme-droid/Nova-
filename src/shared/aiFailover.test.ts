@@ -18,11 +18,14 @@ import {
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildGeminiLiveWebSocketUrls,
+  extractProviderReplyText,
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   parseAiJsonTurnPayload,
   restoreFailedTurnSeconds,
+  sanitizeAssistantReplyText,
+  shouldSkipRemainingProviderAttempts,
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
@@ -32,8 +35,8 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
     GROQ_API_KEY: 'single-groq-key',
   });
 
-  assert.equal(HISTORY_CONTEXT_LIMIT, 8);
-  assert.equal(AI_MAX_OUTPUT_TOKENS, 100);
+  assert.equal(HISTORY_CONTEXT_LIMIT, 6);
+  assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 220);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/qwen/qwen3.8-27b');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
@@ -52,9 +55,9 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-2.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3200);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 2800);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3200);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 4200);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 3600);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 4000);
   assert.equal(attempts.length, 10);
 
   // First 5 attempts: single-key Gemini free-tier cascade
@@ -63,7 +66,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 3200);
+  assert.equal(attempts[0].timeoutMs, 4200);
 
   assert.equal(attempts[1].provider, 'gemini');
   assert.equal(attempts[1].usedKey, 'key1');
@@ -88,7 +91,7 @@ test('buildAiChatAttempts strictly runs 5 single-key Gemini models first and 5 s
   assert.equal(attempts[5].apiKey, 'single-groq-key');
   assert.equal(attempts[5].label, 'groq_primary');
   assert.equal(attempts[5].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[5].timeoutMs, 2800);
+  assert.equal(attempts[5].timeoutMs, 3600);
 
   assert.equal(attempts[6].provider, 'groq');
   assert.equal(attempts[6].label, 'groq_secondary');
@@ -160,7 +163,7 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
-test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 8, and supports omitHistoryBlock', () => {
+test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
   const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${String(idx + 1).padStart(2, '0')}`,
@@ -186,8 +189,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('1–3 short spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
-  assert.ok(!voicePrompt.includes('MSG_02'));
-  assert.ok(voicePrompt.includes('MSG_03'));
+  assert.ok(!voicePrompt.includes('MSG_04'));
+  assert.ok(voicePrompt.includes('MSG_05'));
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
   assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
@@ -337,4 +340,77 @@ test('parseAiJsonTurnPayload handles fenced JSON, prose wrappers, userTranscript
 
   const empty = parseAiJsonTurnPayload('   ');
   assert.equal(empty.reply, '');
+});
+
+test('extractProviderReplyText & sanitizeAssistantReplyText normalize multi-provider payloads cleanly', () => {
+  assert.equal(
+    extractProviderReplyText({ result: { response: '<think>reasoning</think>\nПривет! Я тут.' } }),
+    'Привет! Я тут.'
+  );
+  assert.equal(
+    extractProviderReplyText({ message: { content: [{ text: 'Cohere chunk 1 ' }, { text: 'chunk 2' }] } }),
+    'Cohere chunk 1 chunk 2'
+  );
+  assert.equal(
+    extractProviderReplyText({
+      choices: [{ message: { content: [{ type: 'text', text: 'OpenAI array reply' }] } }],
+    }),
+    'OpenAI array reply'
+  );
+  assert.equal(
+    sanitizeAssistantReplyText('<think>hidden</think>\n### Header\n* **Bold** `code` text'),
+    'Header\nBold code text'
+  );
+});
+
+test('shouldSkipRemainingProviderAttempts fast-skips bad keys and exhausted quotas to next provider', () => {
+  assert.equal(
+    shouldSkipRemainingProviderAttempts({
+      provider: 'groq',
+      nextProvider: 'groq',
+      error: Object.assign(new Error('401 unauthorized'), { status: 401 }),
+      sameProvider429Count: 0,
+    }),
+    true
+  );
+  assert.equal(
+    shouldSkipRemainingProviderAttempts({
+      provider: 'groq',
+      nextProvider: 'groq',
+      error: Object.assign(new Error('429 rate limit'), { status: 429 }),
+      sameProvider429Count: 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldSkipRemainingProviderAttempts({
+      provider: 'groq',
+      nextProvider: 'groq',
+      error: Object.assign(new Error('429 rate limit'), { status: 429 }),
+      sameProvider429Count: 2,
+    }),
+    true
+  );
+  assert.equal(
+    shouldSkipRemainingProviderAttempts({
+      provider: 'gemini',
+      currentModel: 'gemini-2.5-flash',
+      nextProvider: 'gemini',
+      nextModel: 'gemma-3-27b-it',
+      error: Object.assign(new Error('429'), { status: 429 }),
+      sameProvider429Count: 2,
+    }),
+    false
+  );
+  assert.equal(
+    shouldSkipRemainingProviderAttempts({
+      provider: 'gemini',
+      currentModel: 'gemini-2.5-flash',
+      nextProvider: 'gemini',
+      nextModel: 'gemini-3.5-flash-lite',
+      error: Object.assign(new Error('API_KEY_INVALID'), { status: 403 }),
+      sameProvider429Count: 0,
+    }),
+    true
+  );
 });

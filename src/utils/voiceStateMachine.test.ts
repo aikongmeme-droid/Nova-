@@ -9,8 +9,8 @@ import {
   type VoiceLoopState,
 } from './voiceStateMachine';
 
-test('voiceStateMachine constants match 200ms SR restart and 5000ms TTS timeout', () => {
-  assert.equal(VOICE_RECOGNITION_RESTART_DELAY_MS, 200);
+test('voiceStateMachine constants match 150ms SR restart and 5000ms TTS timeout', () => {
+  assert.equal(VOICE_RECOGNITION_RESTART_DELAY_MS, 150);
   assert.equal(VOICE_TTS_TIMEOUT_MS, 5000);
 });
 

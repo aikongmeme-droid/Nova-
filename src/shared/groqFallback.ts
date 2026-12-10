@@ -1,6 +1,7 @@
 import {
   AI_MAX_OUTPUT_TOKENS,
   HISTORY_CONTEXT_LIMIT,
+  extractProviderReplyText,
   fetchWithTimeout,
   parseAiJsonTurnPayload,
 } from './aiFailover';
@@ -202,10 +203,8 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, 1-3 short 
     throw err;
   }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const rawText = (data.choices?.[0]?.message?.content || '{}').trim();
+  const data = (await res.json()) as unknown;
+  const rawText = extractProviderReplyText(data) || '{}';
   const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SpeechSyncController, unlockMobileSpeechSynthesis } from './speechSync';
+import {
+  SpeechSyncController,
+  sanitizeSpeechText,
+  unlockMobileSpeechSynthesis,
+} from './speechSync';
 
 interface MockUtterance {
   text: string;
@@ -303,4 +307,98 @@ test('SpeechSyncController prevents duplicate SpeechRecognition instances and su
   } finally {
     env.restore();
   }
+});
+
+test('SpeechSyncController keeps ONE persistent SpeechRecognition instance across turns, onend restarts, and InvalidStateError', async () => {
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: 5, autoEndDelayMs: 10 });
+  const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+  let spawnCount = 0;
+  let startCount = 0;
+  let stopCount = 0;
+  let throwInvalidStateOnNextStart = false;
+
+  type RecHandle = {
+    onresult: ((ev: unknown) => void) | null;
+    onend: (() => void) | null;
+  };
+  let recRef: RecHandle | null = null;
+
+  class MockPersistentSpeechRecognition {
+    lang = 'en-US';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    constructor() {
+      spawnCount += 1;
+    }
+    start() {
+      startCount += 1;
+      recRef = this;
+      if (throwInvalidStateOnNextStart) {
+        throwInvalidStateOnNextStart = false;
+        const err = new Error('recognition has already started');
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+    }
+    stop() {
+      stopCount += 1;
+    }
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockPersistentSpeechRecognition;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const transcripts: string[] = [];
+    controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: (t) => transcripts.push(t),
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(startCount, 1);
+
+    // Silence auto-stop onend in LISTENING -> restarts same instance without constructing a new one
+    (recRef as RecHandle | null)?.onend?.();
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(spawnCount, 1);
+    assert.equal(startCount, 2);
+
+    // Pause into THINKING -> SPEAKING -> back to LISTENING (simulating voice loop turn)
+    controller.pauseRecognition('THINKING');
+    assert.equal(stopCount, 1);
+    assert.equal(controller.getSessionState().hasRecognitionInstance, true);
+
+    await controller.speakWithSynthesis('**Great**, <think>skip me</think> keep going!', 'en-US');
+    assert.equal(env.spoken[0].text, 'Great, keep going!');
+
+    throwInvalidStateOnNextStart = true;
+    controller.resumeRecognition();
+    assert.equal(spawnCount, 1);
+    assert.equal(controller.getSessionState().isListening, true);
+
+    // Delayed result only ignored when NOT LISTENING; active LISTENING emits cleanly
+    (recRef as RecHandle | null)?.onresult?.({
+      resultIndex: 0,
+      results: [Object.assign([{ transcript: 'Turn two speech' }], { isFinal: true })],
+    });
+    assert.deepEqual(transcripts, ['Turn two speech']);
+
+    controller.stopRecognition();
+    assert.equal(controller.getSessionState().hasRecognitionInstance, false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('sanitizeSpeechText strips <think> tags and markdown symbols cleanly', () => {
+  assert.equal(
+    sanitizeSpeechText('<think>internal plan</think> **Hello** `Nova`! #1 *item*'),
+    'Hello Nova! 1 item'
+  );
 });

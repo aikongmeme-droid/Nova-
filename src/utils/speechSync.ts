@@ -1,3 +1,8 @@
+import {
+  VOICE_RECOGNITION_RESTART_DELAY_MS,
+  type VoiceLoopState,
+} from './voiceStateMachine';
+
 export interface VoiceLike {
   name: string;
   lang: string;
@@ -156,12 +161,52 @@ export interface SpeechSpeakResult {
 
 export const DEFAULT_TTS_START_TIMEOUT_MS = 1500;
 
+export function sanitizeSpeechText(raw: string): string {
+  return String(raw || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[`*_~#>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+let sharedAudioContext: AudioContext | null = null;
+
+function unlockWebAudioContextOnTap(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const win = window as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const AudioCtx = win.AudioContext ?? win.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+      sharedAudioContext = new AudioCtx();
+    }
+    if (sharedAudioContext.state === 'suspended') {
+      void sharedAudioContext.resume().catch(() => {});
+    }
+    if (typeof sharedAudioContext.createBuffer === 'function') {
+      const buffer = sharedAudioContext.createBuffer(1, 1, 22050);
+      const source = sharedAudioContext.createBufferSource();
+      source.buffer = buffer;
+      source.connect(sharedAudioContext.destination);
+      source.start(0);
+    }
+  } catch {
+    // ignore WebView AudioContext warmup restrictions
+  }
+}
+
 /**
- * Unlocks mobile WebView / iOS / Android Telegram speechSynthesis inside a synchronous
- * user click handler by cancelling stale queues, speaking a silent empty utterance,
- * and preloading voices.
+ * Unlocks mobile WebView / iOS / Android Telegram speechSynthesis + AudioContext
+ * inside a synchronous user click handler by resuming audio, cancelling stale
+ * queues, speaking a silent empty utterance, and preloading voices.
  */
 export function unlockMobileSpeechSynthesis(): void {
+  unlockWebAudioContextOnTap();
   if (
     typeof window === 'undefined' ||
     !('speechSynthesis' in window) ||
@@ -306,8 +351,8 @@ export function isSpeechSynthesisSupported(targetWindow?: unknown): boolean {
 }
 
 /**
- * Browser Web Speech API controller (SpeechRecognition STT + SpeechSynthesis TTS).
- * Zero external speech API keys or network calls required.
+ * Browser Web Speech API controller (persistent SpeechRecognition STT + SpeechSynthesis TTS).
+ * Keeps ONE SpeechRecognition instance alive per call session to eliminate repeated WebView mic prompts.
  */
 export class SpeechSyncController {
   private currentLang: string;
@@ -315,11 +360,16 @@ export class SpeechSyncController {
   private recognition: SpeechRecognitionInstanceLike | null = null;
   private recognitionActive = false;
   private recognitionPaused = false;
+  private recognitionStarted = false;
+  private loopState: VoiceLoopState = 'IDLE';
   private recognitionOptions: SpeechRecognitionStartOptions | null = null;
   private recognitionRestartTimer: number | null = null;
   private consecutiveNetworkErrors = 0;
   private rapidEmptyEndsCount = 0;
-  private lastSpawnStartedAtMs = 0;
+  private lastStartAttemptAtMs = 0;
+  private sessionWindowEpoch = 0;
+  private processedFinalIndices = new Set<number>();
+  private lastEmittedFinal = '';
   private permissionState: MicPermissionState = 'unknown';
   private micPermissionGranted = false;
   private isSpeakingNow = false;
@@ -396,6 +446,13 @@ export class SpeechSyncController {
     if (this.recognitionOptions) {
       this.recognitionOptions.lang = nextLang;
     }
+    if (this.recognition) {
+      try {
+        this.recognition.lang = nextLang;
+      } catch {
+        // ignore immutable lang updates while active
+      }
+    }
   }
 
   public isRecognitionRunning(): boolean {
@@ -408,6 +465,10 @@ export class SpeechSyncController {
 
   public isSpeaking(): boolean {
     return this.isSpeakingNow;
+  }
+
+  public setLoopState(next: VoiceLoopState): void {
+    this.loopState = next;
   }
 
   public setMicPermissionGranted(granted: boolean): void {
@@ -424,14 +485,20 @@ export class SpeechSyncController {
     isSpeaking: boolean;
     isPaused: boolean;
     hasRecognitionInstance: boolean;
+    loopState: VoiceLoopState;
   } {
     return {
       callActive: this.recognitionActive,
       micPermissionGranted: this.micPermissionGranted || this.permissionState === 'granted',
-      isListening: this.recognitionActive && !this.recognitionPaused && !this.isSpeakingNow,
+      isListening:
+        this.recognitionActive &&
+        !this.recognitionPaused &&
+        !this.isSpeakingNow &&
+        this.loopState === 'LISTENING',
       isSpeaking: this.isSpeakingNow,
       isPaused: this.recognitionPaused,
       hasRecognitionInstance: Boolean(this.recognition),
+      loopState: this.loopState,
     };
   }
 
@@ -458,9 +525,27 @@ export class SpeechSyncController {
     }
   }
 
-  private detachAndAbortRecognition(): void {
+  private resetTranscriptDeduplicationWindow(): void {
+    this.sessionWindowEpoch += 1;
+    this.processedFinalIndices.clear();
+    this.lastEmittedFinal = '';
+  }
+
+  private stopListeningKeepPersistentInstance(): void {
+    const rec = this.recognition;
+    if (!rec) return;
+    this.recognitionStarted = false;
+    try {
+      rec.stop();
+    } catch {
+      // ignore if already stopped
+    }
+  }
+
+  private detachAndDestroyRecognition(): void {
     const rec = this.recognition;
     this.recognition = null;
+    this.recognitionStarted = false;
     if (!rec) return;
     rec.onresult = null;
     rec.onerror = null;
@@ -482,30 +567,29 @@ export class SpeechSyncController {
     }
   }
 
-  private spawnRecognitionInstance(retryCount = 0): boolean {
-    if (!this.recognitionActive || this.recognitionPaused || this.isSpeakingNow || !this.recognitionOptions) {
-      return false;
+  private ensurePersistentRecognition(): SpeechRecognitionInstanceLike | null {
+    if (this.recognition) {
+      return this.recognition;
     }
     const Ctor = getSpeechRecognitionConstructor();
     if (!Ctor) {
       this.recognitionActive = false;
-      this.recognitionOptions.onError?.('unsupported');
-      return false;
+      this.loopState = 'IDLE';
+      this.recognitionOptions?.onError?.('unsupported');
+      return null;
     }
 
-    this.detachAndAbortRecognition();
-
-    const opts = this.recognitionOptions;
     let rec: SpeechRecognitionInstanceLike;
     try {
       rec = new Ctor();
     } catch {
       this.recognitionActive = false;
-      opts.onError?.('unsupported');
-      return false;
+      this.loopState = 'IDLE';
+      this.recognitionOptions?.onError?.('unsupported');
+      return null;
     }
 
-    const activeLang = (opts.lang ?? this.currentLang ?? '').trim();
+    const activeLang = (this.recognitionOptions?.lang ?? this.currentLang ?? '').trim();
     if (activeLang) {
       rec.lang = activeLang;
     }
@@ -513,25 +597,49 @@ export class SpeechSyncController {
     rec.interimResults = true;
     rec.maxAlternatives = 1;
 
-    const processedFinalIndices = new Set<number>();
-    let lastEmittedFinal = '';
-
     rec.onspeechstart = () => {
-      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused || this.isSpeakingNow) return;
+      if (
+        this.recognition !== rec ||
+        !this.recognitionActive ||
+        this.recognitionPaused ||
+        this.isSpeakingNow ||
+        this.loopState !== 'LISTENING'
+      ) {
+        return;
+      }
       this.rapidEmptyEndsCount = 0;
       this.setPermissionState('granted');
-      opts.onAudioActivity?.();
+      this.recognitionOptions?.onAudioActivity?.();
     };
 
     rec.onsoundstart = () => {
-      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused || this.isSpeakingNow) return;
+      if (
+        this.recognition !== rec ||
+        !this.recognitionActive ||
+        this.recognitionPaused ||
+        this.isSpeakingNow ||
+        this.loopState !== 'LISTENING'
+      ) {
+        return;
+      }
       this.rapidEmptyEndsCount = 0;
       this.setPermissionState('granted');
-      opts.onAudioActivity?.();
+      this.recognitionOptions?.onAudioActivity?.();
     };
 
     rec.onresult = (event) => {
-      if (this.recognition !== rec || !this.recognitionActive || this.recognitionPaused || this.isSpeakingNow) return;
+      if (
+        this.recognition !== rec ||
+        !this.recognitionActive ||
+        this.recognitionPaused ||
+        this.isSpeakingNow ||
+        this.loopState !== 'LISTENING'
+      ) {
+        return;
+      }
+      const opts = this.recognitionOptions;
+      if (!opts) return;
+
       this.rapidEmptyEndsCount = 0;
       this.setPermissionState('granted');
       const results = event?.results;
@@ -548,8 +656,8 @@ export class SpeechSyncController {
         const transcript = typeof alt?.transcript === 'string' ? alt.transcript.trim() : '';
         if (!transcript) continue;
         if (res.isFinal) {
-          if (!processedFinalIndices.has(i)) {
-            processedFinalIndices.add(i);
+          if (!this.processedFinalIndices.has(i)) {
+            this.processedFinalIndices.add(i);
             finalChunks.push(transcript);
           }
         } else {
@@ -564,8 +672,8 @@ export class SpeechSyncController {
 
       if (finalChunks.length > 0) {
         const combinedFinal = finalChunks.join(' ').trim();
-        if (combinedFinal && combinedFinal !== lastEmittedFinal) {
-          lastEmittedFinal = combinedFinal;
+        if (combinedFinal && combinedFinal !== this.lastEmittedFinal) {
+          this.lastEmittedFinal = combinedFinal;
           this.consecutiveNetworkErrors = 0;
           opts.onAudioActivity?.();
           opts.onFinalTranscript(combinedFinal);
@@ -575,67 +683,117 @@ export class SpeechSyncController {
 
     rec.onerror = (ev) => {
       if (this.recognition !== rec) return;
+      const opts = this.recognitionOptions;
       const code = String(ev?.error || '').toLowerCase();
       if (code === 'not-allowed' || code === 'service-not-allowed') {
         this.setPermissionState('denied');
         this.stopRecognition();
-        opts.onError?.('not-allowed');
+        opts?.onError?.('not-allowed');
         return;
       }
       if (code === 'audio-capture') {
         this.stopRecognition();
-        opts.onError?.('audio-capture');
+        opts?.onError?.('audio-capture');
         return;
       }
       if (code === 'network') {
         this.consecutiveNetworkErrors += 1;
         if (this.consecutiveNetworkErrors >= 3) {
           this.stopRecognition();
-          opts.onError?.('network');
+          opts?.onError?.('network');
         }
         return;
       }
-      // 'no-speech' and 'aborted' are non-fatal; onend restarts listening cleanly with backoff
+      // 'no-speech' and 'aborted' are non-fatal; onend restarts the persistent instance cleanly
     };
 
     rec.onend = () => {
       if (this.recognition !== rec) return;
-      this.recognition = null;
-      if (!this.recognitionActive || this.recognitionPaused || this.isSpeakingNow) {
+      this.recognitionStarted = false;
+      this.resetTranscriptDeduplicationWindow();
+      const opts = this.recognitionOptions;
+      if (
+        !this.recognitionActive ||
+        this.recognitionPaused ||
+        this.isSpeakingNow ||
+        this.loopState !== 'LISTENING'
+      ) {
         return;
       }
-      const elapsedSinceStartMs = Date.now() - this.lastSpawnStartedAtMs;
-      if (elapsedSinceStartMs < 600) {
+
+      const elapsedSinceStartMs = Date.now() - this.lastStartAttemptAtMs;
+      if (elapsedSinceStartMs < 250) {
         this.rapidEmptyEndsCount += 1;
       } else {
         this.rapidEmptyEndsCount = 0;
       }
-      if (this.rapidEmptyEndsCount >= 4) {
-        this.pauseRecognition();
-        opts.onAutoPause?.('rapid-end-loop');
+      if (this.rapidEmptyEndsCount >= 8) {
+        this.pauseRecognition('PAUSED');
+        opts?.onAutoPause?.('rapid-end-loop');
         return;
       }
+
       this.clearRestartTimer();
       const delayMs =
-        this.rapidEmptyEndsCount > 0
-          ? Math.min(2000, 150 * Math.pow(2, this.rapidEmptyEndsCount - 1))
+        this.rapidEmptyEndsCount > 1
+          ? Math.min(1200, VOICE_RECOGNITION_RESTART_DELAY_MS * Math.pow(2, this.rapidEmptyEndsCount - 1))
           : this.consecutiveNetworkErrors > 0
             ? 320
-            : 120;
+            : VOICE_RECOGNITION_RESTART_DELAY_MS;
+
       if (typeof window !== 'undefined') {
         this.recognitionRestartTimer = window.setTimeout(() => {
           this.recognitionRestartTimer = null;
-          if (this.recognitionActive && !this.recognitionPaused && !this.isSpeakingNow) {
-            this.spawnRecognitionInstance();
+          if (
+            this.recognition === rec &&
+            this.recognitionActive &&
+            !this.recognitionPaused &&
+            !this.isSpeakingNow &&
+            this.loopState === 'LISTENING'
+          ) {
+            this.startPersistentRecognition();
           }
         }, delayMs);
       }
     };
 
     this.recognition = rec;
+    return rec;
+  }
+
+  private startPersistentRecognition(retryCount = 0): boolean {
+    if (
+      !this.recognitionActive ||
+      this.recognitionPaused ||
+      this.isSpeakingNow ||
+      this.loopState !== 'LISTENING' ||
+      !this.recognitionOptions
+    ) {
+      return false;
+    }
+
+    const rec = this.ensurePersistentRecognition();
+    if (!rec) return false;
+
+    const opts = this.recognitionOptions;
+    const activeLang = (opts.lang ?? this.currentLang ?? '').trim();
+    if (activeLang) {
+      try {
+        rec.lang = activeLang;
+      } catch {
+        // ignore if engine locks lang until restart
+      }
+    }
+
+    if (this.recognitionStarted) {
+      return true;
+    }
+
     try {
-      this.lastSpawnStartedAtMs = Date.now();
+      this.resetTranscriptDeduplicationWindow();
+      this.lastStartAttemptAtMs = Date.now();
       rec.start();
+      this.recognitionStarted = true;
       opts.onStatusChange?.(true);
       return true;
     } catch (startErr) {
@@ -643,18 +801,28 @@ export class SpeechSyncController {
         startErr && typeof startErr === 'object' && 'name' in startErr
           ? String((startErr as { name?: unknown }).name || '')
           : '';
-      this.detachAndAbortRecognition();
-      if (errName === 'InvalidStateError' && retryCount < 1 && typeof window !== 'undefined') {
+      // Chrome / Telegram Android WebView throws InvalidStateError if recognition is already started.
+      if (errName === 'InvalidStateError') {
+        this.recognitionStarted = true;
+        opts.onStatusChange?.(true);
+        return true;
+      }
+      if (retryCount < 1 && typeof window !== 'undefined') {
         this.clearRestartTimer();
         this.recognitionRestartTimer = window.setTimeout(() => {
           this.recognitionRestartTimer = null;
-          if (this.recognitionActive && !this.recognitionPaused && !this.isSpeakingNow) {
-            this.spawnRecognitionInstance(retryCount + 1);
+          if (
+            this.recognitionActive &&
+            !this.recognitionPaused &&
+            !this.isSpeakingNow &&
+            this.loopState === 'LISTENING'
+          ) {
+            this.startPersistentRecognition(retryCount + 1);
           }
-        }, 180);
+        }, VOICE_RECOGNITION_RESTART_DELAY_MS);
         return true;
       }
-      this.recognitionActive = false;
+      this.stopRecognition();
       opts.onStatusChange?.(false);
       opts.onError?.('audio-capture');
       return false;
@@ -673,40 +841,46 @@ export class SpeechSyncController {
       const prevLang = (this.currentLang || '').trim();
       this.recognitionOptions = { ...options, lang: nextLang };
       this.currentLang = nextLang;
+      this.loopState = 'LISTENING';
       if (prevLang === nextLang) {
         return true;
       }
-      return this.spawnRecognitionInstance();
+      this.stopListeningKeepPersistentInstance();
+      return this.startPersistentRecognition();
     }
-    this.stopRecognition();
+
+    this.clearRestartTimer();
     this.recognitionActive = true;
     this.recognitionPaused = false;
+    this.loopState = 'LISTENING';
     this.consecutiveNetworkErrors = 0;
     this.rapidEmptyEndsCount = 0;
     this.recognitionOptions = { ...options, lang: nextLang };
     this.currentLang = nextLang;
-    return this.spawnRecognitionInstance();
+    return this.startPersistentRecognition();
   }
 
-  public pauseRecognition(): void {
+  public pauseRecognition(targetState: 'THINKING' | 'SPEAKING' | 'MUTED' | 'PAUSED' = 'THINKING'): void {
     if (!this.recognitionActive) return;
     this.recognitionPaused = true;
+    this.loopState = this.isSpeakingNow ? 'SPEAKING' : targetState;
     this.clearRestartTimer();
-    this.detachAndAbortRecognition();
+    this.stopListeningKeepPersistentInstance();
   }
 
   public resumeRecognition(nextLang?: string | null): void {
     if (!this.recognitionActive || !this.recognitionOptions) return;
     if (nextLang) {
-      this.currentLang = nextLang;
-      this.recognitionOptions.lang = nextLang;
+      this.setLanguage(nextLang);
     }
-    if (!this.recognitionPaused && this.recognition) return;
+    this.isSpeakingNow = false;
+    this.loopState = 'LISTENING';
+    if (!this.recognitionPaused && this.recognitionStarted && this.recognition) return;
     this.recognitionPaused = false;
     this.rapidEmptyEndsCount = 0;
     this.consecutiveNetworkErrors = 0;
     this.clearRestartTimer();
-    this.spawnRecognitionInstance();
+    this.startPersistentRecognition();
   }
 
   public stopRecognition(): void {
@@ -714,11 +888,13 @@ export class SpeechSyncController {
     const wasActive = this.recognitionActive || Boolean(this.recognition);
     this.recognitionActive = false;
     this.recognitionPaused = false;
+    this.loopState = 'IDLE';
     this.consecutiveNetworkErrors = 0;
     this.rapidEmptyEndsCount = 0;
     this.clearRestartTimer();
-    this.detachAndAbortRecognition();
+    this.detachAndDestroyRecognition();
     this.recognitionOptions = null;
+    this.resetTranscriptDeduplicationWindow();
     if (wasActive) {
       opts?.onStatusChange?.(false);
     }
@@ -739,11 +915,12 @@ export class SpeechSyncController {
       onProgress?: (progress: number) => void;
     }
   ): Promise<SpeechSpeakResult> {
+    const cleanSpeech = sanitizeSpeechText(text) || text.trim();
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
       typeof SpeechSynthesisUtterance === 'undefined' ||
-      !text.trim()
+      !cleanSpeech
     ) {
       const errorMessage = 'TTS unavailable: unsupported';
       options?.onError?.(errorMessage, 'unsupported');
@@ -758,8 +935,11 @@ export class SpeechSyncController {
 
     const availableVoices = this.getAvailableVoices();
     const targetLang = langOverride || this.currentLang || 'en-US';
-    if (this.recognitionActive && !this.recognitionPaused) {
-      this.pauseRecognition();
+    this.isSpeakingNow = true;
+    if (this.recognitionActive) {
+      this.pauseRecognition('SPEAKING');
+    } else {
+      this.loopState = 'SPEAKING';
     }
 
     // Settle any previous pending speak promise without issuing a redundant double cancel()
@@ -779,12 +959,12 @@ export class SpeechSyncController {
       this.isSpeakingNow = true;
       const estimatedMs = Math.min(
         maxTimeoutMs,
-        Math.max(1400, Math.round((text.length * 88) / rate))
+        Math.max(1400, Math.round((cleanSpeech.length * 88) / rate))
       );
       const startedAt = Date.now();
       let boundarySeen = false;
 
-      const utterance = new SpeechSynthesisUtterance(text);
+      const utterance = new SpeechSynthesisUtterance(cleanSpeech);
       utterance.lang = targetLang;
       utterance.rate = rate;
       utterance.pitch = pitch;
@@ -812,6 +992,9 @@ export class SpeechSyncController {
         if (this.activeSynthCleanup === cleanupProxy) {
           this.activeSynthCleanup = null;
           this.isSpeakingNow = false;
+          if (!this.recognitionActive) {
+            this.loopState = 'IDLE';
+          }
         }
         window.clearTimeout(safetyTimer);
         window.clearTimeout(startWatchdogTimer);
@@ -865,7 +1048,7 @@ export class SpeechSyncController {
         utterance.onboundary = (ev) => {
           if (settled || typeof ev.charIndex !== 'number') return;
           boundarySeen = true;
-          options.onProgress?.(Math.min(1, Math.max(0, ev.charIndex / Math.max(1, text.length))));
+          options.onProgress?.(Math.min(1, Math.max(0, ev.charIndex / Math.max(1, cleanSpeech.length))));
         };
       }
 
@@ -932,6 +1115,9 @@ export class SpeechSyncController {
     const cleanup = this.activeSynthCleanup;
     this.activeSynthCleanup = null;
     cleanup?.(true);
+    if (!this.recognitionActive) {
+      this.loopState = 'IDLE';
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }

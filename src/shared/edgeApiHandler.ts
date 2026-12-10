@@ -66,6 +66,7 @@ import {
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildAiVisionAttempts,
+  extractProviderReplyText,
   fetchWithTimeout,
   formatFriendlyAiError,
   hasAnyAiProviderConfigured,
@@ -73,6 +74,7 @@ import {
   isRetryableAiStatus,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
+  shouldSkipRemainingProviderAttempts,
 } from './aiFailover';
 import {
   callCloudflareAI,
@@ -2233,7 +2235,7 @@ async function callSingleGeminiChatEdge(params: {
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}').trim();
+  const rawText = (extractProviderReplyText(data) || '{}').trim();
   const parsed = parseAiJsonTurnPayload(rawText);
 
   const reply = (parsed.reply || '').trim();
@@ -2466,9 +2468,15 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const maxCascadeTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
 
   let lastError: unknown;
+  let currentProviderName: string | null = null;
+  let sameProvider429Count = 0;
 
   for (let i = 0; i < effectiveAttempts.length; i++) {
     const attempt = effectiveAttempts[i];
+    if (attempt.provider !== currentProviderName) {
+      currentProviderName = attempt.provider;
+      sameProvider429Count = 0;
+    }
     const hasNext = i < effectiveAttempts.length - 1;
     try {
       if (attempt.provider === 'gemini') {
@@ -2599,8 +2607,29 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       };
     } catch (err) {
       lastError = err;
+      const errStatus =
+        err && typeof err === 'object' && 'status' in err
+          ? (err as { status?: unknown }).status
+          : undefined;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (errStatus === 429 || /\b429\b/.test(errMsg)) {
+        sameProvider429Count += 1;
+      }
       if (!hasNext) {
         throw err;
+      }
+      while (
+        i + 1 < effectiveAttempts.length &&
+        shouldSkipRemainingProviderAttempts({
+          provider: attempt.provider,
+          currentModel: attempt.model,
+          nextProvider: effectiveAttempts[i + 1]?.provider,
+          nextModel: effectiveAttempts[i + 1]?.model,
+          error: err,
+          sameProvider429Count,
+        })
+      ) {
+        i += 1;
       }
     }
   }
@@ -4376,6 +4405,7 @@ export async function handleEdgeApiRequest(
         200
       );
     } catch (err) {
+      console.error('[NOVA /api/chat] Handler error:', formatFriendlyAiError(err));
       const currentBal = recordForError ? formatRecordBalance(recordForError) : undefined;
       return edgeJsonResponse(
         {

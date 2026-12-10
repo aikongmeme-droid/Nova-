@@ -69,10 +69,12 @@ import {
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildAiVisionAttempts,
+  extractProviderReplyText,
   formatFriendlyAiError,
   isRetryableAiFailure,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
+  shouldSkipRemainingProviderAttempts,
 } from '../src/shared/aiFailover';
 import {
   callCloudflareAI,
@@ -154,20 +156,51 @@ async function withTimeout<T>(
 }
 
 async function executeOrderedAttempts<T>(
-  attempts: Array<{ label: string; run: () => Promise<T> }>
+  attempts: Array<{ label: string; provider?: string; model?: string; run: () => Promise<T> }>
 ): Promise<T> {
   if (attempts.length === 0) {
     throw new Error('AI service is not configured on the server.');
   }
   let lastError: unknown;
+  let currentProviderName: string | null = null;
+  let sameProvider429Count = 0;
+
   for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const provider = attempt.provider || '';
+    if (provider !== currentProviderName) {
+      currentProviderName = provider;
+      sameProvider429Count = 0;
+    }
     const hasNext = i < attempts.length - 1;
     try {
-      return await attempts[i].run();
+      return await attempt.run();
     } catch (err) {
       lastError = err;
+      const errStatus =
+        err && typeof err === 'object' && 'status' in err
+          ? (err as { status?: unknown }).status
+          : undefined;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (errStatus === 429 || /\b429\b/.test(errMsg)) {
+        sameProvider429Count += 1;
+      }
       if (!hasNext) {
         throw err;
+      }
+      while (
+        provider &&
+        i + 1 < attempts.length &&
+        shouldSkipRemainingProviderAttempts({
+          provider,
+          currentModel: attempt.model,
+          nextProvider: attempts[i + 1]?.provider,
+          nextModel: attempts[i + 1]?.model,
+          error: err,
+          sameProvider429Count,
+        })
+      ) {
+        i += 1;
       }
     }
   }
@@ -477,6 +510,8 @@ export async function runNovaChatTurn(params: {
   const parsed = await executeOrderedAttempts(
     effectiveAttempts.map((attempt) => ({
       label: attempt.label,
+      provider: attempt.provider,
+      model: attempt.model,
       run: async () => {
         if (attempt.provider === 'gemini') {
           const client = getAiClient(attempt.apiKey);
@@ -525,7 +560,7 @@ export async function runNovaChatTurn(params: {
             attempt.timeoutMs,
             attempt.label
           );
-          const rawText = (response.text ?? '{}').trim();
+          const rawText = (extractProviderReplyText(response) || (response.text ?? '{}')).trim();
           const parsedObj = parseAiJsonTurnPayload(rawText);
           if (!parsedObj.reply && !(params.audioBase64 && !params.textInput?.trim() && !hasImage)) {
             throw new Error('Gemini returned empty reply');

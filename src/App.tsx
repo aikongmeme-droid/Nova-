@@ -60,6 +60,12 @@ import {
   isSpeechSynthesisSupported,
   queryMicPermissionState,
 } from './utils/speechSync';
+import {
+  acquireMicStreamSingleton,
+  hasActiveMicStream,
+  releaseMicStreamSingleton,
+  setMicStreamMuted,
+} from './utils/micStreamSingleton';
 import type { VoiceInitPhase } from './utils/voicePipeline';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
 import {
@@ -182,9 +188,8 @@ export default function App() {
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
 
-  // Web Speech API controller, single long-lived mic stream & buffered D1 sync refs
+  // Web Speech API controller & buffered D1 sync refs (mic stream lives in module singleton)
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
-  const activeMicStreamRef = useRef<MediaStream | null>(null);
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
   const micPermissionGrantedRef = useRef<boolean>(false);
   const practiceLanguageVersionRef = useRef<number>(0);
@@ -454,63 +459,26 @@ export default function App() {
   }, []);
 
   const releaseActiveMicStream = useCallback(() => {
-    const stream = activeMicStreamRef.current;
-    activeMicStreamRef.current = null;
-    if (!stream) return;
-    try {
-      for (const track of stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore already-stopped track errors
-        }
-      }
-    } catch {
-      // ignore stream cleanup errors
-    }
+    releaseMicStreamSingleton();
   }, []);
 
   const acquireSingleMicStream = useCallback(async (): Promise<{
     ok: boolean;
     errorCode?: 'not-allowed' | 'audio-capture';
   }> => {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function'
-    ) {
-      return { ok: true };
-    }
-    const existing = activeMicStreamRef.current;
-    try {
-      if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
-        micPermissionGrantedRef.current = true;
-        speechSyncRef.current.setMicPermissionGranted(true);
-        return { ok: true };
-      }
-    } catch {
-      // fall through to re-acquire
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      activeMicStreamRef.current = stream;
+    const res = await acquireMicStreamSingleton();
+    if (res.ok) {
       micPermissionGrantedRef.current = true;
       speechSyncRef.current.setMicPermissionGranted(true);
       setMicPermission('granted');
       return { ok: true };
-    } catch (err) {
-      const errName =
-        err && typeof err === 'object' && 'name' in err
-          ? String((err as { name?: unknown }).name || '')
-          : '';
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
-        micPermissionGrantedRef.current = false;
-        setMicPermission('denied');
-        return { ok: false, errorCode: 'not-allowed' };
-      }
-      return { ok: false, errorCode: 'audio-capture' };
     }
+    if (res.errorCode === 'not-allowed') {
+      micPermissionGrantedRef.current = false;
+      setMicPermission('denied');
+      return { ok: false, errorCode: 'not-allowed' };
+    }
+    return { ok: false, errorCode: 'audio-capture' };
   }, []);
 
   const stopAllAudioPipeline = useCallback(
@@ -521,7 +489,7 @@ export default function App() {
         isActiveRef.current ||
         activeServerSessionStartedRef.current ||
         speechSyncRef.current.isRecognitionRunning() ||
-        Boolean(activeMicStreamRef.current) ||
+        hasActiveMicStream() ||
         hasUnsyncedStateRef.current ||
         callElapsedSecondsRef.current > 0;
 
@@ -591,6 +559,7 @@ export default function App() {
                     ? 'LISTENING'
                     : 'IDLE';
         voiceStateRef.current = mappedState;
+        speechSyncRef.current.setLoopState(mappedState);
         setVoiceState(mappedState);
       };
 
@@ -623,6 +592,7 @@ export default function App() {
         stopRequested: !isActiveRef.current && event.type !== 'START_SESSION',
       });
       voiceStateRef.current = nextState;
+      speechSyncRef.current.setLoopState(nextState);
       setVoiceState(nextState);
       const nextStatus = mapVoiceStateToUiStatus(nextState);
       statusRef.current = nextStatus;
@@ -1096,6 +1066,62 @@ export default function App() {
     }
   }, []);
 
+  const tryPlayServerTtsFallback = useCallback(
+    async (
+      text: string,
+      language: string,
+      emotion?: string | null,
+      shouldContinue?: () => boolean
+    ): Promise<boolean> => {
+      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
+      if (!sessionToken && !tgInitData && !telegramUserId) {
+        return false;
+      }
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          signal: AbortSignal.timeout(7000),
+          body: JSON.stringify({
+            userId,
+            telegram_user_id: telegramUserId,
+            tgInitData,
+            text,
+            language,
+            emotion: emotion || undefined,
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json().catch(() => null)) as {
+          audioBase64?: string;
+          mimeType?: string;
+        } | null;
+        if (!data?.audioBase64 || (shouldContinue && !shouldContinue())) {
+          return false;
+        }
+        stopFallbackAudio();
+        const audio = new Audio(
+          `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`
+        );
+        fallbackAudioRef.current = audio;
+        await new Promise<void>((resolve, reject) => {
+          audio.onended = () => resolve();
+          audio.onerror = () => reject(new Error('Fallback audio failed'));
+          void audio.play().catch(reject);
+        });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        stopFallbackAudio();
+      }
+    },
+    [stopFallbackAudio]
+  );
+
   const runTurnRequest = useCallback(
     async (payload: {
       textInput?: string;
@@ -1189,11 +1215,27 @@ export default function App() {
           });
         } catch {
           refundFailedHeldTurnSeconds();
+          const baseLang = (activePracticeLang || 'en').toLowerCase().split(/[-_]/)[0];
+          const fallbackLine =
+            baseLang === 'ru'
+              ? 'Извини, связь прервалась на секунду. Повтори, пожалуйста?'
+              : baseLang === 'uz'
+                ? 'Kechirasiz, aloqa bir soniya uzildi. Yana bir bor aytib bering?'
+                : 'Sorry, connection glitched for a second. Could you say that again?';
+          setSubtitleText(fallbackLine);
           if (
             payload.fromVoiceSession &&
             isActiveRef.current &&
             balanceRef.current.totalSecondsRemaining > 0
           ) {
+            if (isSpeechSynthesisSupported()) {
+              await speechSyncRef.current
+                .speakWithSynthesis(fallbackLine, activePracticeLang, {
+                  startTimeoutMs: 1200,
+                  maxDurationMs: 5000,
+                })
+                .catch(() => {});
+            }
             dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
@@ -1218,13 +1260,31 @@ export default function App() {
           return;
         }
 
-        if (!res.ok || data.ok === false) {
+        if (!res.ok || data.ok === false || (typeof data.reply === 'string' && !data.reply.trim() && !data.ignored)) {
           refundFailedHeldTurnSeconds();
+          const baseLang = (activePracticeLang || 'en').toLowerCase().split(/[-_]/)[0];
+          const fallbackLine =
+            typeof data.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : baseLang === 'ru'
+                ? 'Извини, не расслышала из-за сбоя сети. Повтори, пожалуйста!'
+                : baseLang === 'uz'
+                  ? 'Kechirasiz, tarmoq uzilib qoldi. Yana bir bor aytib bering!'
+                  : 'Sorry, I missed that due to a brief connection hiccup. Say that again?';
+          setSubtitleText(fallbackLine);
           if (
             payload.fromVoiceSession &&
             isActiveRef.current &&
             balanceRef.current.totalSecondsRemaining > 0
           ) {
+            if (isSpeechSynthesisSupported()) {
+              await speechSyncRef.current
+                .speakWithSynthesis(fallbackLine, activePracticeLang, {
+                  startTimeoutMs: 1200,
+                  maxDurationMs: 5000,
+                })
+                .catch(() => {});
+            }
             dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
             applyEmotionState('activelistening');
           } else if (!isActiveRef.current) {
@@ -1423,7 +1483,26 @@ export default function App() {
                 errorMessage: 'No device voice installed',
               })
         )
-          .then((speakResult) => {
+          .then(async (speakResult) => {
+            if (
+              speakResult &&
+              !speakResult.completed &&
+              speakResult.reason !== 'cancelled' &&
+              isActiveRef.current &&
+              voiceSessionSeqRef.current === turnSessionSeq
+            ) {
+              const playedFallback = await tryPlayServerTtsFallback(
+                data.reply,
+                replyLang,
+                resolvedPrimaryId,
+                () => isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq
+              );
+              if (playedFallback && voiceSessionSeqRef.current === turnSessionSeq) {
+                setSubtitleNeedsTapToHear(false);
+                setSubtitleTtsError(null);
+                return;
+              }
+            }
             if (
               (speakResult?.reason === 'start-timeout' ||
                 speakResult?.reason === 'error' ||
@@ -1468,7 +1547,7 @@ export default function App() {
         }
       }
     },
-    [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline]
+    [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline, stopFallbackAudio, tryPlayServerTtsFallback]
   );
 
   const startVoiceConversation = useCallback(async () => {
@@ -1769,6 +1848,7 @@ export default function App() {
       }
       speechSyncRef.current.unlockAudioOnTap();
       dismissMicToast();
+      setMicStreamMuted(false);
       const mySeq = voiceSessionSeqRef.current;
       void (async () => {
         const streamRes = await acquireSingleMicStream();
@@ -1798,9 +1878,9 @@ export default function App() {
     }
 
     inFlightVoiceTurnRef.current = false;
-    speechSyncRef.current.pauseRecognition();
+    setMicStreamMuted(true);
+    speechSyncRef.current.pauseRecognition('MUTED');
     speechSyncRef.current.cancelSynthesis();
-    releaseActiveMicStream();
     setAudioLevel(0);
     silenceTrackerRef.current.reset();
     dispatchVoiceEvent({ type: 'MUTE_MIC' });
@@ -1850,62 +1930,6 @@ export default function App() {
     stopAllAudioPipeline,
     syncStatus,
   ]);
-
-  const tryPlayServerTtsFallback = useCallback(
-    async (
-      text: string,
-      language: string,
-      emotion?: string | null,
-      shouldContinue?: () => boolean
-    ): Promise<boolean> => {
-      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-      if (!sessionToken && !tgInitData && !telegramUserId) {
-        return false;
-      }
-      try {
-        const res = await fetch('/api/tts', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-          },
-          signal: AbortSignal.timeout(7000),
-          body: JSON.stringify({
-            userId,
-            telegram_user_id: telegramUserId,
-            tgInitData,
-            text,
-            language,
-            emotion: emotion || undefined,
-          }),
-        });
-        if (!res.ok) return false;
-        const data = (await res.json().catch(() => null)) as {
-          audioBase64?: string;
-          mimeType?: string;
-        } | null;
-        if (!data?.audioBase64 || (shouldContinue && !shouldContinue())) {
-          return false;
-        }
-        stopFallbackAudio();
-        const audio = new Audio(
-          `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`
-        );
-        fallbackAudioRef.current = audio;
-        await new Promise<void>((resolve, reject) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => reject(new Error('Fallback audio failed'));
-          void audio.play().catch(reject);
-        });
-        return true;
-      } catch {
-        return false;
-      } finally {
-        stopFallbackAudio();
-      }
-    },
-    [stopFallbackAudio]
-  );
 
   const handleReplaySubtitle = useCallback(async () => {
     const replyText = lastAiReplyRef.current?.text || subtitleText.trim();

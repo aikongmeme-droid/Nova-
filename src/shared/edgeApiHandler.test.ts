@@ -331,7 +331,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, undefined);
     assert.equal(genCfg.thinkingConfig, undefined);
-    assert.equal(genCfg.maxOutputTokens, 100);
+    assert.equal(genCfg.maxOutputTokens, 160);
   } finally {
     globalThis.fetch = originalFetch;
   }

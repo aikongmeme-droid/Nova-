@@ -28,13 +28,13 @@ var GROQ_CHAT_MODELS = [
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 2800;
-var PRIMARY_GEMINI_TIMEOUT_MS = 3200;
-var FALLBACK_GEMINI_TIMEOUT_MS = 3e3;
+var GROQ_FAST_TIMEOUT_MS = 3600;
+var PRIMARY_GEMINI_TIMEOUT_MS = 4200;
+var FALLBACK_GEMINI_TIMEOUT_MS = 3800;
 var PRIMARY_TTS_TIMEOUT_MS = 4500;
 var FALLBACK_TTS_TIMEOUT_MS = 4500;
-var HISTORY_CONTEXT_LIMIT = 8;
-var AI_MAX_OUTPUT_TOKENS = 100;
+var HISTORY_CONTEXT_LIMIT = 6;
+var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 220;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
@@ -42,7 +42,7 @@ var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
 var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/qwen/qwen3.8-27b";
 var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
 var DEFAULT_COHERE_MODEL = "command-a-03-2025";
-var CASCADE_PROVIDER_TIMEOUT_MS = 3200;
+var CASCADE_PROVIDER_TIMEOUT_MS = 4e3;
 var CASCADE_VISION_TIMEOUT_MS = 6500;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -81,6 +81,23 @@ function isRetryableAiFailure(errOrStatus) {
   const msg = (errOrStatus instanceof Error ? errOrStatus.message : String(errOrStatus || "")).toLowerCase();
   if (!msg) return false;
   return /\b(404|408|429|500|502|503|504)\b/.test(msg) || msg.includes("model_not_found") || msg.includes("ai_timeout") || msg.includes("timeout") || msg.includes("timed out") || msg.includes("timeouterror") || msg.includes("aborterror") || msg.includes("aborted") || msg.includes("deadline_exceeded") || msg.includes("unavailable") || msg.includes("resource_exhausted") || msg.includes("high demand") || msg.includes("overloaded") || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota") || msg.includes("fetch failed") || msg.includes("networkerror") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("eai_again");
+}
+function shouldSkipRemainingProviderAttempts(params) {
+  if (!params.nextProvider || params.nextProvider !== params.provider) {
+    return false;
+  }
+  const errObj = params.error && typeof params.error === "object" ? params.error : null;
+  const status = typeof errObj?.status === "number" ? errObj.status : typeof errObj?.code === "number" ? errObj.code : null;
+  const msg = (params.error instanceof Error ? params.error.message : String(params.error || "")).toLowerCase();
+  if (status === 401 || status === 402 || status === 403 || /\b(401|402|403)\b/.test(msg) || msg.includes("invalid_api_key") || msg.includes("api_key_invalid") || msg.includes("permission_denied") || msg.includes("insufficient_quota") || msg.includes("billing")) {
+    return true;
+  }
+  if (params.provider === "groq" && (status === 429 || /\b429\b/.test(msg))) {
+    if (params.sameProvider429Count >= 2 || msg.includes("tokens per day") || msg.includes("requests per day") || msg.includes("daily") || msg.includes("tpd") || msg.includes("organization")) {
+      return true;
+    }
+  }
+  return false;
 }
 function buildAiChatAttempts(env) {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -395,6 +412,87 @@ function formatFriendlyAiError(err) {
 function stripReasoningTags(rawText) {
   return String(rawText || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/gi, "").trim();
 }
+function sanitizeAssistantReplyText(rawText) {
+  const withoutThink = stripReasoningTags(rawText);
+  return withoutThink.replace(/```[a-zA-Z0-9_-]*\s*/g, "").replace(/```/g, "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/^\s*[*•]\s+/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+function extractProviderReplyText(payload) {
+  if (typeof payload === "string") {
+    return stripReasoningTags(payload);
+  }
+  if (!payload || typeof payload !== "object") {
+    return "";
+  }
+  const obj = payload;
+  const collectArrayText = (arr) => {
+    if (!Array.isArray(arr)) return "";
+    return arr.map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && "text" in part) {
+        const txt = part.text;
+        return typeof txt === "string" ? txt : "";
+      }
+      return "";
+    }).join("");
+  };
+  if (typeof obj.response === "string") {
+    return stripReasoningTags(obj.response);
+  }
+  if (obj.result && typeof obj.result === "object") {
+    const resObj = obj.result;
+    if (typeof resObj.response === "string") {
+      return stripReasoningTags(resObj.response);
+    }
+    if (typeof resObj.text === "string") {
+      return stripReasoningTags(resObj.text);
+    }
+  }
+  if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+    const first = obj.choices[0];
+    const msg = first?.message;
+    if (typeof msg?.content === "string") {
+      return stripReasoningTags(msg.content);
+    }
+    const contentArr = collectArrayText(msg?.content);
+    if (contentArr) {
+      return stripReasoningTags(contentArr);
+    }
+    if (typeof first?.text === "string") {
+      return stripReasoningTags(first.text);
+    }
+  }
+  if (obj.message && typeof obj.message === "object") {
+    const msg = obj.message;
+    if (typeof msg.content === "string") {
+      return stripReasoningTags(msg.content);
+    }
+    const cohereArr = collectArrayText(msg.content);
+    if (cohereArr) {
+      return stripReasoningTags(cohereArr);
+    }
+  }
+  if (Array.isArray(obj.candidates) && obj.candidates.length > 0) {
+    const first = obj.candidates[0];
+    const content = first?.content;
+    const gemText = collectArrayText(content?.parts);
+    if (gemText) {
+      return stripReasoningTags(gemText);
+    }
+  }
+  if (typeof obj.output_text === "string") {
+    return stripReasoningTags(obj.output_text);
+  }
+  if (typeof obj.text === "string") {
+    return stripReasoningTags(obj.text);
+  }
+  if (typeof obj.output === "string") {
+    return stripReasoningTags(obj.output);
+  }
+  if (typeof obj.content === "string") {
+    return stripReasoningTags(obj.content);
+  }
+  return "";
+}
 function parseAiJsonTurnPayload(rawText) {
   const trimmed = stripReasoningTags(rawText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   if (!trimmed) {
@@ -417,15 +515,16 @@ function parseAiJsonTurnPayload(rawText) {
     }
   }
   if (!obj) {
-    return { reply: trimmed };
+    return { reply: sanitizeAssistantReplyText(trimmed) };
   }
   const pickStr = (key) => typeof obj?.[key] === "string" ? obj[key] : void 0;
   const pickNullableStr = (key) => obj?.[key] === null ? null : typeof obj?.[key] === "string" ? obj[key] : void 0;
   const transcript = pickStr("transcript") ?? pickStr("userTranscript");
+  const rawReply = pickStr("reply") ?? pickStr("text") ?? pickStr("message") ?? "";
   return {
     transcript,
     userTranscript: pickStr("userTranscript") ?? transcript,
-    reply: pickStr("reply") ?? pickStr("text") ?? pickStr("message") ?? "",
+    reply: sanitizeAssistantReplyText(rawReply),
     emotionId: pickStr("emotionId"),
     secondaryEmotionId: pickStr("secondaryEmotionId"),
     detectedLanguage: pickStr("detectedLanguage"),
@@ -4997,7 +5096,8 @@ async function callOpenAICompat(params) {
     throw err;
   }
   const data = await res.json();
-  const text = stripReasoningTags(data?.choices?.[0]?.message?.content || "");
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error(`${params.name}_EMPTY`);
   }
@@ -5034,7 +5134,8 @@ async function callCloudflareAI(params) {
       clearTimeout(timer);
     }
   });
-  const text = stripReasoningTags(typeof res?.response === "string" ? res.response : "");
+  const rawExtracted = extractProviderReplyText(res);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error("CF_AI_EMPTY");
   }
@@ -5077,7 +5178,8 @@ async function callCohereChat(params) {
     throw err;
   }
   const data = await res.json();
-  const text = stripReasoningTags(data?.message?.content?.[0]?.text || "");
+  const rawExtracted = extractProviderReplyText(data);
+  const text = rawExtracted.trim().startsWith("{") ? stripReasoningTags(rawExtracted) : sanitizeAssistantReplyText(rawExtracted);
   if (!text) {
     throw new Error("COHERE_EMPTY");
   }
@@ -5217,7 +5319,7 @@ ${userText}`;
     throw err;
   }
   const data = await res.json();
-  const rawText = (data.choices?.[0]?.message?.content || "{}").trim();
+  const rawText = extractProviderReplyText(data) || "{}";
   const parsed = parseAiJsonTurnPayload(rawText);
   const reply = (parsed.reply || "").trim();
   if (!reply && !(params.audioBase64 && !params.textInput)) {
@@ -5597,14 +5699,37 @@ async function executeOrderedAttempts(attempts) {
     throw new Error("AI service is not configured on the server.");
   }
   let lastError;
+  let currentProviderName = null;
+  let sameProvider429Count = 0;
   for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const provider = attempt.provider || "";
+    if (provider !== currentProviderName) {
+      currentProviderName = provider;
+      sameProvider429Count = 0;
+    }
     const hasNext = i < attempts.length - 1;
     try {
-      return await attempts[i].run();
+      return await attempt.run();
     } catch (err) {
       lastError = err;
+      const errStatus = err && typeof err === "object" && "status" in err ? err.status : void 0;
+      const errMsg = err instanceof Error ? err.message : String(err || "");
+      if (errStatus === 429 || /\b429\b/.test(errMsg)) {
+        sameProvider429Count += 1;
+      }
       if (!hasNext) {
         throw err;
+      }
+      while (provider && i + 1 < attempts.length && shouldSkipRemainingProviderAttempts({
+        provider,
+        currentModel: attempt.model,
+        nextProvider: attempts[i + 1]?.provider,
+        nextModel: attempts[i + 1]?.model,
+        error: err,
+        sameProvider429Count
+      })) {
+        i += 1;
       }
     }
   }
@@ -5810,6 +5935,8 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
   const parsed = await executeOrderedAttempts(
     effectiveAttempts.map((attempt) => ({
       label: attempt.label,
+      provider: attempt.provider,
+      model: attempt.model,
       run: async () => {
         if (attempt.provider === "gemini") {
           const client = getAiClient(attempt.apiKey);
@@ -5850,7 +5977,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
             attempt.timeoutMs,
             attempt.label
           );
-          const rawText = (response.text ?? "{}").trim();
+          const rawText = (extractProviderReplyText(response) || (response.text ?? "{}")).trim();
           const parsedObj2 = parseAiJsonTurnPayload(rawText);
           if (!parsedObj2.reply && !(params.audioBase64 && !params.textInput?.trim() && !hasImage)) {
             throw new Error("Gemini returned empty reply");

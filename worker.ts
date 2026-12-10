@@ -4,6 +4,7 @@ import {
   runDailyNotificationsEdge,
 } from './src/shared/edgeApiHandler';
 import type { EdgeD1Database } from './src/shared/d1Store';
+import { formatFriendlyAiError } from './src/shared/aiFailover';
 
 interface CfAssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -96,11 +97,12 @@ export default {
     } catch (err) {
       const url = new URL(request.url);
       if (url.pathname.startsWith('/api/')) {
+        console.error('[NOVA worker] Unhandled API error:', formatFriendlyAiError(err));
         return withWorkerPermissionsPolicy(
           new Response(
             JSON.stringify({
               ok: false,
-              error: err instanceof Error ? err.message : 'Unexpected server error',
+              error: formatFriendlyAiError(err),
               minutesDeducted: false,
             }),
             {
