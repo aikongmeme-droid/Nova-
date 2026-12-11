@@ -4,6 +4,12 @@ import {
   FIRST_3_DAYS_FREE_MINUTES,
   FIRST_3_DAYS_FREE_SECONDS,
 } from './billing';
+import {
+  FOOD_DAILY_FREE_LIMIT,
+  type FoodScanBalanceState,
+  type FoodScanDeductSource,
+  initOrRefreshFoodScanState,
+} from './foodScanBilling';
 import { deriveLastTopicFromHistory } from './dailyNotifications';
 
 export interface EdgeD1RunMeta {
@@ -49,6 +55,11 @@ export interface D1UserRow {
   last_usage_date: string;
   last_reminded_date: string | null;
   blocked: number;
+  food_trial_started_at?: string | null;
+  food_trial_ends_at?: string | null;
+  food_last_reset_at?: string | null;
+  food_free_remaining?: number;
+  food_purchased_scans?: number;
 }
 
 export interface D1PaymentOrderRow {
@@ -59,6 +70,8 @@ export interface D1PaymentOrderRow {
   minutes: number;
   seconds: number;
   stars_amount: number;
+  item_type?: 'minutes' | 'food_scans';
+  scans?: number;
   status: 'pending' | 'paid' | 'failed';
   invoice_payload: string | null;
   invoice_url: string | null;
@@ -80,7 +93,12 @@ export const D1_SCHEMA_STATEMENTS: readonly string[] = [
     daily_used_seconds INTEGER NOT NULL DEFAULT 0,
     last_usage_date TEXT NOT NULL DEFAULT '',
     last_reminded_date TEXT NOT NULL DEFAULT '',
-    blocked INTEGER NOT NULL DEFAULT 0
+    blocked INTEGER NOT NULL DEFAULT 0,
+    food_trial_started_at TEXT NOT NULL DEFAULT '',
+    food_trial_ends_at TEXT NOT NULL DEFAULT '',
+    food_last_reset_at TEXT NOT NULL DEFAULT '',
+    food_free_remaining INTEGER NOT NULL DEFAULT 3,
+    food_purchased_scans INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_users_daily_cron ON users(blocked, last_reminded_date, last_usage_date)`,
   `CREATE TABLE IF NOT EXISTS payment_orders (
@@ -91,6 +109,8 @@ export const D1_SCHEMA_STATEMENTS: readonly string[] = [
     minutes INTEGER NOT NULL,
     seconds INTEGER NOT NULL,
     stars_amount INTEGER NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'minutes',
+    scans INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK(status IN ('pending', 'paid', 'failed')),
     invoice_payload TEXT,
     invoice_url TEXT,
@@ -121,6 +141,31 @@ export async function ensureD1Schema(db: EdgeD1Database): Promise<void> {
       }
       if (!cols.has('practice_language')) {
         await db.prepare(`ALTER TABLE users ADD COLUMN practice_language TEXT NOT NULL DEFAULT 'en-US'`).run();
+      }
+      if (!cols.has('food_trial_started_at')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN food_trial_started_at TEXT NOT NULL DEFAULT ''`).run();
+      }
+      if (!cols.has('food_trial_ends_at')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN food_trial_ends_at TEXT NOT NULL DEFAULT ''`).run();
+      }
+      if (!cols.has('food_last_reset_at')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN food_last_reset_at TEXT NOT NULL DEFAULT ''`).run();
+      }
+      if (!cols.has('food_free_remaining')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN food_free_remaining INTEGER NOT NULL DEFAULT 3`).run();
+      }
+      if (!cols.has('food_purchased_scans')) {
+        await db.prepare(`ALTER TABLE users ADD COLUMN food_purchased_scans INTEGER NOT NULL DEFAULT 0`).run();
+      }
+    }
+    const payInfo = await db.prepare(`PRAGMA table_info(payment_orders)`).all<{ name?: string }>();
+    const payCols = new Set((payInfo.results || []).map((c) => c?.name || ''));
+    if (payCols.size > 0) {
+      if (!payCols.has('item_type')) {
+        await db.prepare(`ALTER TABLE payment_orders ADD COLUMN item_type TEXT NOT NULL DEFAULT 'minutes'`).run();
+      }
+      if (!payCols.has('scans')) {
+        await db.prepare(`ALTER TABLE payment_orders ADD COLUMN scans INTEGER NOT NULL DEFAULT 0`).run();
       }
     }
   } catch {
@@ -349,7 +394,12 @@ const USER_SELECT_SQL = `
          daily_used_seconds,
          last_usage_date,
          last_reminded_date,
-         blocked
+         blocked,
+         food_trial_started_at,
+         food_trial_ends_at,
+         food_last_reset_at,
+         food_free_remaining,
+         food_purchased_scans
   FROM users
 `;
 
@@ -367,6 +417,14 @@ function normalizeLoadedD1Row(row: D1UserRow): D1UserRow {
     last_usage_date: row.last_usage_date ?? '',
     last_reminded_date: row.last_reminded_date ?? '',
     blocked: row.blocked ? 1 : 0,
+    food_trial_started_at: row.food_trial_started_at ?? '',
+    food_trial_ends_at: row.food_trial_ends_at ?? '',
+    food_last_reset_at: row.food_last_reset_at ?? '',
+    food_free_remaining:
+      typeof row.food_free_remaining === 'number' && Number.isFinite(row.food_free_remaining)
+        ? Math.max(0, Math.min(FOOD_DAILY_FREE_LIMIT, Math.floor(row.food_free_remaining)))
+        : FOOD_DAILY_FREE_LIMIT,
+    food_purchased_scans: Math.max(0, Math.floor(row.food_purchased_scans || 0)),
   };
 }
 
@@ -419,6 +477,41 @@ export async function upsertD1User(db: EdgeD1Database, row: D1UserRow): Promise<
       row.blocked ? 1 : 0
     )
     .run();
+
+  if (
+    row.food_trial_started_at !== undefined ||
+    row.food_trial_ends_at !== undefined ||
+    row.food_last_reset_at !== undefined ||
+    row.food_free_remaining !== undefined ||
+    row.food_purchased_scans !== undefined
+  ) {
+    const existing = await getD1UserByChatId(db, row.chat_id);
+    if (existing) {
+      await db
+        .prepare(
+          `UPDATE users
+           SET food_trial_started_at = ?,
+               food_trial_ends_at = ?,
+               food_last_reset_at = ?,
+               food_free_remaining = ?,
+               food_purchased_scans = ?
+           WHERE chat_id = ?`
+        )
+        .bind(
+          row.food_trial_started_at ?? existing.food_trial_started_at ?? '',
+          row.food_trial_ends_at ?? existing.food_trial_ends_at ?? '',
+          row.food_last_reset_at ?? existing.food_last_reset_at ?? '',
+          row.food_free_remaining !== undefined
+            ? Math.max(0, Math.min(FOOD_DAILY_FREE_LIMIT, Math.floor(row.food_free_remaining)))
+            : (existing.food_free_remaining ?? FOOD_DAILY_FREE_LIMIT),
+          row.food_purchased_scans !== undefined
+            ? Math.max(0, Math.floor(row.food_purchased_scans))
+            : (existing.food_purchased_scans ?? 0),
+          row.chat_id
+        )
+        .run();
+    }
+  }
 }
 
 export async function listD1Users(db: EdgeD1Database): Promise<D1UserRow[]> {
@@ -489,6 +582,159 @@ export async function markD1UserBlocked(
     .run();
 }
 
+export async function refreshD1FoodScanBalance(
+  db: EdgeD1Database,
+  chatId: string,
+  nowMs = Date.now(),
+  options?: { startTrial?: boolean }
+): Promise<FoodScanBalanceState> {
+  await ensureD1Schema(db);
+  let row = await getD1UserByChatId(db, chatId);
+  if (!row) {
+    const today = resolveUtcYyyyMmDd(nowMs);
+    row = {
+      chat_id: chatId,
+      first_name: '',
+      native_language: 'en',
+      practice_language: 'en-US',
+      registered_at: new Date(nowMs).toISOString(),
+      purchased_seconds: 0,
+      daily_used_seconds: 0,
+      last_usage_date: today,
+      last_reminded_date: '',
+      blocked: 0,
+      food_trial_started_at: '',
+      food_trial_ends_at: '',
+      food_last_reset_at: '',
+      food_free_remaining: FOOD_DAILY_FREE_LIMIT,
+      food_purchased_scans: 0,
+    };
+    await upsertD1User(db, row);
+  }
+
+  const next = initOrRefreshFoodScanState(
+    {
+      trialStartedAt: row.food_trial_started_at,
+      trialEndsAt: row.food_trial_ends_at,
+      lastResetAt: row.food_last_reset_at,
+      freeRemaining: row.food_free_remaining,
+      purchasedScans: row.food_purchased_scans,
+    },
+    nowMs,
+    { startTrial: options?.startTrial }
+  );
+
+  if (
+    next.trialStartedAt !== (row.food_trial_started_at ?? '') ||
+    next.trialEndsAt !== (row.food_trial_ends_at ?? '') ||
+    next.lastResetAt !== (row.food_last_reset_at ?? '') ||
+    next.freeRemaining !== (row.food_free_remaining ?? FOOD_DAILY_FREE_LIMIT)
+  ) {
+    await db
+      .prepare(
+        `UPDATE users
+         SET food_trial_started_at = ?,
+             food_trial_ends_at = ?,
+             food_last_reset_at = ?,
+             food_free_remaining = ?
+         WHERE chat_id = ?`
+      )
+      .bind(
+        next.trialStartedAt,
+        next.trialEndsAt,
+        next.lastResetAt,
+        next.freeRemaining,
+        chatId
+      )
+      .run();
+  }
+
+  return next;
+}
+
+export async function deductD1FoodScanAtomic(
+  db: EdgeD1Database,
+  chatId: string,
+  nowMs = Date.now()
+): Promise<{
+  ok: boolean;
+  source: FoodScanDeductSource | null;
+  scanBalance: FoodScanBalanceState;
+}> {
+  const current = await refreshD1FoodScanBalance(db, chatId, nowMs, { startTrial: true });
+
+  if (current.trialActive && current.freeRemaining > 0) {
+    const res = await db
+      .prepare(
+        `UPDATE users
+         SET food_free_remaining = food_free_remaining - 1
+         WHERE chat_id = ? AND food_free_remaining > 0`
+      )
+      .bind(chatId)
+      .run();
+    if ((res.meta?.changes ?? 0) >= 1) {
+      const updated = await refreshD1FoodScanBalance(db, chatId, nowMs, { startTrial: true });
+      return { ok: true, source: 'free', scanBalance: updated };
+    }
+  }
+
+  if (current.purchasedScans > 0) {
+    const res = await db
+      .prepare(
+        `UPDATE users
+         SET food_purchased_scans = food_purchased_scans - 1
+         WHERE chat_id = ? AND food_purchased_scans > 0`
+      )
+      .bind(chatId)
+      .run();
+    if ((res.meta?.changes ?? 0) >= 1) {
+      const updated = await refreshD1FoodScanBalance(db, chatId, nowMs, { startTrial: true });
+      return { ok: true, source: 'paid', scanBalance: updated };
+    }
+  }
+
+  return { ok: false, source: null, scanBalance: current };
+}
+
+export async function creditD1FoodScans(
+  db: EdgeD1Database,
+  chatId: string,
+  scans: number,
+  nowMs = Date.now()
+): Promise<FoodScanBalanceState> {
+  const addScans = Math.max(0, Math.floor(scans));
+  await refreshD1FoodScanBalance(db, chatId, nowMs, { startTrial: false });
+  if (addScans > 0) {
+    await db
+      .prepare(
+        `UPDATE users
+         SET food_purchased_scans = COALESCE(food_purchased_scans, 0) + ?
+         WHERE chat_id = ?`
+      )
+      .bind(addScans, chatId)
+      .run();
+  }
+  return refreshD1FoodScanBalance(db, chatId, nowMs, { startTrial: false });
+}
+
+export async function updateD1UserNativeLanguageIfNeeded(
+  db: EdgeD1Database,
+  chatId: string,
+  nativeLanguage: string
+): Promise<void> {
+  const clean = nativeLanguage.trim();
+  if (!clean) return;
+  await ensureD1Schema(db);
+  await db
+    .prepare(
+      `UPDATE users
+       SET native_language = ?
+       WHERE chat_id = ?`
+    )
+    .bind(clean, chatId)
+    .run();
+}
+
 export async function getD1PaymentOrder(
   db: EdgeD1Database,
   orderId: string
@@ -497,7 +743,7 @@ export async function getD1PaymentOrder(
   const row = await db
     .prepare(
       `SELECT order_id, chat_id, user_id, telegram_user_id, minutes, seconds,
-              stars_amount, status, invoice_payload, invoice_url, telegram_charge_id,
+              stars_amount, item_type, scans, status, invoice_payload, invoice_url, telegram_charge_id,
               created_at, paid_at
        FROM payment_orders
        WHERE order_id = ?`
@@ -515,7 +761,7 @@ export async function getD1PaymentOrderByPayload(
   const row = await db
     .prepare(
       `SELECT order_id, chat_id, user_id, telegram_user_id, minutes, seconds,
-              stars_amount, status, invoice_payload, invoice_url, telegram_charge_id,
+              stars_amount, item_type, scans, status, invoice_payload, invoice_url, telegram_charge_id,
               created_at, paid_at
        FROM payment_orders
        WHERE invoice_payload = ?
@@ -535,9 +781,9 @@ export async function upsertD1PaymentOrder(
     .prepare(
       `INSERT INTO payment_orders (
         order_id, chat_id, user_id, telegram_user_id, minutes, seconds,
-        stars_amount, status, invoice_payload, invoice_url, telegram_charge_id,
+        stars_amount, item_type, scans, status, invoice_payload, invoice_url, telegram_charge_id,
         created_at, paid_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(order_id) DO UPDATE SET
         status = excluded.status,
         invoice_url = excluded.invoice_url,
@@ -552,6 +798,8 @@ export async function upsertD1PaymentOrder(
       order.minutes,
       order.seconds,
       order.stars_amount,
+      order.item_type ?? 'minutes',
+      order.scans ?? 0,
       order.status,
       order.invoice_payload,
       order.invoice_url,

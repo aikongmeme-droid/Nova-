@@ -39,6 +39,12 @@ import {
   type VoiceProsodyProfile,
 } from './shared/voiceProsody';
 import {
+  STAR_SCAN_PACKAGES,
+  type FoodScanBalanceState,
+  type StarScanPackageSpec,
+} from './shared/foodScanBilling';
+import { getFoodUiCopy, resolveFoodUiLanguage } from './shared/foodUiI18n';
+import {
   type ActiveFoodScanView,
   FoodScannerSheet,
 } from './components/FoodScannerSheet';
@@ -49,6 +55,7 @@ import {
 } from './components/HistoryDrawer';
 import { MicController, NovaVoiceStatus } from './components/MicController';
 import { NovaVideoStage } from './components/NovaVideoStage';
+import { ScanStarsModal } from './components/ScanStarsModal';
 import { TapRippleOverlay } from './components/TapRippleOverlay';
 import { TelegramStarsModal } from './components/TelegramStarsModal';
 import { TextFallbackDock } from './components/TextFallbackDock';
@@ -58,7 +65,6 @@ import type { PreparedFoodPhoto } from './utils/imageResize';
 import {
   type FoodScanEntry,
   clearFoodDiary,
-  findCachedFoodScanByHash,
   persistNativeLanguage,
   removeFoodDiaryEntry,
   saveFoodDiaryEntry,
@@ -157,6 +163,12 @@ export default function App() {
   }));
   const balanceRef = useRef<BalanceState>(balance);
   const [starPackages, setStarPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
+  const [starScanPackages, setStarScanPackages] = useState<readonly StarScanPackageSpec[]>(() =>
+    Object.values(STAR_SCAN_PACKAGES)
+  );
+  const [scanBalance, setScanBalance] = useState<FoodScanBalanceState | null>(null);
+  const scanBalanceRef = useRef<FoodScanBalanceState | null>(null);
+  const [scanStarsModalOpen, setScanStarsModalOpen] = useState<boolean>(false);
   const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryMessage[]>([]);
   const historyRef = useRef<HistoryMessage[]>([]);
@@ -700,6 +712,14 @@ export default function App() {
       }
       if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
         setStarPackages(data.starPackages as readonly StarPackage[]);
+      }
+      if (Array.isArray(data.starScanPackages) && data.starScanPackages.length > 0) {
+        setStarScanPackages(data.starScanPackages as readonly StarScanPackageSpec[]);
+      }
+      if (data.scanBalance && typeof data.scanBalance === 'object') {
+        const srvScanBal = data.scanBalance as FoodScanBalanceState;
+        scanBalanceRef.current = srvScanBal;
+        setScanBalance(srvScanBal);
       }
       if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
         setTelegramBotUsername(data.telegramBotUsername);
@@ -1521,11 +1541,25 @@ export default function App() {
         speechSyncRef.current.setLanguage(data.lockedLanguage);
         hasGreetedRef.current = true;
         if (!nativeLanguageRef.current) {
-          const initialNative = data.replyLanguage || data.detectedLanguage || data.lockedLanguage;
+          const initialNative = data.nativeLanguage || data.detectedLanguage || data.replyLanguage || data.lockedLanguage;
           if (initialNative) {
             nativeLanguageRef.current = initialNative;
             setNativeLanguage(initialNative);
             void persistNativeLanguage(identityRef.current.userId, initialNative);
+            const id = identityRef.current;
+            void fetch('/api/settings', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
+              },
+              body: JSON.stringify({
+                userId: id.userId,
+                telegram_user_id: id.telegramUserId,
+                tgInitData: id.tgInitData,
+                nativeLanguage: initialNative,
+              }),
+            }).catch(() => {});
           }
         }
         if (didLangChange) {
@@ -2683,26 +2717,55 @@ export default function App() {
     }
   };
 
+  const fetchFoodScanStatus = useCallback(async (startTrial = false) => {
+    try {
+      if (
+        !identityRef.current.sessionToken &&
+        !identityRef.current.tgInitData &&
+        sessionReadyPromiseRef.current
+      ) {
+        await sessionReadyPromiseRef.current.catch(() => {});
+      }
+      const id = identityRef.current;
+      const params = new URLSearchParams({
+        userId: id.userId,
+        telegram_user_id: id.telegramUserId || '',
+        tgInitData: id.tgInitData || '',
+        ...(startTrial ? { startTrial: '1' } : {}),
+      });
+      const res = await fetch(`/api/food-scans/status?${params.toString()}`, {
+        headers: id.sessionToken ? { 'x-nova-session': id.sessionToken } : undefined,
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => ({}))) as {
+        scanBalance?: FoodScanBalanceState;
+        starScanPackages?: StarScanPackageSpec[];
+      };
+      if (data.scanBalance && typeof data.scanBalance === 'object') {
+        scanBalanceRef.current = data.scanBalance;
+        setScanBalance(data.scanBalance);
+      }
+      if (Array.isArray(data.starScanPackages) && data.starScanPackages.length > 0) {
+        setStarScanPackages(data.starScanPackages);
+      }
+    } catch {
+      // ignore transient network check
+    }
+  }, []);
+
+  const handleOpenFoodScanner = useCallback(() => {
+    setFoodScanError(null);
+    setFoodScannerOpen(true);
+    void fetchFoodScanStatus(true);
+  }, [fetchFoodScanStatus]);
+
   const handleScanFoodPhoto = useCallback(
     async (
       photo: PreparedFoodPhoto,
       caption: string,
-      options?: { forceFresh?: boolean }
+      _options?: { forceFresh?: boolean }
     ) => {
       setFoodScanError(null);
-
-      if (!options?.forceFresh) {
-        const cached = findCachedFoodScanByHash(foodEntriesRef.current, photo.imageHash);
-        if (cached) {
-          setActiveFoodScan({
-            entry: cached,
-            previewUrl: photo.previewUrl,
-            fromCache: true,
-          });
-          return;
-        }
-      }
-
       setScanningFood(true);
       try {
         if (
@@ -2723,6 +2786,7 @@ export default function App() {
           },
           body: JSON.stringify({
             userId: id.userId,
+            telegram_user_id: id.telegramUserId,
             tgInitData: id.tgInitData,
             sessionToken: id.sessionToken,
             tzOffsetMinutes: id.tzOffsetMinutes,
@@ -2736,16 +2800,29 @@ export default function App() {
 
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          code?: string;
           error?: string;
           provider?: string;
           emotionId?: string;
+          scanBalance?: FoodScanBalanceState;
           analysis?: FoodNutritionAnalysis;
         };
 
+        if (data.scanBalance && typeof data.scanBalance === 'object') {
+          scanBalanceRef.current = data.scanBalance;
+          setScanBalance(data.scanBalance);
+        }
+
+        if (res.status === 402 || data.code === 'NO_SCANS_LEFT') {
+          setScanStarsModalOpen(true);
+          return;
+        }
+
         if (!res.ok || data.ok === false || !data.analysis) {
-          setFoodScanError(
-            data.error?.trim() || 'Could not analyze this meal right now. Try another photo.'
+          const uiCopy = getFoodUiCopy(
+            resolveFoodUiLanguage(nativeLanguageRef.current || lockedLanguageRef.current)
           );
+          setFoodScanError(data.error?.trim() || uiCopy.errorTitle);
           return;
         }
 
@@ -2768,6 +2845,7 @@ export default function App() {
           summaryText: data.analysis.summaryText,
           language: data.analysis.language,
           imageHash: photo.imageHash,
+          previewUrl: photo.previewUrl,
           provider: data.provider,
           createdAt: Date.now(),
         };
@@ -2785,7 +2863,7 @@ export default function App() {
           applyEmotionState(data.emotionId);
         }
 
-        // Also mirror food analysis cleanly into local chat history without touching practice_language
+        // Mirror food analysis into local chat history without touching practice_language
         const now = Date.now();
         const userLabel = caption
           ? `[Food photo] ${caption}`
@@ -2813,15 +2891,40 @@ export default function App() {
         historyRef.current = merged;
         setHistory(merged);
         playIncomingChatSound();
-      } catch (err) {
-        setFoodScanError(
-          err instanceof Error ? err.message : 'Network hiccup while analyzing food.'
+      } catch {
+        const uiCopy = getFoodUiCopy(
+          resolveFoodUiLanguage(nativeLanguageRef.current || lockedLanguageRef.current)
         );
+        setFoodScanError(uiCopy.errorTitle);
       } finally {
         setScanningFood(false);
       }
     },
     [applyEmotionState]
+  );
+
+  const handleScansCredited = useCallback(
+    (
+      nextScanBalance: FoodScanBalanceState,
+      nextHistory?: HistoryMessage[],
+      nextPayments?: PaymentHistoryItem[]
+    ) => {
+      scanBalanceRef.current = nextScanBalance;
+      setScanBalance(nextScanBalance);
+      setFoodScanError(null);
+      if (Array.isArray(nextHistory) && nextHistory.length > 0) {
+        const merged = mergeChatHistoryLocally(historyRef.current, nextHistory);
+        historyRef.current = merged;
+        setHistory(merged);
+      }
+      if (Array.isArray(nextPayments) && nextPayments.length > 0) {
+        paymentsRef.current = nextPayments;
+        setPayments(nextPayments);
+      }
+      persistLocalSnapshot();
+      void refreshHistoryFromServer();
+    },
+    [persistLocalSnapshot, refreshHistoryFromServer]
   );
 
   const handleDeleteFoodEntry = useCallback((entryId: string) => {
@@ -3166,29 +3269,31 @@ export default function App() {
         />
       )}
 
-      {/* Bottom-Left Corner: High-visibility appetizing Food Calorie Scanner button */}
-      {!historyDrawerOpen && !starsModalOpen && !foodScannerOpen && (
-        <button
-          type="button"
-          onClick={() => {
-            setFoodScanError(null);
-            setFoodScannerOpen(true);
-          }}
-          aria-label="Scan Food Calories"
-          data-testid="food-scanner-button"
-          className={`fixed left-4 sm:left-6 z-20 ${
-            timeExhausted
-              ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
-              : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
-          } min-h-[46px] px-3.5 sm:px-4 py-2.5 rounded-full bg-gradient-to-r from-[#ff7a45] via-[#ff9f2e] to-[#f5b700] hover:brightness-105 active:scale-[0.97] text-[#160b03] border border-amber-200/70 text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_26px_rgba(255,145,45,0.42)] transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300`}
-        >
-          <UtensilsCrossed className="w-4 h-4 shrink-0 stroke-[2.3]" aria-hidden="true" />
-          <span>Scan Food</span>
-        </button>
-      )}
+      {/* Bottom-Left Corner: High-visibility localized Food Calorie Scanner button */}
+      {!historyDrawerOpen && !starsModalOpen && !scanStarsModalOpen && !foodScannerOpen && (() => {
+        const foodCopy = getFoodUiCopy(
+          resolveFoodUiLanguage(nativeLanguage || lockedLanguage)
+        );
+        return (
+          <button
+            type="button"
+            onClick={handleOpenFoodScanner}
+            aria-label={foodCopy.mainButton}
+            data-testid="food-scanner-button"
+            className={`fixed left-4 sm:left-6 z-20 ${
+              timeExhausted
+                ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
+                : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
+            } min-h-[46px] px-3.5 sm:px-4 py-2.5 rounded-full bg-gradient-to-r from-[#ff7a45] via-[#ff9f2e] to-[#f5b700] hover:brightness-105 active:scale-[0.97] text-[#160b03] border border-amber-200/70 text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_26px_rgba(255,145,45,0.42)] transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300`}
+          >
+            <UtensilsCrossed className="w-4 h-4 shrink-0 stroke-[2.3]" aria-hidden="true" />
+            <span>{foodCopy.mainButton}</span>
+          </button>
+        );
+      })()}
 
       {/* Bottom-Right Corner: Neat English Chat Button opening Telegram-style Chat (NO AI avatar on button) */}
-      {!historyDrawerOpen && !starsModalOpen && !foodScannerOpen && (
+      {!historyDrawerOpen && !starsModalOpen && !scanStarsModalOpen && !foodScannerOpen && (
         <button
           type="button"
           onClick={() => {
@@ -3216,7 +3321,7 @@ export default function App() {
 
       {/* TEXT_ONLY Post-15m Voice Lock Bar: locked Mic trigger + Stars packages */}
       <TextFallbackDock
-        visible={timeExhausted && !starsModalOpen && !historyDrawerOpen && !foodScannerOpen}
+        visible={timeExhausted && !starsModalOpen && !scanStarsModalOpen && !historyDrawerOpen && !foodScannerOpen}
         nextFreeResetAt={balance.nextFreeResetAt}
         dailyFreeMinutes={balance.dailyFreeMinutes}
         packages={starPackages}
@@ -3230,7 +3335,7 @@ export default function App() {
         }}
       />
 
-      {/* Real Telegram Stars checkout modal */}
+      {/* Real Telegram Stars checkout modal for Voice Minutes */}
       <TelegramStarsModal
         open={starsModalOpen}
         userId={identityRef.current.userId}
@@ -3248,15 +3353,31 @@ export default function App() {
         onPaymentConfirmed={handlePaymentConfirmed}
       />
 
-      {/* Vibrant Food Calorie Scanner & Telegram CloudStorage Diary Sheet */}
+      {/* Real Telegram Stars checkout modal for Permanent Food Scans */}
+      <ScanStarsModal
+        open={scanStarsModalOpen}
+        userId={identityRef.current.userId}
+        tgInitData={identityRef.current.tgInitData}
+        sessionToken={identityRef.current.sessionToken}
+        packages={starScanPackages}
+        telegramBotUsername={telegramBotUsername}
+        scanBalance={scanBalance}
+        uiLanguage={resolveFoodUiLanguage(nativeLanguage || lockedLanguage)}
+        onClose={() => setScanStarsModalOpen(false)}
+        onScansCredited={handleScansCredited}
+      />
+
+      {/* Real Camera + Gallery AI Food Calorie Scanner & Device-Only IndexedDB History Sheet */}
       <FoodScannerSheet
         open={foodScannerOpen}
-        nativeLanguage={nativeLanguage || lockedLanguage}
+        uiLanguage={resolveFoodUiLanguage(nativeLanguage || lockedLanguage)}
+        scanBalance={scanBalance}
         foodEntries={foodEntries}
         activeScan={activeFoodScan}
         scanning={scanningFood}
         scanError={foodScanError}
         onClose={() => setFoodScannerOpen(false)}
+        onOpenBuyScans={() => setScanStarsModalOpen(true)}
         onScanPhoto={handleScanFoodPhoto}
         onDeleteEntry={handleDeleteFoodEntry}
         onClearHistory={handleClearFoodLog}
@@ -3295,8 +3416,7 @@ export default function App() {
         onListenMessage={(msg) => void handleListenMessage(msg)}
         onOpenFoodScanner={() => {
           setHistoryDrawerOpen(false);
-          setFoodScanError(null);
-          setFoodScannerOpen(true);
+          handleOpenFoodScanner();
         }}
       />
 

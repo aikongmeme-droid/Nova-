@@ -39,14 +39,17 @@ export interface ParsedInvoicePayload {
   orderId: string;
   telegram_user_id: string | null;
   minutes: number | null;
+  itemType?: 'minutes' | 'food_scans';
+  scans?: number | null;
   sig: string | null;
 }
 
 async function computePayloadHmacHex(
   orderId: string,
   telegramUserId: string,
-  minutes: number,
-  secret: string
+  units: number,
+  secret: string,
+  itemType: 'minutes' | 'food_scans' = 'minutes'
 ): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -56,11 +59,11 @@ async function computePayloadHmacHex(
     false,
     ['sign']
   );
-  const sigBuf = await crypto.subtle.sign(
-    'HMAC',
-    key,
-    enc.encode(`${orderId}:${telegramUserId}:${minutes}`)
-  );
+  const input =
+    itemType === 'food_scans'
+      ? `${orderId}:${telegramUserId}:food_scans:${units}`
+      : `${orderId}:${telegramUserId}:${units}`;
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(input));
   const bytes = new Uint8Array(sigBuf);
   let hex = '';
   for (let i = 0; i < 6 && i < bytes.length; i++) {
@@ -137,10 +140,78 @@ export function buildPackInvoicePayload(
   return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
 }
 
+export function buildScanPackInvoicePayload(
+  scans: number,
+  userId: string,
+  timestamp = Date.now()
+): string {
+  const tgId = (extractNumericTelegramUserId(userId) || userId || 'anon').replace(/[^a-zA-Z0-9-]/g, '');
+  const prefix = `fscan_${Math.trunc(scans)}_`;
+  const suffix = `_${Math.trunc(timestamp)}`;
+  const maxUserLen = Math.max(1, 128 - prefix.length - suffix.length);
+  return `${prefix}${tgId.slice(0, maxUserLen)}${suffix}`;
+}
+
+export async function buildSignedScanInvoicePayload(params: {
+  orderId: string;
+  userId: string;
+  scans: number;
+  secret: string;
+}): Promise<string> {
+  const tgId = extractNumericTelegramUserId(params.userId) || params.userId;
+  const sig = await computePayloadHmacHex(
+    params.orderId,
+    tgId,
+    params.scans,
+    params.secret,
+    'food_scans'
+  );
+  const encoder = new TextEncoder();
+
+  const fullObj = {
+    orderId: params.orderId,
+    telegram_user_id: tgId,
+    itemType: 'food_scans' as const,
+    scans: params.scans,
+    sig,
+  };
+  const fullJson = JSON.stringify(fullObj);
+  if (encoder.encode(fullJson).length <= 128) {
+    return fullJson;
+  }
+
+  const compactObj = {
+    o: params.orderId,
+    uid: tgId,
+    t: 'fs',
+    s: params.scans,
+    sig,
+  };
+  const compactJson = JSON.stringify(compactObj);
+  if (encoder.encode(compactJson).length <= 128) {
+    return compactJson;
+  }
+
+  return buildScanPackInvoicePayload(params.scans, tgId);
+}
+
 export function parseInvoicePayload(rawPayload: string | null | undefined): ParsedInvoicePayload {
   const raw = typeof rawPayload === 'string' ? rawPayload.trim() : '';
   if (!raw) {
-    return { orderId: '', telegram_user_id: null, minutes: null, sig: null };
+    return { orderId: '', telegram_user_id: null, minutes: null, itemType: 'minutes', scans: null, sig: null };
+  }
+
+  const fscanMatch = /^fscan_(\d+)_([^_]+)_(\d+)$/.exec(raw);
+  if (fscanMatch) {
+    const scans = Number(fscanMatch[1]);
+    return {
+      orderId: raw,
+      telegram_user_id: fscanMatch[2],
+      minutes: null,
+      itemType: 'food_scans',
+      scans: Number.isFinite(scans) && scans > 0 ? Math.trunc(scans) : null,
+      sig: null,
+    };
   }
 
   const packMatch = /^pack_(\d+)m_([^_]+)_(\d+)$/.exec(raw);
@@ -150,6 +221,8 @@ export function parseInvoicePayload(rawPayload: string | null | undefined): Pars
       orderId: raw,
       telegram_user_id: packMatch[2],
       minutes: Number.isFinite(mins) && mins > 0 ? Math.trunc(mins) : null,
+      itemType: 'minutes',
+      scans: null,
       sig: null,
     };
   }
@@ -164,6 +237,10 @@ export function parseInvoicePayload(rawPayload: string | null | undefined): Pars
         uid?: unknown;
         minutes?: unknown;
         m?: unknown;
+        itemType?: unknown;
+        t?: unknown;
+        scans?: unknown;
+        s?: unknown;
         sig?: unknown;
       };
       const orderId =
@@ -178,14 +255,28 @@ export function parseInvoicePayload(rawPayload: string | null | undefined): Pars
         rawUid !== null && rawUid !== undefined && String(rawUid).trim()
           ? String(rawUid).trim()
           : null;
+      const isFoodScan = obj.itemType === 'food_scans' || obj.t === 'fs';
       const rawMinutes = obj.minutes ?? obj.m;
       const parsedMinutes = Number(rawMinutes);
       const minutes =
-        Number.isFinite(parsedMinutes) && parsedMinutes > 0
+        !isFoodScan && Number.isFinite(parsedMinutes) && parsedMinutes > 0
           ? Math.trunc(parsedMinutes)
           : null;
+      const rawScans = obj.scans ?? obj.s;
+      const parsedScans = Number(rawScans);
+      const scans =
+        isFoodScan && Number.isFinite(parsedScans) && parsedScans > 0
+          ? Math.trunc(parsedScans)
+          : null;
       const sig = typeof obj.sig === 'string' && obj.sig.trim() ? obj.sig.trim() : null;
-      return { orderId, telegram_user_id, minutes, sig };
+      return {
+        orderId,
+        telegram_user_id,
+        minutes,
+        itemType: isFoodScan ? 'food_scans' : 'minutes',
+        scans,
+        sig,
+      };
     } catch {
       // Fall through to plain-string orderId compatibility
     }
@@ -195,6 +286,8 @@ export function parseInvoicePayload(rawPayload: string | null | undefined): Pars
     orderId: raw,
     telegram_user_id: null,
     minutes: null,
+    itemType: 'minutes',
+    scans: null,
     sig: null,
   };
 }
@@ -203,14 +296,29 @@ export async function verifyInvoicePayloadSignature(
   parsed: ParsedInvoicePayload,
   secret: string
 ): Promise<boolean> {
-  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.minutes || !parsed.sig) {
+  if (!parsed.orderId || !parsed.telegram_user_id || !parsed.sig) {
+    return false;
+  }
+  if (parsed.itemType === 'food_scans') {
+    if (!parsed.scans) return false;
+    const expected = await computePayloadHmacHex(
+      parsed.orderId,
+      parsed.telegram_user_id,
+      parsed.scans,
+      secret,
+      'food_scans'
+    );
+    return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
+  }
+  if (!parsed.minutes) {
     return false;
   }
   const expected = await computePayloadHmacHex(
     parsed.orderId,
     parsed.telegram_user_id,
     parsed.minutes,
-    secret
+    secret,
+    'minutes'
   );
   return timingSafeHexEqual(parsed.sig.toLowerCase(), expected.toLowerCase());
 }
@@ -222,4 +330,13 @@ export function formatStarsPurchaseHistoryText(
 ): string {
   const shortOrder = orderId ? ` · #${orderId.slice(-6)}` : '';
   return `⭐ Telegram Stars: +${minutes} minutes credited (${starsAmount}★${shortOrder})`;
+}
+
+export function formatFoodScansPurchaseHistoryText(
+  scans: number,
+  starsAmount: number,
+  orderId?: string | null
+): string {
+  const shortOrder = orderId ? ` · #${orderId.slice(-6)}` : '';
+  return `⭐ Telegram Stars: +${scans} food scans credited (${starsAmount}★${shortOrder})`;
 }

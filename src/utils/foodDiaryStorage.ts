@@ -242,13 +242,182 @@ export function mergeFoodEntries(
   for (const entry of [...secondary, ...primary]) {
     if (!entry || !entry.id) continue;
     const prev = map.get(entry.id);
-    if (!prev || (entry.previewUrl && !prev.previewUrl) || (entry.summaryText.length > prev.summaryText.length)) {
-      map.set(entry.id, { ...prev, ...entry });
+    if (!prev || (entry.previewUrl && !prev.previewUrl) || entry.summaryText.length > prev.summaryText.length) {
+      map.set(entry.id, {
+        ...prev,
+        ...entry,
+        previewUrl: entry.previewUrl || prev?.previewUrl,
+      });
     }
   }
   return Array.from(map.values())
     .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, LOCAL_DIARY_LIMIT);
+}
+
+const FOOD_IDB_NAME = 'nova_food_diary_db';
+const FOOD_IDB_VERSION = 1;
+const FOOD_IDB_STORE = 'entries';
+
+function hasIndexedDb(): boolean {
+  return typeof indexedDB !== 'undefined' && typeof indexedDB.open === 'function';
+}
+
+function openFoodDiaryIdb(): Promise<IDBDatabase | null> {
+  if (!hasIndexedDb()) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(FOOD_IDB_NAME, FOOD_IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(FOOD_IDB_STORE)) {
+          const store = db.createObjectStore(FOOD_IDB_STORE, { keyPath: 'storageKey' });
+          store.createIndex('userId', 'userId', { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetUserEntries(rawUserId: string): Promise<FoodScanEntry[] | null> {
+  const db = await openFoodDiaryIdb();
+  if (!db) return null;
+  const uid = extractNumericTelegramUserId(rawUserId) || rawUserId || 'guest';
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(FOOD_IDB_STORE, 'readonly');
+      const store = tx.objectStore(FOOD_IDB_STORE);
+      const index = store.index('userId');
+      const req = index.getAll(IDBKeyRange.only(uid));
+      req.onsuccess = () => {
+        const rows = Array.isArray(req.result) ? req.result : [];
+        const cleaned: FoodScanEntry[] = rows
+          .filter((r) => r && typeof r.dishName === 'string')
+          .map((r) => {
+            const { storageKey: _k, userId: _u, ...entry } = r as FoodScanEntry & {
+              storageKey?: string;
+              userId?: string;
+            };
+            return entry;
+          })
+          .sort((a, b) => b.createdAt - a.createdAt);
+        resolve(cleaned);
+      };
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutEntry(rawUserId: string, entry: FoodScanEntry): Promise<boolean> {
+  const db = await openFoodDiaryIdb();
+  if (!db) return false;
+  const uid = extractNumericTelegramUserId(rawUserId) || rawUserId || 'guest';
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(FOOD_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(FOOD_IDB_STORE);
+      store.put({
+        ...entry,
+        userId: uid,
+        storageKey: `${uid}:${entry.id}`,
+      });
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        resolve(true);
+      };
+      tx.onerror = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        resolve(false);
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }
+  });
+}
+
+async function idbDeleteEntry(rawUserId: string, entryId: string): Promise<void> {
+  const db = await openFoodDiaryIdb();
+  if (!db) return;
+  const uid = extractNumericTelegramUserId(rawUserId) || rawUserId || 'guest';
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(FOOD_IDB_STORE, 'readwrite');
+      tx.objectStore(FOOD_IDB_STORE).delete(`${uid}:${entryId}`);
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbClearUserEntries(rawUserId: string): Promise<void> {
+  const db = await openFoodDiaryIdb();
+  if (!db) return;
+  const uid = extractNumericTelegramUserId(rawUserId) || rawUserId || 'guest';
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(FOOD_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(FOOD_IDB_STORE);
+      const index = store.index('userId');
+      const req = index.getAllKeys(IDBKeyRange.only(uid));
+      req.onsuccess = () => {
+        const keys = Array.isArray(req.result) ? req.result : [];
+        for (const k of keys) {
+          store.delete(k);
+        }
+      };
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 export function loadLocalFoodDiary(rawUserId: string): FoodScanEntry[] {
@@ -270,9 +439,10 @@ export function loadLocalFoodDiary(rawUserId: string): FoodScanEntry[] {
 export function saveLocalFoodDiary(rawUserId: string, entries: FoodScanEntry[]): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    // Strip heavy preview data URLs on older entries beyond 12 to keep localStorage lightweight
+    // Strip heavy preview data URLs in localStorage fallback when IndexedDB stores full images
+    const stripAllPreviews = hasIndexedDb();
     const compact = entries.slice(0, LOCAL_DIARY_LIMIT).map((entry, idx) =>
-      idx < 12 ? entry : { ...entry, previewUrl: undefined }
+      !stripAllPreviews && idx < 12 ? entry : { ...entry, previewUrl: undefined }
     );
     window.localStorage.setItem(getDiaryLocalKey(rawUserId), JSON.stringify(compact));
   } catch {
@@ -285,13 +455,33 @@ export async function syncFoodDiaryFromStorage(
   cloudOverride?: TelegramCloudStorageBridge | null
 ): Promise<FoodScanEntry[]> {
   const local = loadLocalFoodDiary(rawUserId);
+  const idbEntries = await idbGetUserEntries(rawUserId);
+  let base = idbEntries ? mergeFoodEntries(idbEntries, local) : local;
+
+  // One-time migration of legacy local entries into IndexedDB
+  if (idbEntries && local.length > 0) {
+    for (const item of local) {
+      if (!idbEntries.some((x) => x.id === item.id)) {
+        await idbPutEntry(rawUserId, item);
+      }
+    }
+    saveLocalFoodDiary(rawUserId, base);
+  }
+
   const cs = resolveCloudStorage(cloudOverride);
-  if (!cs) return local;
+  if (!cs) return base;
   const cloudRaw = await cloudGetItem(cs, FOOD_CLOUD_STORAGE_KEY);
   const cloudEntries = parseCompactFoodCloudPayload(cloudRaw);
-  const merged = mergeFoodEntries(local, cloudEntries);
-  if (merged.length > local.length) {
+  const merged = mergeFoodEntries(base, cloudEntries);
+  if (merged.length > base.length) {
     saveLocalFoodDiary(rawUserId, merged);
+    if (hasIndexedDb()) {
+      for (const item of cloudEntries) {
+        if (!base.some((x) => x.id === item.id)) {
+          await idbPutEntry(rawUserId, item);
+        }
+      }
+    }
   }
   return merged;
 }
@@ -301,8 +491,10 @@ export async function saveFoodDiaryEntry(
   entry: FoodScanEntry,
   cloudOverride?: TelegramCloudStorageBridge | null
 ): Promise<FoodScanEntry[]> {
-  const existing = loadLocalFoodDiary(rawUserId);
+  const existingIdb = await idbGetUserEntries(rawUserId);
+  const existing = existingIdb ?? loadLocalFoodDiary(rawUserId);
   const next = mergeFoodEntries([entry], existing);
+  await idbPutEntry(rawUserId, entry);
   saveLocalFoodDiary(rawUserId, next);
 
   const cs = resolveCloudStorage(cloudOverride);
@@ -318,7 +510,10 @@ export async function removeFoodDiaryEntry(
   entryId: string,
   cloudOverride?: TelegramCloudStorageBridge | null
 ): Promise<FoodScanEntry[]> {
-  const next = loadLocalFoodDiary(rawUserId).filter((e) => e.id !== entryId);
+  await idbDeleteEntry(rawUserId, entryId);
+  const existingIdb = await idbGetUserEntries(rawUserId);
+  const base = existingIdb ?? loadLocalFoodDiary(rawUserId);
+  const next = base.filter((e) => e.id !== entryId);
   saveLocalFoodDiary(rawUserId, next);
   const cs = resolveCloudStorage(cloudOverride);
   if (cs) {
@@ -331,6 +526,7 @@ export async function clearFoodDiary(
   rawUserId: string,
   cloudOverride?: TelegramCloudStorageBridge | null
 ): Promise<void> {
+  await idbClearUserEntries(rawUserId);
   saveLocalFoodDiary(rawUserId, []);
   const cs = resolveCloudStorage(cloudOverride);
   if (cs) {

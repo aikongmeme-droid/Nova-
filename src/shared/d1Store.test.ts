@@ -771,3 +771,84 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
   }
 });
 
+test('migrations/0003_food_scanner.sql and D1 food scan helpers isolate food scans from voice minutes and store ZERO food photos/history tables', async () => {
+  const {
+    creditD1FoodScans,
+    deductD1FoodScanAtomic,
+    refreshD1FoodScanBalance,
+    updateD1UserNativeLanguageIfNeeded,
+  } = await import('./d1Store');
+
+  const sqlite = new DatabaseSync(':memory:');
+  const initSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf8');
+  const foodSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/0003_food_scanner.sql'), 'utf8');
+  sqlite.exec(initSql);
+  sqlite.exec(foodSql);
+
+  const tables = sqlite
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+    .all() as Array<{ name: string }>;
+  const tableNames = tables.map((t) => t.name);
+  assert.equal(tableNames.includes('food_diary'), false);
+  assert.equal(tableNames.includes('food_photos'), false);
+  assert.equal(tableNames.includes('meal_history'), false);
+
+  const d1 = createSqliteD1(sqlite);
+  await ensureD1Schema(d1);
+
+  const chatId = '88442211';
+  const day1 = Date.UTC(2026, 11, 1, 10, 0, 0);
+  await upsertD1User(d1, {
+    chat_id: chatId,
+    first_name: 'Aziz',
+    native_language: 'en',
+    practice_language: 'en-US',
+    registered_at: new Date(day1).toISOString(),
+    purchased_seconds: 1200,
+    daily_used_seconds: 60,
+    last_usage_date: '2026-12-01',
+    last_reminded_date: '',
+    blocked: 0,
+  });
+
+  // Start trial on first scanner open
+  const b0 = await refreshD1FoodScanBalance(d1, chatId, day1, { startTrial: true });
+  assert.equal(b0.trialStarted, true);
+  assert.equal(b0.trialActive, true);
+  assert.equal(b0.freeRemaining, 3);
+  assert.equal(b0.purchasedScans, 0);
+
+  // Use all 3 daily free scans -> does NOT touch purchased_seconds or daily_used_seconds
+  for (const rem of [2, 1, 0]) {
+    const d = await deductD1FoodScanAtomic(d1, chatId, day1 + 1000);
+    assert.equal(d.ok, true);
+    assert.equal(d.source, 'free');
+    assert.equal(d.scanBalance.freeRemaining, rem);
+  }
+  const blocked = await deductD1FoodScanAtomic(d1, chatId, day1 + 2000);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.source, null);
+
+  // Credit 50 purchased scans, then fast-forward 31 days (post-trial): freeRemaining=0, purchased=50
+  const afterCredit = await creditD1FoodScans(d1, chatId, 50, day1 + 3000);
+  assert.equal(afterCredit.purchasedScans, 50);
+
+  const day32 = day1 + 31 * 24 * 60 * 60 * 1000;
+  const postTrial = await deductD1FoodScanAtomic(d1, chatId, day32);
+  assert.equal(postTrial.ok, true);
+  assert.equal(postTrial.source, 'paid');
+  assert.equal(postTrial.scanBalance.trialActive, false);
+  assert.equal(postTrial.scanBalance.freeRemaining, 0);
+  assert.equal(postTrial.scanBalance.purchasedScans, 49);
+
+  // Persist Turn 1 native_language and verify voice billing columns stayed completely untouched
+  await updateD1UserNativeLanguageIfNeeded(d1, chatId, 'uz-UZ');
+  const rowAfter = await getD1UserByChatId(d1, chatId);
+  assert.ok(rowAfter);
+  assert.equal(rowAfter.native_language, 'uz-UZ');
+  assert.equal(rowAfter.purchased_seconds, 1200);
+  assert.equal(rowAfter.daily_used_seconds, 60);
+  assert.equal(rowAfter.food_purchased_scans, 49);
+});
+
+

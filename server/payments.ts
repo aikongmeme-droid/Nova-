@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { getStarPackage, STAR_PACKAGES, type StarPackage } from '../src/shared/billing';
 import {
+  resolveScanPackageFromInput,
+  type StarScanPackageSpec,
+} from '../src/shared/foodScanBilling';
+import {
   buildPackInvoicePayload,
+  buildScanPackInvoicePayload,
   parseInvoicePayload,
   resolveTelegramBotToken,
   toCanonicalUserId,
@@ -9,9 +14,11 @@ import {
 } from '../src/shared/telegramStars';
 import {
   createPaymentOrder,
+  creditPaidFoodScansAtomic,
   creditPaidMinutesAtomic,
   getAllPaymentOrdersForUser,
   getMinuteLedger,
+  getOrRefreshFoodScanBalance,
   getOrRefreshUserBalance,
   getPaymentOrder,
   getPaymentOrderByPayload,
@@ -203,6 +210,115 @@ export async function createTelegramStarsInvoice(params: {
   };
 }
 
+export async function createTelegramStarsScanInvoice(params: {
+  userId: string;
+  packageId?: string;
+  scans?: number;
+}): Promise<{
+  ok: boolean;
+  configured: boolean;
+  invalidPackage?: boolean;
+  selectedPackage?: StarScanPackageSpec;
+  order?: ReturnType<typeof createPaymentOrder>;
+  invoiceLink?: string;
+  invoiceUrl?: string;
+  invoice_link?: string;
+  botUsername: string | null;
+  error?: string;
+}> {
+  const pkg = resolveScanPackageFromInput({
+    packageId: params.packageId,
+    scans: params.scans,
+  });
+  const { configured, botUsername } = getTelegramBotConfig();
+  const botToken = getBotToken();
+
+  if (!pkg) {
+    return {
+      ok: false,
+      configured,
+      invalidPackage: true,
+      botUsername,
+      error: 'Invalid food scan package selected.',
+    };
+  }
+
+  if (!botToken) {
+    return {
+      ok: false,
+      configured: false,
+      selectedPackage: pkg,
+      botUsername,
+      error:
+        'TELEGRAM_BOT_TOKEN (or TELE_BOT_TOKEN / BOT_TOKEN) is not configured on the server.',
+    };
+  }
+
+  const canonicalUserId = toCanonicalUserId(params.userId) || params.userId;
+  const orderId = `nfs_${crypto.randomBytes(6).toString('hex')}`;
+  const payload = buildScanPackInvoicePayload(pkg.scans, canonicalUserId, Date.now());
+  const order = createPaymentOrder({
+    orderId,
+    userId: canonicalUserId,
+    minutes: 0,
+    seconds: 0,
+    starsAmount: pkg.stars,
+    itemType: 'food_scans',
+    scans: pkg.scans,
+    invoicePayload: payload,
+    invoiceUrl: null,
+  });
+
+  const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: `NOVA AI — ${pkg.scans} Food Scans`,
+      description: `${pkg.scans} permanent AI Food Scanner analyses (${pkg.stars} Telegram Stars, never expire)`,
+      payload,
+      provider_token: '',
+      currency: 'XTR',
+      prices: [
+        {
+          label: `${pkg.scans} Food Scans`,
+          amount: pkg.stars,
+        },
+      ],
+    }),
+  });
+
+  const tgData = (await tgResp.json()) as {
+    ok: boolean;
+    result?: string;
+    description?: string;
+  };
+
+  if (!tgResp.ok || !tgData.ok || !tgData.result) {
+    return {
+      ok: false,
+      configured: true,
+      selectedPackage: pkg,
+      order,
+      botUsername,
+      error: tgData.description || 'Failed to create Telegram Stars food scan invoice.',
+    };
+  }
+
+  updatePaymentOrderInvoiceUrl(orderId, tgData.result);
+  const updatedOrder = getPaymentOrder(orderId)!;
+
+  return {
+    ok: true,
+    configured: true,
+    selectedPackage: pkg,
+    order: updatedOrder,
+    invoiceLink: tgData.result,
+    invoiceUrl: tgData.result,
+    invoice_link: tgData.result,
+    botUsername,
+  };
+}
+
 export async function verifyOrderViaTelegramApi(
   orderId: string,
   tzOffsetMinutes = 0
@@ -210,6 +326,7 @@ export async function verifyOrderViaTelegramApi(
   paid: boolean;
   order: ReturnType<typeof getPaymentOrder>;
   alreadyProcessed?: boolean;
+  scanBalance?: ReturnType<typeof getOrRefreshFoodScanBalance>;
   error?: string;
 }> {
   const order = getPaymentOrder(orderId);
@@ -217,7 +334,14 @@ export async function verifyOrderViaTelegramApi(
     return { paid: false, order: null, error: 'Order not found' };
   }
   if (order.status === 'paid') {
-    return { paid: true, order, alreadyProcessed: true };
+    return {
+      paid: true,
+      order,
+      alreadyProcessed: true,
+      ...(order.itemType === 'food_scans'
+        ? { scanBalance: getOrRefreshFoodScanBalance(order.userId, Date.now(), { startTrial: false }) }
+        : {}),
+    };
   }
 
   const botToken = getBotToken();
@@ -257,6 +381,19 @@ export async function verifyOrderViaTelegramApi(
         return parsed.orderId === orderId && tx.amount >= order.starsAmount;
       });
       if (match) {
+        if (order.itemType === 'food_scans') {
+          const result = creditPaidFoodScansAtomic({
+            orderId,
+            telegramChargeId: match.id,
+            paidStarsAmount: match.amount,
+          });
+          return {
+            paid: result.credited || result.alreadyProcessed,
+            order: getPaymentOrder(orderId),
+            alreadyProcessed: result.alreadyProcessed,
+            scanBalance: result.scanBalance,
+          };
+        }
         const result = creditPaidMinutesAtomic({
           orderId,
           telegramChargeId: match.id,
@@ -316,7 +453,12 @@ export async function processTelegramWebhookUpdate(
       getPaymentOrderByPayload(q.invoice_payload) ||
       (parsed.orderId ? getPaymentOrder(parsed.orderId) : null);
     const pkgFromPayload = resolvePackageFromInput({ minutes: parsed.minutes });
+    const scanPkgFromPayload =
+      parsed.itemType === 'food_scans'
+        ? resolveScanPackageFromInput({ scans: parsed.scans })
+        : null;
     const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
+    const isScanPackFormat = /^fscan_(50|100)_[^_]+_\d+$/.test(q.invoice_payload.trim());
     const sigValid = botToken
       ? await verifyInvoicePayloadSignature(parsed, botToken)
       : false;
@@ -328,7 +470,10 @@ export async function processTelegramWebhookUpdate(
         q.total_amount >= order!.starsAmount) ||
         ((sigValid || isPackFormat) &&
           Boolean(pkgFromPayload) &&
-          q.total_amount >= pkgFromPayload!.stars));
+          q.total_amount >= pkgFromPayload!.stars) ||
+        ((sigValid || isScanPackFormat) &&
+          Boolean(scanPkgFromPayload) &&
+          q.total_amount >= scanPkgFromPayload!.stars));
 
     if (botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
@@ -359,6 +504,50 @@ export async function processTelegramWebhookUpdate(
       parsed.orderId ||
       `tgpay_${payment.telegram_payment_charge_id.slice(0, 24)}`;
     const existingOrder = orderByPayload || getPaymentOrder(resolvedOrderId);
+
+    const isFoodScanOrder =
+      existingOrder?.itemType === 'food_scans' || parsed.itemType === 'food_scans';
+
+    if (isFoodScanOrder) {
+      let fallbackScanOrder:
+        | { userId: string; scans: number; starsAmount: number }
+        | undefined;
+      if (!existingOrder) {
+        const scanPkg = resolveScanPackageFromInput({ scans: parsed.scans });
+        const isScanPackFormat = /^fscan_(50|100)_[^_]+_\d+$/.test(payment.invoice_payload.trim());
+        const sigOk = botToken
+          ? await verifyInvoicePayloadSignature(parsed, botToken)
+          : false;
+        const fromUserId = update.message.from?.id ? `tg_${update.message.from.id}` : null;
+        const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
+        const targetUserId = payloadUserId || fromUserId;
+        const hasValidPayload = botToken ? sigOk || isScanPackFormat : isScanPackFormat;
+        if (scanPkg && targetUserId && payment.total_amount >= scanPkg.stars && hasValidPayload) {
+          fallbackScanOrder = {
+            userId: targetUserId,
+            scans: scanPkg.scans,
+            starsAmount: scanPkg.stars,
+          };
+        }
+      }
+
+      const result = creditPaidFoodScansAtomic({
+        orderId: resolvedOrderId,
+        telegramChargeId: payment.telegram_payment_charge_id,
+        paidStarsAmount: payment.total_amount,
+        fallbackOrder: fallbackScanOrder,
+      });
+      return {
+        handled: true,
+        action: result.credited
+          ? 'food_scans_credited'
+          : result.alreadyProcessed
+            ? 'duplicate_ignored'
+            : result.reason,
+        ...(result.order ? { order: result.order } : {}),
+        ...(result.scanBalance ? { scanBalance: result.scanBalance } : {}),
+      };
+    }
 
     let fallbackOrder:
       | { userId: string; minutes: number; seconds: number; starsAmount: number }

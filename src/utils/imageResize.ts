@@ -147,3 +147,37 @@ export async function prepareFoodPhotoUpload(file: File): Promise<PreparedFoodPh
     };
   }
 }
+
+/**
+ * Compresses & downscales a captured live-camera video/canvas frame to max 768px JPEG 0.75.
+ */
+export function prepareFoodPhotoFromCanvas(sourceCanvas: HTMLCanvasElement): PreparedFoodPhoto {
+  const srcW = sourceCanvas.width || 1;
+  const srcH = sourceCanvas.height || 1;
+  const scale = Math.min(1, FOOD_PHOTO_MAX_DIMENSION / Math.max(srcW, srcH));
+  const targetW = Math.max(1, Math.round(srcW * scale));
+  const targetH = Math.max(1, Math.round(srcH * scale));
+
+  let outCanvas = sourceCanvas;
+  if (targetW !== srcW || targetH !== srcH) {
+    const resized = document.createElement('canvas');
+    resized.width = targetW;
+    resized.height = targetH;
+    const ctx = resized.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(sourceCanvas, 0, 0, targetW, targetH);
+      outCanvas = resized;
+    }
+  }
+
+  const compressedUrl = outCanvas.toDataURL('image/jpeg', FOOD_PHOTO_JPEG_QUALITY);
+  const commaIdx = compressedUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? compressedUrl.slice(commaIdx + 1) : compressedUrl;
+  return {
+    base64,
+    mimeType: 'image/jpeg',
+    previewUrl: compressedUrl,
+    imageHash: computeFoodPhotoHash(base64),
+    approxBytes: approxBase64Bytes(base64),
+  };
+}

@@ -9,6 +9,7 @@ import {
   parseMultipartFormDataBuffer,
 } from './src/shared/foodVision';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
+import { STAR_SCAN_PACKAGES } from './src/shared/foodScanBilling';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
 import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './src/shared/inputFilter';
@@ -27,9 +28,11 @@ import {
   appendMessage,
   applyUsageTick,
   clearUserHistoryAndMemory,
+  consumeFoodScanAtomic,
   getActiveSessionStartTimestamp,
   getAllPaymentOrdersForUser,
   getMinuteLedger,
+  getOrRefreshFoodScanBalance,
   getOrRefreshUserBalance,
   getOrRefreshUserBalanceWithMeta,
   getPaidOrdersForUser,
@@ -67,6 +70,7 @@ import {
 } from './src/shared/personality';
 import {
   createTelegramStarsInvoice,
+  createTelegramStarsScanInvoice,
   getTelegramBotConfig,
   processTelegramWebhookUpdate,
   verifyOrderViaTelegramApi,
@@ -244,6 +248,7 @@ function buildNodeUnifiedUserState(
     didDailyReset,
     ...(meta?.sessionToken ? { sessionToken: meta.sessionToken } : {}),
     settings,
+    nativeLanguage: settings.nativeLanguage ?? null,
     history,
     memories,
     purchases,
@@ -251,7 +256,9 @@ function buildNodeUnifiedUserState(
     payments,
     minuteLedger,
     balanceHistory: minuteLedger,
+    scanBalance: getOrRefreshFoodScanBalance(userId, Date.now(), { startTrial: false }),
     starPackages: STAR_PACKAGES,
+    starScanPackages: Object.values(STAR_SCAN_PACKAGES),
     telegramBotConfigured,
     telegramBotUsername,
     updatedAt: Date.now(),
@@ -839,9 +846,25 @@ async function startServer() {
         typeof lastTopic === 'string' ? lastTopic : null
       );
 
+      let savedNativeLanguage = getUserSettings(userId).nativeLanguage ?? null;
+      if (
+        !savedNativeLanguage &&
+        !isDeferred &&
+        !result.ignored &&
+        isFirstTurnAutoDetect &&
+        (result.detectedLanguage || result.lockedLanguage)
+      ) {
+        const detectedNative = (result.detectedLanguage || result.lockedLanguage || '').trim();
+        if (detectedNative) {
+          updateUserSettings(userId, { nativeLanguage: detectedNative });
+          savedNativeLanguage = detectedNative;
+        }
+      }
+
       res.status(200).json({
         ok: true,
         ...result,
+        nativeLanguage: savedNativeLanguage ?? result.detectedLanguage ?? result.lockedLanguage ?? null,
         usedKey: result.usedKey || 'key1',
         provider: result.provider || 'gemini',
         mode: resolveNovaMode(balance),
@@ -889,10 +912,27 @@ async function startServer() {
   app.post('/api/chat', handleChatRequest);
   app.post('/api/chat/turn', handleChatRequest);
 
+  app.get('/api/food-scans/status', (req, res) => {
+    const userId = authenticateExistingRequest(req);
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized session' });
+      return;
+    }
+    const startTrialParam = String(req.query?.startTrial ?? '').toLowerCase();
+    const startTrial = startTrialParam === '1' || startTrialParam === 'true';
+    const scanBalance = getOrRefreshFoodScanBalance(userId, Date.now(), { startTrial });
+    res.json({
+      ok: true,
+      scanBalance,
+      starScanPackages: Object.values(STAR_SCAN_PACKAGES),
+    });
+  });
+
   app.post(
     '/api/analyze-food',
     express.raw({ type: 'multipart/form-data', limit: '8mb' }),
     async (req, res) => {
+      let currentUserId: string | null = null;
       try {
         const contentType = String(req.headers['content-type'] || '').toLowerCase();
         let payloadBody: Record<string, unknown> = {};
@@ -926,15 +966,39 @@ async function startServer() {
           res.status(401).json({ ok: false, error: 'Unauthorized session' });
           return;
         }
+        currentUserId = userId;
+
+        const nowMs = Date.now();
+        const preScanBalance = getOrRefreshFoodScanBalance(userId, nowMs, { startTrial: true });
 
         if (!rawImageBase64) {
-          res.status(400).json({ ok: false, error: 'Food image is required.', minutesDeducted: false });
+          res.status(400).json({
+            ok: false,
+            error: 'Food image is required.',
+            scanBalance: preScanBalance,
+            scanDeducted: false,
+            minutesDeducted: false,
+          });
           return;
         }
         if (rawImageBase64.length > 6_000_000) {
           res.status(400).json({
             ok: false,
             error: 'Photo is too large. Please pick a smaller image.',
+            scanBalance: preScanBalance,
+            scanDeducted: false,
+            minutesDeducted: false,
+          });
+          return;
+        }
+
+        if (preScanBalance.totalRemaining <= 0) {
+          res.status(402).json({
+            ok: false,
+            code: 'NO_SCANS_LEFT',
+            error: 'Free and purchased food scans are exhausted.',
+            scanBalance: preScanBalance,
+            scanDeducted: false,
             minutesDeducted: false,
           });
           return;
@@ -944,6 +1008,8 @@ async function startServer() {
           res.status(200).json({
             ok: false,
             error: 'AI API keys are not configured on the server.',
+            scanBalance: preScanBalance,
+            scanDeducted: false,
             minutesDeducted: false,
           });
           return;
@@ -953,6 +1019,7 @@ async function startServer() {
         const requestedNative =
           (typeof payloadBody.nativeLanguage === 'string' && payloadBody.nativeLanguage.trim()) ||
           (typeof payloadBody.native_language === 'string' && payloadBody.native_language.trim()) ||
+          settings.nativeLanguage ||
           null;
         const requestedLocked =
           (typeof payloadBody.lockedLanguage === 'string' && payloadBody.lockedLanguage.trim()) ||
@@ -973,6 +1040,19 @@ async function startServer() {
           env: process.env,
         });
 
+        const consumed = consumeFoodScanAtomic(userId, Date.now());
+        if (!consumed.ok) {
+          res.status(402).json({
+            ok: false,
+            code: 'NO_SCANS_LEFT',
+            error: 'Free and purchased food scans are exhausted.',
+            scanBalance: consumed.scanBalance,
+            scanDeducted: false,
+            minutesDeducted: false,
+          });
+          return;
+        }
+
         const emotionId = inferEmotionFromText(
           visionResult.analysis.summaryText,
           'assistant'
@@ -987,13 +1067,21 @@ async function startServer() {
           reply: visionResult.analysis.summaryText,
           replyLanguage: visionResult.analysis.language,
           emotionId,
+          scanBalance: consumed.scanBalance,
+          scanDeducted: true,
+          deductedSource: consumed.source,
           minutesDeducted: false,
         });
       } catch (err) {
         console.warn('Food analysis fallback:', formatFriendlyAiError(err));
+        const fallbackScanBal = currentUserId
+          ? getOrRefreshFoodScanBalance(currentUserId, Date.now(), { startTrial: false })
+          : undefined;
         res.status(200).json({
           ok: false,
           error: formatFriendlyAiError(err),
+          ...(fallbackScanBal ? { scanBalance: fallbackScanBal } : {}),
+          scanDeducted: false,
           minutesDeducted: false,
         });
       }
@@ -1045,6 +1133,8 @@ async function startServer() {
       subtitlesEnabled,
       lockedLanguage,
       practice_language,
+      nativeLanguage,
+      native_language,
       personalityArchetype,
       resetPersonalityTraits,
     } = req.body ?? {};
@@ -1054,10 +1144,17 @@ async function startServer() {
         : typeof practice_language === 'string' && practice_language.trim()
           ? practice_language.trim()
           : undefined;
+    const nextNativeLanguage =
+      typeof nativeLanguage === 'string' && nativeLanguage.trim()
+        ? nativeLanguage.trim()
+        : typeof native_language === 'string' && native_language.trim()
+          ? native_language.trim()
+          : undefined;
     const settings = updateUserSettings(userId, {
       memoryEnabled: typeof memoryEnabled === 'boolean' ? memoryEnabled : undefined,
       subtitlesEnabled: typeof subtitlesEnabled === 'boolean' ? subtitlesEnabled : undefined,
       lockedLanguage: nextLockedLanguage,
+      nativeLanguage: nextNativeLanguage,
       personalityArchetype:
         typeof personalityArchetype === 'string'
           ? normalizePersonalityArchetype(personalityArchetype)
@@ -1131,19 +1228,71 @@ async function startServer() {
       getTelegramBotConfig();
     res.json({
       packages: STAR_PACKAGES,
+      scanPackages: Object.values(STAR_SCAN_PACKAGES),
       telegramBotConfigured,
       telegramBotUsername,
     });
   });
 
-  const handleCreateInvoice = async (req: express.Request, res: express.Response) => {
+  const handleCreateScanInvoice = async (req: express.Request, res: express.Response) => {
     try {
       const userId = authenticateExistingRequest(req);
       if (!userId) {
         res.status(401).json({ ok: false, error: 'Unauthorized session' });
         return;
       }
-      const { packageId, minutes } = req.body ?? {};
+      const { packageId, scans } = req.body ?? {};
+      const resolvedPkgId =
+        typeof packageId === 'string' && packageId.trim()
+          ? packageId.trim()
+          : scans !== undefined
+            ? undefined
+            : 'scan_50';
+      const result = await createTelegramStarsScanInvoice({
+        userId,
+        packageId: resolvedPkgId,
+        scans: scans !== undefined ? Number(scans) : undefined,
+      });
+
+      if (result.invalidPackage) {
+        res.status(400).json(result);
+        return;
+      }
+      if (!result.configured) {
+        res.status(503).json(result);
+        return;
+      }
+      if (!result.ok) {
+        res.status(502).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to create food scan Stars invoice',
+      });
+    }
+  };
+
+  app.post('/api/stars/create-scan-invoice', handleCreateScanInvoice);
+
+  const handleCreateInvoice = async (req: express.Request, res: express.Response) => {
+    try {
+      const { packageId, minutes, itemType, scans } = req.body ?? {};
+      if (
+        itemType === 'food_scans' ||
+        scans !== undefined ||
+        (typeof packageId === 'string' && packageId.trim().toLowerCase().startsWith('scan'))
+      ) {
+        await handleCreateScanInvoice(req, res);
+        return;
+      }
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ ok: false, error: 'Unauthorized session' });
+        return;
+      }
       const resolvedPkgId =
         typeof packageId === 'string' && packageId.trim()
           ? packageId.trim()
@@ -1197,6 +1346,7 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
+    const scanBalance = getOrRefreshFoodScanBalance(order.userId, Date.now(), { startTrial: false });
     const history = getRecentMessages(order.userId, 1500);
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
@@ -1204,6 +1354,7 @@ async function startServer() {
     res.json({
       order,
       balance,
+      scanBalance,
       freeSeconds: balance.freeSeconds,
       paidSeconds: balance.paidSeconds,
       lastFreeResetAt: balance.lastFreeResetAt,
@@ -1244,6 +1395,11 @@ async function startServer() {
       const balance = result.order
         ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0)
         : null;
+      const scanBalance =
+        result.scanBalance ??
+        (result.order
+          ? getOrRefreshFoodScanBalance(result.order.userId, Date.now(), { startTrial: false })
+          : undefined);
       const history = result.order ? getRecentMessages(result.order.userId, 1500) : undefined;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : undefined;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : undefined;
@@ -1251,6 +1407,7 @@ async function startServer() {
       res.json({
         ...result,
         balance,
+        ...(scanBalance ? { scanBalance } : {}),
         ...(balance
           ? {
               freeSeconds: balance.freeSeconds,

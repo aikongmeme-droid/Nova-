@@ -274,3 +274,227 @@ test('POST /api/analyze-food handles JSON & FormData uploads with Gemini->Groq v
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Food scan billing lifecycle: 30-day trial start on first open, 3->2->1->0->402 NO_SCANS_LEFT, zero deduction on AI failure, and Stars paid scan fallback', async () => {
+  const kv = createMockKv();
+  const botToken = '555666:TEST_FOOD_SCAN_LIMITS';
+  const tgUserId = 44556611;
+  const initData = signTestTelegramInitData(botToken, tgUserId);
+  let failAi = false;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      if (failAi) {
+        return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      dishName: 'Plov',
+                      ingredients: [{ name: 'Rice & Beef', grams: 320, calories: 580 }],
+                      totalGrams: 320,
+                      calories: 580,
+                      protein: 22,
+                      fat: 24,
+                      carbs: 64,
+                      tip: 'Enjoy with fresh salad.',
+                      summaryText: 'Plov: ~320g · 580 kcal.',
+                      language: 'en-US',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (urlStr.endsWith('/createInvoiceLink')) {
+      return new Response(
+        JSON.stringify({ ok: true, result: 'https://t.me/$test_fscan_50_invoice' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (urlStr.endsWith('/answerPreCheckoutQuery')) {
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    void init;
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      NOVA_KV: kv,
+      TELEGRAM_BOT_TOKEN: botToken,
+      GEMINI_API_KEY: 'gem-key',
+    };
+
+    // 1. Before opening scanner: trialStarted is false
+    const statusBefore = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/food-scans/status?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}`
+      ),
+      env
+    );
+    assert.equal(statusBefore?.status, 200);
+    const beforeJson = (await statusBefore!.json()) as {
+      scanBalance: { trialStarted: boolean; freeRemaining: number; purchasedScans: number };
+    };
+    assert.equal(beforeJson.scanBalance.trialStarted, false);
+    assert.equal(beforeJson.scanBalance.freeRemaining, 3);
+    assert.equal(beforeJson.scanBalance.purchasedScans, 0);
+
+    // 2. Opening scanner (?startTrial=1) starts 30-day trial
+    const statusOpen = await handleEdgeApiRequest(
+      new Request(
+        `https://nova.example.workers.dev/api/food-scans/status?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
+          initData
+        )}&startTrial=1`
+      ),
+      env
+    );
+    const openJson = (await statusOpen!.json()) as {
+      scanBalance: { trialStarted: boolean; trialActive: boolean; freeRemaining: number; secondsUntilReset: number };
+    };
+    assert.equal(openJson.scanBalance.trialStarted, true);
+    assert.equal(openJson.scanBalance.trialActive, true);
+    assert.equal(openJson.scanBalance.freeRemaining, 3);
+    assert.ok(openJson.scanBalance.secondsUntilReset > 86000);
+
+    const runScan = async () =>
+      handleEdgeApiRequest(
+        new Request('https://nova.example.workers.dev/api/analyze-food', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            telegram_user_id: String(tgUserId),
+            tgInitData: initData,
+            imageBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            imageMimeType: 'image/png',
+          }),
+        }),
+        env
+      );
+
+    // 3. Failed AI call MUST NOT deduct a scan
+    failAi = true;
+    const failedRes = await runScan();
+    assert.equal(failedRes?.status, 200);
+    const failedJson = (await failedRes!.json()) as {
+      ok: boolean;
+      scanDeducted: boolean;
+      scanBalance: { freeRemaining: number };
+    };
+    assert.equal(failedJson.ok, false);
+    assert.equal(failedJson.scanDeducted, false);
+    assert.equal(failedJson.scanBalance.freeRemaining, 3);
+
+    // 4. Three successful scans deduct 3 -> 2 -> 1 -> 0
+    failAi = false;
+    for (const expectedRemaining of [2, 1, 0]) {
+      const res = await runScan();
+      assert.equal(res?.status, 200);
+      const body = (await res!.json()) as {
+        ok: boolean;
+        scanDeducted: boolean;
+        deductedSource: string;
+        scanBalance: { freeRemaining: number; totalRemaining: number };
+      };
+      assert.equal(body.ok, true);
+      assert.equal(body.scanDeducted, true);
+      assert.equal(body.deductedSource, 'free');
+      assert.equal(body.scanBalance.freeRemaining, expectedRemaining);
+      assert.equal(body.scanBalance.totalRemaining, expectedRemaining);
+    }
+
+    // 5. Fourth scan returns HTTP 402 NO_SCANS_LEFT
+    const blockedRes = await runScan();
+    assert.equal(blockedRes?.status, 402);
+    const blockedJson = (await blockedRes!.json()) as {
+      ok: boolean;
+      code: string;
+      scanDeducted: boolean;
+      scanBalance: { freeRemaining: number; purchasedScans: number; totalRemaining: number };
+    };
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.code, 'NO_SCANS_LEFT');
+    assert.equal(blockedJson.scanDeducted, false);
+    assert.equal(blockedJson.scanBalance.totalRemaining, 0);
+
+    // 6. Purchase 50 scans with Telegram Stars (50 XTR) -> paid balance becomes 50 & deducts paid when freeRemaining=0
+    const invRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/stars/create-scan-invoice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegram_user_id: String(tgUserId),
+          tgInitData: initData,
+          packageId: 'scan_50',
+        }),
+      }),
+      env
+    );
+    assert.equal(invRes?.status, 200);
+    const invJson = (await invRes!.json()) as {
+      ok: boolean;
+      order: { invoicePayload: string; scans: number; starsAmount: number; itemType: string };
+    };
+    assert.equal(invJson.ok, true);
+    assert.equal(invJson.order.scans, 50);
+    assert.equal(invJson.order.starsAmount, 50);
+    assert.equal(invJson.order.itemType, 'food_scans');
+
+    const hookRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/telegram-webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: {
+            from: { id: tgUserId },
+            successful_payment: {
+              currency: 'XTR',
+              total_amount: 50,
+              invoice_payload: invJson.order.invoicePayload,
+              telegram_payment_charge_id: 'chg_fscan_50_01',
+            },
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(hookRes?.status, 200);
+    const hookJson = (await hookRes!.json()) as {
+      action: string;
+      scanBalance: { purchasedScans: number; freeRemaining: number };
+    };
+    assert.equal(hookJson.action, 'food_scans_credited');
+    assert.equal(hookJson.scanBalance.purchasedScans, 50);
+    assert.equal(hookJson.scanBalance.freeRemaining, 0);
+
+    const paidScanRes = await runScan();
+    assert.equal(paidScanRes?.status, 200);
+    const paidScanJson = (await paidScanRes!.json()) as {
+      ok: boolean;
+      deductedSource: string;
+      scanBalance: { freeRemaining: number; purchasedScans: number; totalRemaining: number };
+    };
+    assert.equal(paidScanJson.ok, true);
+    assert.equal(paidScanJson.deductedSource, 'paid');
+    assert.equal(paidScanJson.scanBalance.freeRemaining, 0);
+    assert.equal(paidScanJson.scanBalance.purchasedScans, 49);
+    assert.equal(paidScanJson.scanBalance.totalRemaining, 49);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
