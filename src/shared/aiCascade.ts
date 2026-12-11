@@ -25,6 +25,14 @@ import {
   stripReasoningTags,
 } from './aiFailover';
 import { buildNovaSystemPrompt, type NovaCascadeProfile } from './novaPrompt';
+import {
+  type AiProviderId,
+  type AiTaskKind,
+  estimateTokensForText,
+  recordProviderFailure,
+  recordProviderSuccess,
+  routeAttemptsByQuotaAndTask,
+} from './providerQuota';
 
 export interface CascadeMessage {
   role: string;
@@ -377,7 +385,13 @@ export async function askNovaCascade(
   recentMessages: CascadeMessage[],
   imageBase64: string | null = null,
   mimeType = 'image/jpeg',
-  options?: { maxTokens?: number; systemPromptOverride?: string; timeoutMs?: number }
+  options?: {
+    maxTokens?: number;
+    systemPromptOverride?: string;
+    timeoutMs?: number;
+    taskType?: AiTaskKind;
+    rotateVoiceProviders?: boolean;
+  }
 ): Promise<CascadeCallResult> {
   const systemPrompt = options?.systemPromptOverride || buildNovaSystemPrompt(profile);
   // Keep only last 6–8 recent turns for low-latency phone-like conversation
@@ -398,7 +412,7 @@ export async function askNovaCascade(
   const cohereModel = env.COHERE_MODEL || DEFAULT_COHERE_MODEL;
 
   const rawPipeline: Array<{
-    provider: string;
+    provider: AiProviderId;
     model: string;
     apiKey?: string;
     run: () => Promise<CascadeCallResult>;
@@ -407,7 +421,7 @@ export async function askNovaCascade(
         ...(env.GEMINI_API_KEY?.trim()
           ? [
               {
-                provider: 'gemini',
+                provider: 'gemini' as const,
                 model: visionGeminiModel,
                 apiKey: env.GEMINI_API_KEY,
                 run: () =>
@@ -427,7 +441,7 @@ export async function askNovaCascade(
         ...(env.GROQ_API_KEY?.trim()
           ? [
               {
-                provider: 'groq',
+                provider: 'groq' as const,
                 model: groqVisionModel,
                 apiKey: env.GROQ_API_KEY,
                 run: () =>
@@ -449,7 +463,7 @@ export async function askNovaCascade(
         ...(env.MISTRAL_API_KEY?.trim()
           ? [
               {
-                provider: 'mistral',
+                provider: 'mistral' as const,
                 model: mistralVisionModel,
                 apiKey: env.MISTRAL_API_KEY,
                 run: () =>
@@ -471,7 +485,7 @@ export async function askNovaCascade(
         ...(env.OPENROUTER_API_KEY?.trim()
           ? [
               {
-                provider: 'openrouter',
+                provider: 'openrouter' as const,
                 model: openRouterModel,
                 apiKey: env.OPENROUTER_API_KEY,
                 run: () =>
@@ -495,7 +509,7 @@ export async function askNovaCascade(
         ...(env.GEMINI_API_KEY?.trim()
           ? [
               {
-                provider: 'gemini',
+                provider: 'gemini' as const,
                 model: textGeminiModel,
                 apiKey: env.GEMINI_API_KEY,
                 run: () =>
@@ -513,7 +527,7 @@ export async function askNovaCascade(
         ...(env.GROQ_API_KEY?.trim()
           ? [
               {
-                provider: 'groq',
+                provider: 'groq' as const,
                 model: groqTextModel,
                 apiKey: env.GROQ_API_KEY,
                 run: () =>
@@ -533,7 +547,7 @@ export async function askNovaCascade(
         ...(env.MISTRAL_API_KEY?.trim()
           ? [
               {
-                provider: 'mistral',
+                provider: 'mistral' as const,
                 model: mistralTextModel,
                 apiKey: env.MISTRAL_API_KEY,
                 run: () =>
@@ -553,7 +567,7 @@ export async function askNovaCascade(
         ...(env.AI && typeof env.AI.run === 'function'
           ? [
               {
-                provider: 'cloudflare-ai',
+                provider: 'cloudflare-ai' as const,
                 model: cfModel,
                 run: () =>
                   callCloudflareAI({
@@ -570,7 +584,7 @@ export async function askNovaCascade(
         ...(env.OPENROUTER_API_KEY?.trim()
           ? [
               {
-                provider: 'openrouter',
+                provider: 'openrouter' as const,
                 model: openRouterModel,
                 apiKey: env.OPENROUTER_API_KEY,
                 run: () =>
@@ -590,7 +604,7 @@ export async function askNovaCascade(
         ...(env.COHERE_API_KEY?.trim()
           ? [
               {
-                provider: 'cohere',
+                provider: 'cohere' as const,
                 model: cohereModel,
                 apiKey: env.COHERE_API_KEY,
                 run: () =>
@@ -607,12 +621,36 @@ export async function askNovaCascade(
           : []),
       ];
 
-  const pipeline = filterActiveAiAttempts(rawPipeline);
+  const estimatedInputTokens =
+    estimateTokensForText(systemPrompt) +
+    boundedMessages.reduce((acc, m) => acc + estimateTokensForText(m.content), 0);
+  const taskType: AiTaskKind = options?.taskType ?? (imageBase64 ? 'food_vision' : 'text_chat');
+  const pipeline = routeAttemptsByQuotaAndTask(filterActiveAiAttempts(rawPipeline), {
+    taskType,
+    estimatedTokens: estimatedInputTokens + maxTokens,
+    rotateVoiceProviders: options?.rotateVoiceProviders,
+  });
   const errors: string[] = [];
   for (const step of pipeline) {
     try {
-      return await step.run();
+      const result = await step.run();
+      recordProviderSuccess({
+        provider: step.provider,
+        model: step.model,
+        estimatedTokens: estimatedInputTokens + estimateTokensForText(result.text),
+      });
+      return result;
     } catch (err) {
+      const errStatus =
+        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : undefined;
+      recordProviderFailure({
+        provider: step.provider,
+        model: step.model,
+        status: errStatus,
+        estimatedTokens: estimatedInputTokens,
+      });
       markAiAttemptCooldown({
         provider: step.provider,
         model: step.model,

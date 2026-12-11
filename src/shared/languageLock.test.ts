@@ -10,6 +10,7 @@ import {
   inferInitialLanguageWithConfidence,
   isAmbiguousShortUtterance,
   normalizeToBcp47,
+  resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
 } from './languageLock';
@@ -232,4 +233,48 @@ test('Turn 1 locks short real greetings (Hi/Hey/Oi) while skipping pure non-lexi
   assert.equal(lockedForeign.didSwitch, false);
   assert.equal(lockedForeign.shouldIgnoreForeignSpeech, true);
 });
+
+test('resolveInitialSpeechHintLang hints ASR on Turn 1 without forcing lockedLanguage and locks Russian on Turn 1 cleanly', () => {
+  assert.equal(
+    resolveInitialSpeechHintLang({
+      lockedLanguage: null,
+      nativeLanguage: null,
+      browserLanguage: 'ru-RU',
+      historyCount: 0,
+    }),
+    'ru-RU'
+  );
+
+  // Even if lockedLanguage was stored while history is empty, nativeLanguage/browser still hints Turn 1 cleanly
+  assert.equal(
+    resolveInitialSpeechHintLang({
+      lockedLanguage: 'en-US',
+      nativeLanguage: 'uz-UZ',
+      browserLanguage: 'en-US',
+      historyCount: 0,
+    }),
+    'uz-UZ'
+  );
+
+  // Once history > 0, lockedLanguage takes priority
+  assert.equal(
+    resolveInitialSpeechHintLang({
+      lockedLanguage: 'es-ES',
+      nativeLanguage: 'ru-RU',
+      browserLanguage: 'en-US',
+      historyCount: 2,
+    }),
+    'es-ES'
+  );
+
+  // Turn 1 with lockedLanguage=null in Russian locks onto ru-RU and does NOT ignore speech
+  const ruTurn1 = resolveNextConversationLanguage({
+    currentLanguage: null,
+    userText: 'Привет, как дела?',
+    modelDetectedLanguage: 'ru-RU',
+  });
+  assert.equal(ruTurn1.lockedLanguage, 'ru-RU');
+  assert.equal(ruTurn1.shouldIgnoreForeignSpeech, false);
+});
+
 

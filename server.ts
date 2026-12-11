@@ -57,6 +57,7 @@ import {
   formatFriendlyAiError,
   runNovaChatTurn,
   synthesizeMessageSpeech,
+  transcribeAudioServer,
 } from './server/ai';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -750,8 +751,11 @@ async function startServer() {
         : undefined;
       const isDeferred = Boolean(deferPersistence);
 
-      const requestedPracticeLang =
-        typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
+      const isFirstTurnAutoDetect =
+        body.isFirstTurn === true && body.lockedLanguage === null;
+      const requestedPracticeLang = isFirstTurnAutoDetect
+        ? null
+        : typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
           ? body.lockedLanguage.trim()
           : typeof body.practiceLanguage === 'string' && body.practiceLanguage.trim()
             ? body.practiceLanguage.trim()
@@ -780,6 +784,8 @@ async function startServer() {
         clientHistory: trimmedClientHistory,
         lastTopic: typeof lastTopic === 'string' ? lastTopic : null,
         deferPersistence: isDeferred,
+        isFirstTurn: body.isFirstTurn === true,
+        isVoiceSession: body.isVoiceSession === true || isVoiceTurn,
       });
 
       if (
@@ -1089,6 +1095,32 @@ async function startServer() {
     } catch (err) {
       console.error('TTS endpoint error:', err);
       res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+        error: formatFriendlyAiError(err),
+      });
+    }
+  });
+
+  app.post('/api/stt', async (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized session' });
+        return;
+      }
+      const { audioBase64, audioMimeType } = req.body ?? {};
+      if (typeof audioBase64 !== 'string' || !audioBase64.trim()) {
+        res.status(400).json({ error: 'audioBase64 is required' });
+        return;
+      }
+      const stt = await transcribeAudioServer({
+        audioBase64: audioBase64.trim(),
+        audioMimeType: typeof audioMimeType === 'string' ? audioMimeType : undefined,
+      });
+      res.json({ ok: true, ...stt });
+    } catch (err) {
+      console.error('STT endpoint error:', err);
+      res.status(503).json({
+        ok: false,
         error: formatFriendlyAiError(err),
       });
     }

@@ -21,6 +21,7 @@ import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './shared/inputFilt
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
 import { evaluateClientChatCooldown } from './shared/chatRateLimit';
 import {
+  resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
 } from './shared/languageLock';
@@ -78,11 +79,13 @@ import {
   queryMicPermissionState,
 } from './utils/speechSync';
 import {
-  acquireMicStreamSingleton,
   hasActiveMicStream,
   releaseMicStreamSingleton,
-  setMicStreamMuted,
 } from './utils/micStreamSingleton';
+import {
+  VoiceFallbackRecorderController,
+  isMediaRecorderFallbackSupported,
+} from './utils/voiceFallbackRecorder';
 import type { VoiceInitPhase } from './utils/voicePipeline';
 import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
 import {
@@ -174,8 +177,8 @@ export default function App() {
   const memoryEnabledRef = useRef<boolean>(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(true);
   const subtitlesEnabledRef = useRef<boolean>(true);
-  const [lockedLanguage, setLockedLanguage] = useState<string | null>('en-US');
-  const lockedLanguageRef = useRef<string | null>('en-US');
+  const [lockedLanguage, setLockedLanguage] = useState<string | null>(null);
+  const lockedLanguageRef = useRef<string | null>(null);
   const [personalityArchetype, setPersonalityArchetype] =
     useState<PersonalityArchetypeId>('adaptive');
   const personalityArchetypeRef = useRef<PersonalityArchetypeId>('adaptive');
@@ -187,6 +190,7 @@ export default function App() {
   const [status, setStatus] = useState<NovaVoiceStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceLoopState>('IDLE');
   const [voiceInitPhase, setVoiceInitPhase] = useState<VoiceInitPhase>('idle');
+  const [fallbackRecording, setFallbackRecording] = useState<boolean>(false);
   const [emotionId, setEmotionId] = useState<string>('friendlysmile');
   const [activeProsody, setActiveProsody] = useState<VoiceProsodyProfile>(() =>
     resolveVoiceProsody({ emotionId: 'friendlysmile' })
@@ -223,10 +227,13 @@ export default function App() {
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
 
-  // Web Speech API controller & buffered D1 sync refs (mic stream lives in module singleton)
+  // Web Speech API controller, single fallback MediaRecorder, & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
+  const fallbackRecorderRef = useRef<VoiceFallbackRecorderController>(
+    new VoiceFallbackRecorderController()
+  );
+  const voiceModeRef = useRef<'speech_recognition' | 'manual_fallback'>('speech_recognition');
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
-  const micPermissionGrantedRef = useRef<boolean>(false);
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
   const lastAiReplyRef = useRef<{
@@ -497,25 +504,6 @@ export default function App() {
     releaseMicStreamSingleton();
   }, []);
 
-  const acquireSingleMicStream = useCallback(async (): Promise<{
-    ok: boolean;
-    errorCode?: 'not-allowed' | 'audio-capture';
-  }> => {
-    const res = await acquireMicStreamSingleton();
-    if (res.ok) {
-      micPermissionGrantedRef.current = true;
-      speechSyncRef.current.setMicPermissionGranted(true);
-      setMicPermission('granted');
-      return { ok: true };
-    }
-    if (res.errorCode === 'not-allowed') {
-      micPermissionGrantedRef.current = false;
-      setMicPermission('denied');
-      return { ok: false, errorCode: 'not-allowed' };
-    }
-    return { ok: false, errorCode: 'audio-capture' };
-  }, []);
-
   const stopAllAudioPipeline = useCallback(
     (options?: { isUnloading?: boolean; skipServerStop?: boolean }) => {
       const isUnloading = Boolean(options?.isUnloading);
@@ -524,6 +512,7 @@ export default function App() {
         isActiveRef.current ||
         activeServerSessionStartedRef.current ||
         speechSyncRef.current.isRecognitionRunning() ||
+        fallbackRecorderRef.current.isRecording() ||
         hasActiveMicStream() ||
         hasUnsyncedStateRef.current ||
         callElapsedSecondsRef.current > 0;
@@ -532,6 +521,7 @@ export default function App() {
         setVoiceInitPhase('stopping');
       }
       isActiveRef.current = false;
+      voiceModeRef.current = 'speech_recognition';
       voiceStateRef.current = 'IDLE';
       statusRef.current = 'idle';
       voiceSessionSeqRef.current += 1;
@@ -547,6 +537,7 @@ export default function App() {
         audioPulseTimerRef.current = null;
       }
 
+      fallbackRecorderRef.current.cancel();
       speechSyncRef.current.stopRecognition();
       speechSyncRef.current.cancelSynthesis();
       stopFallbackAudio();
@@ -557,6 +548,7 @@ export default function App() {
       heldTurnSecondsRef.current = 0;
 
       if (!isUnloading) {
+        setFallbackRecording(false);
         setSpeakingMessageId(null);
         setAudioLevel(0);
         setVoiceState('IDLE');
@@ -575,24 +567,36 @@ export default function App() {
         });
       }
     },
-    [applyEmotionState, flushBufferedUserState, releaseActiveMicStream]
+    [applyEmotionState, flushBufferedUserState, releaseActiveMicStream, stopFallbackAudio]
   );
 
   const syncStatus = useCallback(
     (next: NovaVoiceStatus | ((prev: NovaVoiceStatus) => NovaVoiceStatus)) => {
       const updateStateMachine = (resolvedStatus: NovaVoiceStatus) => {
         const mappedState: VoiceLoopState =
-          resolvedStatus === 'speaking'
-            ? 'SPEAKING'
-            : resolvedStatus === 'thinking'
-              ? 'THINKING'
-              : resolvedStatus === 'muted'
-                ? 'MUTED'
-                : resolvedStatus === 'paused'
-                  ? 'PAUSED'
-                  : resolvedStatus === 'listening' || resolvedStatus === 'connecting'
-                    ? 'LISTENING'
-                    : 'IDLE';
+          resolvedStatus === 'requesting_permission'
+            ? 'REQUESTING_PERMISSION'
+            : resolvedStatus === 'speaking'
+              ? 'SPEAKING'
+              : resolvedStatus === 'processing'
+                ? 'PROCESSING'
+                : resolvedStatus === 'thinking'
+                  ? 'THINKING'
+                  : resolvedStatus === 'recovering'
+                    ? 'RECOVERING'
+                    : resolvedStatus === 'microphone_busy'
+                      ? 'MICROPHONE_BUSY'
+                      : resolvedStatus === 'manual_fallback'
+                        ? 'MANUAL_FALLBACK'
+                        : resolvedStatus === 'muted'
+                          ? 'MUTED'
+                          : resolvedStatus === 'paused'
+                            ? 'PAUSED'
+                            : resolvedStatus === 'stopped'
+                              ? 'STOPPED'
+                              : resolvedStatus === 'listening' || resolvedStatus === 'connecting'
+                                ? 'LISTENING'
+                                : 'IDLE';
         voiceStateRef.current = mappedState;
         speechSyncRef.current.setLoopState(mappedState);
         setVoiceState(mappedState);
@@ -624,7 +628,8 @@ export default function App() {
     (event: VoiceLoopEvent) => {
       const nextState = transitionVoiceLoopState(voiceStateRef.current, event, {
         totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
-        stopRequested: !isActiveRef.current && event.type !== 'START_SESSION',
+        stopRequested: !isActiveRef.current && event.type !== 'START_SESSION' && event.type !== 'REQUEST_PERMISSION',
+        fallbackActive: voiceModeRef.current === 'manual_fallback',
       });
       voiceStateRef.current = nextState;
       speechSyncRef.current.setLoopState(nextState);
@@ -764,11 +769,23 @@ export default function App() {
           setNativeLanguage(serverNativeLang);
           void persistNativeLanguage(resolvedUid, serverNativeLang);
         }
+        const hasPriorHistory = mergedHistory.length > 0;
+        const rawServerLocked =
+          serverLockedLang === 'en-US' && !hasPriorHistory && !localSnap?.settings?.lockedLanguage
+            ? null
+            : serverLockedLang;
         const effectiveLocked =
-          serverLockedLang ?? localSnap?.settings?.lockedLanguage ?? 'en-US';
+          localSnap?.settings?.lockedLanguage ?? rawServerLocked ?? null;
         lockedLanguageRef.current = effectiveLocked;
         setLockedLanguage(effectiveLocked);
-        speechSyncRef.current.setLanguage(effectiveLocked);
+        speechSyncRef.current.setLanguage(
+          resolveInitialSpeechHintLang({
+            lockedLanguage: effectiveLocked,
+            nativeLanguage: nativeLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+            historyCount: mergedHistory.length,
+          })
+        );
         const rawArchetype =
           localSnap?.settings?.personalityArchetype &&
           localSnap.settings.personalityArchetype !== 'adaptive'
@@ -794,10 +811,18 @@ export default function App() {
       } else if (localSnap?.settings) {
         setMemoryEnabled(Boolean(localSnap.settings.memoryEnabled));
         setSubtitlesEnabled(Boolean(localSnap.settings.subtitlesEnabled));
-        const localLocked = localSnap.settings.lockedLanguage || 'en-US';
+        const localLocked =
+          mergedHistory.length > 0 ? (localSnap.settings.lockedLanguage ?? null) : localSnap.settings.lockedLanguage ?? null;
         lockedLanguageRef.current = localLocked;
         setLockedLanguage(localLocked);
-        speechSyncRef.current.setLanguage(localLocked);
+        speechSyncRef.current.setLanguage(
+          resolveInitialSpeechHintLang({
+            lockedLanguage: localLocked,
+            nativeLanguage: nativeLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+            historyCount: mergedHistory.length,
+          })
+        );
       }
     };
 
@@ -934,38 +959,56 @@ export default function App() {
     return () => window.clearInterval(syncTimer);
   }, [flushBufferedUserState]);
 
-  // Automatically disconnect Web Speech recognition and flush buffered state if user refreshes, closes, hides, or reloads
+  // Pause safely when Telegram / browser goes to background; stop completely only on page unload
   useEffect(() => {
     const hasOpenMicHardware = () =>
-      isActiveRef.current || speechSyncRef.current.isRecognitionRunning();
+      isActiveRef.current ||
+      speechSyncRef.current.isRecognitionRunning() ||
+      fallbackRecorderRef.current.isRecording() ||
+      hasActiveMicStream();
 
-    const flushAndStopMic = (isUnloading: boolean) => {
-      if (isUnloading && hasFlushedUnloadRef.current) {
-        return;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (isActiveRef.current) {
+          fallbackRecorderRef.current.cancel();
+          setFallbackRecording(false);
+          speechSyncRef.current.pauseRecognition('PAUSED');
+          speechSyncRef.current.cancelSynthesis();
+          stopFallbackAudio();
+          releaseActiveMicStream();
+          setAudioLevel(0);
+          silenceTrackerRef.current.reset();
+          if (statusRef.current !== 'muted' && statusRef.current !== 'paused') {
+            dispatchVoiceEvent({ type: 'PAUSE_MIC' });
+          }
+          if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+            void flushBufferedUserState();
+          }
+        } else if (hasOpenMicHardware() || callElapsedSecondsRef.current > 0 || hasUnsyncedStateRef.current) {
+          stopAllAudioPipeline({ isUnloading: false });
+        } else if (stateHydratedRef.current) {
+          persistLocalSnapshot();
+        }
+      } else {
+        hasFlushedUnloadRef.current = false;
       }
+    };
+
+    const onUnloadOrRefresh = () => {
+      if (hasFlushedUnloadRef.current) return;
       if (
         hasOpenMicHardware() ||
         activeServerSessionStartedRef.current ||
         callElapsedSecondsRef.current > 0 ||
         hasUnsyncedStateRef.current
       ) {
-        stopAllAudioPipeline({ isUnloading });
+        stopAllAudioPipeline({ isUnloading: true });
         return;
       }
       if (!stateHydratedRef.current) return;
       persistLocalSnapshot();
     };
 
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        flushAndStopMic(false);
-      } else {
-        hasFlushedUnloadRef.current = false;
-      }
-    };
-    const onUnloadOrRefresh = () => {
-      flushAndStopMic(true);
-    };
     const onPageShow = () => {
       hasFlushedUnloadRef.current = false;
     };
@@ -985,21 +1028,29 @@ export default function App() {
       window.removeEventListener('unload', onUnloadOrRefresh);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [persistLocalSnapshot, stopAllAudioPipeline]);
+  }, [
+    dispatchVoiceEvent,
+    flushBufferedUserState,
+    persistLocalSnapshot,
+    releaseActiveMicStream,
+    stopAllAudioPipeline,
+    stopFallbackAudio,
+  ]);
 
-  // Active call state keeps Stop & Mute/Resume visible; billing and silence auto-stop pause when muted or paused
+  // Active call state keeps Stop & Mute/Resume visible; billing only runs while voice session is genuinely working
   const isMicActive =
     isActiveRef.current &&
-    (status === 'connecting' ||
-      status === 'listening' ||
-      status === 'thinking' ||
-      status === 'speaking' ||
-      status === 'muted' ||
-      status === 'paused');
+    status !== 'idle' &&
+    status !== 'stopped' &&
+    status !== 'error';
 
   const isMicBillingActive =
     isActiveRef.current &&
-    (status === 'listening' || status === 'thinking' || status === 'speaking');
+    (status === 'listening' ||
+      status === 'thinking' ||
+      status === 'processing' ||
+      status === 'speaking' ||
+      (status === 'manual_fallback' && (fallbackRecording || inFlightVoiceTurnRef.current)));
 
   useEffect(() => {
     if (!isMicBillingActive) return;
@@ -1123,6 +1174,52 @@ export default function App() {
     }
   }, []);
 
+  const playServerAudioBase64 = useCallback(
+    async (
+      audioBase64: string,
+      mimeType?: string | null,
+      shouldContinue?: () => boolean
+    ): Promise<boolean> => {
+      if (!audioBase64 || (shouldContinue && !shouldContinue())) {
+        return false;
+      }
+      try {
+        stopFallbackAudio();
+        speechSyncRef.current.setExternalSpeaking(true);
+        const audio = new Audio(
+          `data:${mimeType || 'audio/wav'};base64,${audioBase64}`
+        );
+        fallbackAudioRef.current = audio;
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const safetyTimer = window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          }, 22000);
+          const done = (err?: unknown) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(safetyTimer);
+            if (err) reject(err);
+            else resolve();
+          };
+          audio.onended = () => done();
+          audio.onerror = () => done(new Error('Audio playback failed'));
+          void audio.play().catch(done);
+        });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        speechSyncRef.current.setExternalSpeaking(false);
+        stopFallbackAudio();
+      }
+    },
+    [stopFallbackAudio]
+  );
+
   const tryPlayServerTtsFallback = useCallback(
     async (
       text: string,
@@ -1141,7 +1238,7 @@ export default function App() {
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          signal: AbortSignal.timeout(2800),
+          signal: AbortSignal.timeout(4500),
           body: JSON.stringify({
             userId,
             telegram_user_id: telegramUserId,
@@ -1159,26 +1256,12 @@ export default function App() {
         if (!data?.audioBase64 || (shouldContinue && !shouldContinue())) {
           return false;
         }
-        stopFallbackAudio();
-        speechSyncRef.current.setExternalSpeaking(true);
-        const audio = new Audio(
-          `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`
-        );
-        fallbackAudioRef.current = audio;
-        await new Promise<void>((resolve, reject) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => reject(new Error('Fallback audio failed'));
-          void audio.play().catch(reject);
-        });
-        return true;
+        return await playServerAudioBase64(data.audioBase64, data.mimeType, shouldContinue);
       } catch {
         return false;
-      } finally {
-        speechSyncRef.current.setExternalSpeaking(false);
-        stopFallbackAudio();
       }
     },
-    [stopFallbackAudio]
+    [playServerAudioBase64]
   );
 
   const runTurnRequest = useCallback(
@@ -1213,8 +1296,18 @@ export default function App() {
         : 'readingthoughtfully';
       applyEmotionState(thinkingEmotion);
 
-      const activePracticeLang = lockedLanguageRef.current || 'en-US';
-      const hintLanguage = activePracticeLang;
+      const isFirstTurn = historyRef.current.length === 0 && !lockedLanguageRef.current;
+      const requestLockedLang = lockedLanguageRef.current || null;
+      const fallbackSpeakLang =
+        requestLockedLang ||
+        resolveInitialSpeechHintLang({
+          nativeLanguage: nativeLanguageRef.current,
+          browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+          historyCount: historyRef.current.length,
+        });
+      const hintLanguage = requestLockedLang || fallbackSpeakLang;
+      const shouldGenerateServerVoice =
+        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
       const trackVoiceBilling = Boolean(payload.fromVoiceSession);
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
@@ -1252,8 +1345,10 @@ export default function App() {
               tgInitData,
               tzOffsetMinutes,
               hintLanguage,
-              lockedLanguage: activePracticeLang,
-              practiceLanguage: activePracticeLang,
+              lockedLanguage: requestLockedLang,
+              practiceLanguage: requestLockedLang,
+              isFirstTurn,
+              isVoiceSession: Boolean(payload.fromVoiceSession),
               personalityArchetype: personalityArchetypeRef.current,
               personalityTraits: personalityTraitsRef.current,
               clientHistory: historyRef.current
@@ -1261,7 +1356,7 @@ export default function App() {
                 .map(({ imagePreviewUrl: _omit, ...rest }) => rest),
               lastTopic: lastTopicRef.current,
               deferPersistence: true,
-              generateVoice: false,
+              generateVoice: shouldGenerateServerVoice,
               textInput: payload.textInput,
               ...(payload.imageBase64
                 ? {
@@ -1274,7 +1369,7 @@ export default function App() {
           });
         } catch {
           refundFailedHeldTurnSeconds();
-          const baseLang = (activePracticeLang || 'en').toLowerCase().split(/[-_]/)[0];
+          const baseLang = (fallbackSpeakLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
             baseLang === 'ru'
               ? 'Извини, связь прервалась на секунду. Повтори, пожалуйста?'
@@ -1289,7 +1384,7 @@ export default function App() {
           ) {
             if (isSpeechSynthesisSupported()) {
               await speechSyncRef.current
-                .speakWithSynthesis(fallbackLine, activePracticeLang, {
+                .speakWithSynthesis(fallbackLine, fallbackSpeakLang, {
                   startTimeoutMs: 1200,
                   maxDurationMs: 5000,
                 })
@@ -1324,7 +1419,7 @@ export default function App() {
           if (!payload.fromVoiceSession && typeof data.error === 'string' && data.error.trim()) {
             setChatNotice(data.error.trim());
           }
-          const baseLang = (activePracticeLang || 'en').toLowerCase().split(/[-_]/)[0];
+          const baseLang = (fallbackSpeakLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
             typeof data.error === 'string' && data.error.trim()
               ? data.error.trim()
@@ -1341,7 +1436,7 @@ export default function App() {
           ) {
             if (isSpeechSynthesisSupported()) {
               await speechSyncRef.current
-                .speakWithSynthesis(fallbackLine, activePracticeLang, {
+                .speakWithSynthesis(fallbackLine, fallbackSpeakLang, {
                   startTimeoutMs: 1200,
                   maxDurationMs: 5000,
                 })
@@ -1520,13 +1615,31 @@ export default function App() {
       ) {
         dispatchVoiceEvent({ type: 'AI_REPLY_RECEIVED', shouldSpeak: true });
 
-        const playbackPromise = (
-          isSpeechSynthesisSupported()
-            ? speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
+        const playbackPromise = (async () => {
+          const canKeepPlaying = () =>
+            isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq;
+
+          // 1) Prefer crisp server-generated voice included directly in /api/chat (eliminates WebView 0-voice silence)
+          if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
+            const playedDirect = await playServerAudioBase64(
+              data.audioBase64,
+              typeof data.audioMimeType === 'string' ? data.audioMimeType : 'audio/wav',
+              canKeepPlaying
+            );
+            if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq) {
+              setSubtitleNeedsTapToHear(false);
+              setSubtitleTtsError(null);
+              return;
+            }
+          }
+
+          // 2) Device Web Speech synthesis
+          const speakResult = isSpeechSynthesisSupported()
+            ? await speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
                 rate: turnProsody.speakingRate,
                 pitch: turnProsody.pitchShift,
                 maxDurationMs: 25000,
-                startTimeoutMs: 1500,
+                startTimeoutMs: 1200,
                 onStart: () => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleTtsError(null);
@@ -1534,70 +1647,68 @@ export default function App() {
                 },
                 onStartTimeout: (errMsg) => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
-                    setSubtitleNeedsTapToHear(true);
                     setSubtitleTtsError(errMsg);
                   }
                 },
                 onError: (errMsg) => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
-                    setSubtitleNeedsTapToHear(true);
                     setSubtitleTtsError(errMsg);
                   }
                 },
                 onProgress: (progress) => onPlaybackProgress(progress),
               })
-            : Promise.resolve({
+            : {
                 completed: false,
                 didStart: false,
                 reason: 'unsupported' as const,
                 errorMessage: 'No device voice installed',
-              })
-        )
-          .then(async (speakResult) => {
-            if (
-              speakResult &&
-              !speakResult.completed &&
-              speakResult.reason !== 'cancelled' &&
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === turnSessionSeq
-            ) {
-              const playedFallback = await tryPlayServerTtsFallback(
-                data.reply,
-                replyLang,
-                resolvedPrimaryId,
-                () => isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq
-              );
-              if (playedFallback && voiceSessionSeqRef.current === turnSessionSeq) {
-                setSubtitleNeedsTapToHear(false);
-                setSubtitleTtsError(null);
-                return;
-              }
+              };
+
+          // 3) Dedicated /api/tts rescue only if /api/chat had no inline audio AND device synth failed
+          if (
+            !speakResult.completed &&
+            speakResult.reason !== 'cancelled' &&
+            !data.audioBase64 &&
+            canKeepPlaying()
+          ) {
+            const playedFallback = await tryPlayServerTtsFallback(
+              data.reply,
+              replyLang,
+              resolvedPrimaryId,
+              canKeepPlaying
+            );
+            if (playedFallback && voiceSessionSeqRef.current === turnSessionSeq) {
+              setSubtitleNeedsTapToHear(false);
+              setSubtitleTtsError(null);
+              return;
             }
-            if (
-              (speakResult?.reason === 'start-timeout' ||
-                speakResult?.reason === 'error' ||
-                speakResult?.reason === 'unsupported') &&
-              voiceSessionSeqRef.current === turnSessionSeq
-            ) {
-              setSubtitleNeedsTapToHear(true);
-              if (speakResult.errorMessage) {
-                setSubtitleTtsError(speakResult.errorMessage);
-              }
+          }
+
+          if (
+            (speakResult.reason === 'start-timeout' ||
+              speakResult.reason === 'error' ||
+              speakResult.reason === 'unsupported') &&
+            voiceSessionSeqRef.current === turnSessionSeq
+          ) {
+            setSubtitleNeedsTapToHear(true);
+            if (speakResult.errorMessage) {
+              setSubtitleTtsError(speakResult.errorMessage);
             }
-          })
-          .finally(() => {
-            if (
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === turnSessionSeq &&
-              statusRef.current !== 'muted' &&
-              statusRef.current !== 'paused'
-            ) {
-              dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
-              applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
-            } else if (!isActiveRef.current) {
-              dispatchVoiceEvent({ type: 'STOP_SESSION' });
-            }
-          });
+          }
+        })().finally(() => {
+          if (
+            isActiveRef.current &&
+            voiceSessionSeqRef.current === turnSessionSeq &&
+            statusRef.current !== 'muted' &&
+            statusRef.current !== 'paused' &&
+            statusRef.current !== 'microphone_busy'
+          ) {
+            dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
+            applyEmotionState(selectPostSpeechListeningEmotion(currentEmotionRef.current).id);
+          } else if (!isActiveRef.current) {
+            dispatchVoiceEvent({ type: 'STOP_SESSION' });
+          }
+        });
 
         if (shouldAwaitPlayback) {
           await playbackPromise;
@@ -1620,246 +1731,17 @@ export default function App() {
         }
       }
     },
-    [applyEmotionState, dispatchVoiceEvent, stopAllAudioPipeline, stopFallbackAudio, tryPlayServerTtsFallback]
+    [
+      applyEmotionState,
+      dispatchVoiceEvent,
+      playServerAudioBase64,
+      stopAllAudioPipeline,
+      stopFallbackAudio,
+      tryPlayServerTtsFallback,
+    ]
   );
 
-  const startVoiceConversation = useCallback(async () => {
-    dismissMicToast();
-    if (!canActivateMicrophone(balanceRef.current)) {
-      stopAllAudioPipeline({ skipServerStop: true });
-      syncStatus('idle');
-      setAutoCheckoutPackageId(null);
-      setStarsModalOpen(true);
-      return;
-    }
-
-    if (!isSpeechRecognitionSupported()) {
-      stopAllAudioPipeline({ skipServerStop: true });
-      syncStatus('idle');
-      showMicPermissionToast(
-        'Voice recognition is not supported in this browser — type in Chat below.'
-      );
-      return;
-    }
-
-    // Unlock mobile WebView speechSynthesis synchronously inside the user tap gesture
-    speechSyncRef.current.unlockAudioOnTap();
-
-    const mySeq = ++voiceSessionSeqRef.current;
-    hasFlushedUnloadRef.current = false;
-    callElapsedSecondsRef.current = 0;
-    activeServerSessionStartedRef.current = false;
-    inFlightVoiceTurnRef.current = false;
-    isActiveRef.current = true;
-    setSubtitleNeedsTapToHear(false);
-    silenceTrackerRef.current.reset();
-    silenceTrackerRef.current.onVoiceActivity();
-    setVoiceInitPhase('requesting_mic');
-    syncStatus('listening');
-    applyEmotionState('warmwelcome');
-
-    // Request microphone permission ONCE per active call and hold the MediaStream track open across AI turns
-    const streamResult = await acquireSingleMicStream();
-    if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
-      releaseActiveMicStream();
-      return;
-    }
-    if (!streamResult.ok) {
-      if (streamResult.errorCode === 'not-allowed') {
-        stopAllAudioPipeline({ skipServerStop: true });
-        showMicPermissionToast(
-          'Microphone access denied. Allow microphone permission in your browser settings or type in Chat.'
-        );
-        return;
-      }
-      // Telegram/Android recording lock ('audio-capture'): keep call alive with non-blocking hint
-      showMicPermissionToast(
-        'Microphone busy in Telegram — trying voice connection smoothly or open Chat.'
-      );
-    }
-
-    setVoiceInitPhase('streaming');
-
-    const pulseAudioActivity = () => {
-      dismissMicToast();
-      silenceTrackerRef.current.onVoiceActivity();
-      setAudioLevel(0.62);
-      if (audioPulseTimerRef.current !== null) {
-        window.clearTimeout(audioPulseTimerRef.current);
-      }
-      audioPulseTimerRef.current = window.setTimeout(() => {
-        audioPulseTimerRef.current = null;
-        if (statusRef.current === 'listening') {
-          setAudioLevel(0);
-        }
-      }, 420);
-    };
-
-    const startedRecognition = speechSyncRef.current.startRecognition({
-      lang: lockedLanguageRef.current || 'en-US',
-      onPermissionChange: (perm) => {
-        setMicPermission(perm);
-      },
-      onConflictHint: (info) => {
-        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
-        showMicPermissionToast(info.message);
-        if (!info.retrying) {
-          inFlightVoiceTurnRef.current = false;
-          setAudioLevel(0);
-          silenceTrackerRef.current.reset();
-          dispatchVoiceEvent({ type: 'PAUSE_MIC' });
-          applyEmotionState(
-            getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
-          );
-        }
-      },
-      onAutoPause: () => {
-        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
-        inFlightVoiceTurnRef.current = false;
-        setAudioLevel(0);
-        silenceTrackerRef.current.reset();
-        dispatchVoiceEvent({ type: 'PAUSE_MIC' });
-        applyEmotionState(
-          getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
-        );
-        if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
-          void flushBufferedUserState();
-        }
-        showMicPermissionToast(
-          'Microphone paused — tap Resume to retry or continue in Chat.'
-        );
-      },
-      onAudioActivity: pulseAudioActivity,
-      onInterimTranscript: (interim) => {
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-        if (
-          statusRef.current === 'speaking' ||
-          speechSyncRef.current.isSpeaking() ||
-          speechSyncRef.current.isPaused()
-        ) {
-          return;
-        }
-        if (subtitlesEnabledRef.current && !inFlightVoiceTurnRef.current) {
-          setSubtitleNeedsTapToHear(false);
-          setSubtitleTtsError(null);
-          setCanReplaySubtitle(false);
-          setSubtitleText(interim);
-        }
-      },
-      onFinalTranscript: (rawTranscript) => {
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-        if (
-          statusRef.current === 'muted' ||
-          statusRef.current === 'paused' ||
-          statusRef.current === 'speaking' ||
-          speechSyncRef.current.isSpeaking() ||
-          speechSyncRef.current.isPaused()
-        ) {
-          return;
-        }
-        if (inFlightVoiceTurnRef.current) return;
-        const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
-        if (!valid) return;
-
-        const nowMs = Date.now();
-        if (
-          lastVoiceTranscriptRef.current &&
-          lastVoiceTranscriptRef.current.text === cleanText &&
-          nowMs - lastVoiceTranscriptRef.current.at < 1500
-        ) {
-          return;
-        }
-        lastVoiceTranscriptRef.current = { text: cleanText, at: nowMs };
-
-        if (lockedLanguageRef.current) {
-          const langCheck = resolveNextConversationLanguage({
-            currentLanguage: lockedLanguageRef.current,
-            userText: cleanText,
-          });
-          if (langCheck.shouldIgnoreForeignSpeech) {
-            return;
-          }
-        }
-
-        speechSyncRef.current.pauseRecognition();
-        inFlightVoiceTurnRef.current = true;
-        setAudioLevel(0);
-        syncStatus('thinking');
-
-        void (async () => {
-          try {
-            if (
-              !identityRef.current.sessionToken &&
-              !identityRef.current.tgInitData &&
-              sessionReadyPromiseRef.current
-            ) {
-              await sessionReadyPromiseRef.current;
-            }
-            if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
-            await runTurnRequest({
-              textInput: cleanText,
-              fromVoiceSession: true,
-              awaitPlayback: true,
-            });
-          } catch {
-            // Keep voice session listening seamlessly even after transient errors
-          } finally {
-            inFlightVoiceTurnRef.current = false;
-            if (
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === mySeq &&
-              balanceRef.current.totalSecondsRemaining > 0 &&
-              statusRef.current !== 'muted' &&
-              statusRef.current !== 'paused'
-            ) {
-              silenceTrackerRef.current.onVoiceActivity();
-              syncStatus('listening');
-              applyEmotionState('activelistening');
-              speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
-            }
-          }
-        })();
-      },
-      onError: (code) => {
-        if (voiceSessionSeqRef.current !== mySeq) return;
-        if (code === 'unsupported') {
-          setMicPermission('unsupported');
-          stopAllAudioPipeline({ skipServerStop: true });
-          showMicPermissionToast(
-            'Voice recognition is not supported in this browser — type in Chat below.'
-          );
-          return;
-        }
-        // Keep the call session alive for Telegram/Android recording conflicts, audio-capture, not-allowed, or network drops
-        if (code === 'not-allowed') {
-          setMicPermission('denied');
-        }
-        inFlightVoiceTurnRef.current = false;
-        setAudioLevel(0);
-        silenceTrackerRef.current.reset();
-        if (isActiveRef.current && statusRef.current !== 'paused' && statusRef.current !== 'muted') {
-          dispatchVoiceEvent({ type: 'PAUSE_MIC' });
-          applyEmotionState(
-            getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
-          );
-        }
-        showMicPermissionToast(
-          code === 'telegram-recording'
-            ? 'Microphone busy in Telegram — tap Resume to retry or use Chat.'
-            : code === 'not-allowed'
-              ? 'Microphone access paused — tap Resume after allowing mic or use Chat.'
-              : code === 'network'
-                ? 'Voice network interrupted — tap Resume to retry or use Chat.'
-                : 'Microphone paused — tap Resume to retry or continue in Chat.'
-        );
-      },
-    });
-
-    if (!startedRecognition && !isActiveRef.current) {
-      releaseActiveMicStream();
-      return;
-    }
-
+  const startServerBillingSession = useCallback(async (mySeq: number) => {
     if (
       !identityRef.current.sessionToken &&
       !identityRef.current.tgInitData &&
@@ -1915,8 +1797,267 @@ export default function App() {
         // Proceed cleanly even offline; local timer still runs
       }
     }
+  }, [stopAllAudioPipeline]);
+
+  const startVoiceConversation = useCallback(async () => {
+    dismissMicToast();
+    if (!canActivateMicrophone(balanceRef.current)) {
+      stopAllAudioPipeline({ skipServerStop: true });
+      syncStatus('idle');
+      setAutoCheckoutPackageId(null);
+      setStarsModalOpen(true);
+      return;
+    }
+
+    // Unlock mobile WebView speechSynthesis + AudioContext synchronously inside user tap gesture
+    speechSyncRef.current.unlockAudioOnTap();
+    releaseActiveMicStream();
+    fallbackRecorderRef.current.cancel();
+    setFallbackRecording(false);
+
+    const mySeq = ++voiceSessionSeqRef.current;
+    hasFlushedUnloadRef.current = false;
+    callElapsedSecondsRef.current = 0;
+    activeServerSessionStartedRef.current = false;
+    inFlightVoiceTurnRef.current = false;
+    isActiveRef.current = true;
+    setSubtitleNeedsTapToHear(false);
+    silenceTrackerRef.current.reset();
+    silenceTrackerRef.current.onVoiceActivity();
+
+    // If browser lacks Web SpeechRecognition, switch cleanly to single-owner Push-to-Talk fallback
+    if (!isSpeechRecognitionSupported()) {
+      setMicPermission('unsupported');
+      if (isMediaRecorderFallbackSupported()) {
+        voiceModeRef.current = 'manual_fallback';
+        setVoiceInitPhase('fallback_active');
+        dispatchVoiceEvent({ type: 'RECOGNITION_UNSUPPORTED' });
+        applyEmotionState('warmwelcome');
+        showMicPermissionToast(
+          'Hands-free speech unavailable here — use Tap to Speak below or open Chat.'
+        );
+        void startServerBillingSession(mySeq);
+        return;
+      }
+      stopAllAudioPipeline({ skipServerStop: true });
+      syncStatus('idle');
+      showMicPermissionToast(
+        'Voice recognition is not supported in this browser — type in Chat below.'
+      );
+      return;
+    }
+
+    voiceModeRef.current = 'speech_recognition';
+    setVoiceInitPhase('streaming');
+    syncStatus('listening');
+    applyEmotionState('warmwelcome');
+
+    const initialSpeechLang = resolveInitialSpeechHintLang({
+      lockedLanguage: lockedLanguageRef.current,
+      nativeLanguage: nativeLanguageRef.current,
+      browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+      historyCount: historyRef.current.length,
+    });
+
+    const pulseAudioActivity = () => {
+      dismissMicToast();
+      silenceTrackerRef.current.onVoiceActivity();
+      setAudioLevel(0.62);
+      if (audioPulseTimerRef.current !== null) {
+        window.clearTimeout(audioPulseTimerRef.current);
+      }
+      audioPulseTimerRef.current = window.setTimeout(() => {
+        audioPulseTimerRef.current = null;
+        if (statusRef.current === 'listening') {
+          setAudioLevel(0);
+        }
+      }, 420);
+    };
+
+    // Single microphone owner: SpeechRecognition acquires audio natively without concurrent getUserMedia
+    const startedRecognition = speechSyncRef.current.startRecognition({
+      lang: initialSpeechLang,
+      onPermissionChange: (perm) => {
+        setMicPermission(perm);
+      },
+      onConflictHint: (info) => {
+        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
+        showMicPermissionToast(info.message);
+        if (info.retrying) {
+          dispatchVoiceEvent({ type: 'CONFLICT_RECOVERING' });
+          return;
+        }
+        inFlightVoiceTurnRef.current = false;
+        setAudioLevel(0);
+        silenceTrackerRef.current.reset();
+        dispatchVoiceEvent({ type: 'MIC_BUSY' });
+        applyEmotionState(
+          getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
+        );
+      },
+      onAutoPause: () => {
+        if (voiceSessionSeqRef.current !== mySeq || !isActiveRef.current) return;
+        inFlightVoiceTurnRef.current = false;
+        setAudioLevel(0);
+        silenceTrackerRef.current.reset();
+        dispatchVoiceEvent({ type: 'PAUSE_MIC' });
+        applyEmotionState(
+          getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
+        );
+        if (hasUnsyncedStateRef.current || callElapsedSecondsRef.current > 0) {
+          void flushBufferedUserState();
+        }
+        showMicPermissionToast(
+          'Microphone paused — tap Resume to retry or switch to Push-to-Talk.'
+        );
+      },
+      onAudioActivity: pulseAudioActivity,
+      onInterimTranscript: (interim) => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (
+          statusRef.current === 'speaking' ||
+          speechSyncRef.current.isSpeaking() ||
+          speechSyncRef.current.isPaused()
+        ) {
+          return;
+        }
+        if (subtitlesEnabledRef.current && !inFlightVoiceTurnRef.current) {
+          setSubtitleNeedsTapToHear(false);
+          setSubtitleTtsError(null);
+          setCanReplaySubtitle(false);
+          setSubtitleText(interim);
+        }
+      },
+      onFinalTranscript: (rawTranscript) => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        if (
+          statusRef.current === 'muted' ||
+          statusRef.current === 'paused' ||
+          statusRef.current === 'microphone_busy' ||
+          statusRef.current === 'speaking' ||
+          speechSyncRef.current.isSpeaking() ||
+          speechSyncRef.current.isPaused()
+        ) {
+          return;
+        }
+        if (inFlightVoiceTurnRef.current) return;
+        const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
+        if (!valid) return;
+
+        const nowMs = Date.now();
+        if (
+          lastVoiceTranscriptRef.current &&
+          lastVoiceTranscriptRef.current.text === cleanText &&
+          nowMs - lastVoiceTranscriptRef.current.at < 1500
+        ) {
+          return;
+        }
+        lastVoiceTranscriptRef.current = { text: cleanText, at: nowMs };
+
+        // Enforce language lock strictly ONLY after Turn 1 has locked onto user's language
+        if (lockedLanguageRef.current && historyRef.current.length > 0) {
+          const langCheck = resolveNextConversationLanguage({
+            currentLanguage: lockedLanguageRef.current,
+            userText: cleanText,
+          });
+          if (langCheck.shouldIgnoreForeignSpeech) {
+            return;
+          }
+        }
+
+        speechSyncRef.current.pauseRecognition('THINKING');
+        inFlightVoiceTurnRef.current = true;
+        setAudioLevel(0);
+        syncStatus('thinking');
+
+        void (async () => {
+          try {
+            if (
+              !identityRef.current.sessionToken &&
+              !identityRef.current.tgInitData &&
+              sessionReadyPromiseRef.current
+            ) {
+              await sessionReadyPromiseRef.current;
+            }
+            if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+            await runTurnRequest({
+              textInput: cleanText,
+              fromVoiceSession: true,
+              awaitPlayback: true,
+            });
+          } catch {
+            // Keep voice session listening seamlessly even after transient errors
+          } finally {
+            inFlightVoiceTurnRef.current = false;
+            if (
+              isActiveRef.current &&
+              voiceSessionSeqRef.current === mySeq &&
+              balanceRef.current.totalSecondsRemaining > 0 &&
+              statusRef.current !== 'muted' &&
+              statusRef.current !== 'paused' &&
+              statusRef.current !== 'microphone_busy'
+            ) {
+              silenceTrackerRef.current.onVoiceActivity();
+              if (voiceModeRef.current === 'manual_fallback') {
+                syncStatus('manual_fallback');
+              } else {
+                syncStatus('listening');
+                applyEmotionState('activelistening');
+                speechSyncRef.current.resumeRecognition(
+                  lockedLanguageRef.current || initialSpeechLang
+                );
+              }
+            }
+          }
+        })();
+      },
+      onError: (code) => {
+        if (voiceSessionSeqRef.current !== mySeq) return;
+        if (code === 'unsupported') {
+          setMicPermission('unsupported');
+          if (isMediaRecorderFallbackSupported() && isActiveRef.current) {
+            voiceModeRef.current = 'manual_fallback';
+            dispatchVoiceEvent({ type: 'RECOGNITION_UNSUPPORTED' });
+            showMicPermissionToast('Switched to Push-to-Talk — tap button below to speak.');
+            return;
+          }
+          stopAllAudioPipeline({ skipServerStop: true });
+          showMicPermissionToast(
+            'Voice recognition is not supported in this browser — type in Chat below.'
+          );
+          return;
+        }
+        if (code === 'not-allowed') {
+          setMicPermission('denied');
+        }
+        inFlightVoiceTurnRef.current = false;
+        setAudioLevel(0);
+        silenceTrackerRef.current.reset();
+        if (isActiveRef.current && statusRef.current !== 'paused' && statusRef.current !== 'muted') {
+          dispatchVoiceEvent({ type: 'MIC_BUSY' });
+          applyEmotionState(
+            getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion
+          );
+        }
+        showMicPermissionToast(
+          code === 'telegram-recording'
+            ? 'Microphone busy in Telegram — tap Retry, Push-to-Talk, or Chat.'
+            : code === 'not-allowed'
+              ? 'Microphone access needed — tap Retry after allowing mic or use Chat.'
+              : code === 'network'
+                ? 'Voice network interrupted — tap Retry or use Chat.'
+                : 'Microphone paused — tap Retry, Push-to-Talk, or Chat.'
+        );
+      },
+    });
+
+    if (!startedRecognition && !isActiveRef.current) {
+      releaseActiveMicStream();
+      return;
+    }
+
+    await startServerBillingSession(mySeq);
   }, [
-    acquireSingleMicStream,
     applyEmotionState,
     dismissMicToast,
     dispatchVoiceEvent,
@@ -1924,14 +2065,169 @@ export default function App() {
     releaseActiveMicStream,
     runTurnRequest,
     showMicPermissionToast,
+    startServerBillingSession,
     stopAllAudioPipeline,
+    syncStatus,
+  ]);
+
+  const handleEnterFallback = useCallback(() => {
+    if (!isActiveRef.current) return;
+    dismissMicToast();
+    speechSyncRef.current.stopRecognition();
+    speechSyncRef.current.cancelSynthesis();
+    stopFallbackAudio();
+    releaseActiveMicStream();
+    voiceModeRef.current = 'manual_fallback';
+    inFlightVoiceTurnRef.current = false;
+    setFallbackRecording(false);
+    setVoiceInitPhase('fallback_active');
+    dispatchVoiceEvent({ type: 'ENTER_MANUAL_FALLBACK' });
+    applyEmotionState('activelistening');
+  }, [applyEmotionState, dismissMicToast, dispatchVoiceEvent, releaseActiveMicStream, stopFallbackAudio]);
+
+  const handleRetryVoice = useCallback(() => {
+    dismissMicToast();
+    fallbackRecorderRef.current.cancel();
+    setFallbackRecording(false);
+    releaseActiveMicStream();
+    if (!isActiveRef.current) {
+      void startVoiceConversation();
+      return;
+    }
+    voiceModeRef.current = 'speech_recognition';
+    if (isSpeechRecognitionSupported() && speechSyncRef.current.getSessionState().hasRecognitionInstance) {
+      silenceTrackerRef.current.reset();
+      silenceTrackerRef.current.onVoiceActivity();
+      dispatchVoiceEvent({
+        type: 'RESUME_MIC',
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+      });
+      applyEmotionState('activelistening');
+      speechSyncRef.current.resumeRecognition(
+        lockedLanguageRef.current ||
+          resolveInitialSpeechHintLang({
+            nativeLanguage: nativeLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+            historyCount: historyRef.current.length,
+          })
+      );
+      return;
+    }
+    void startVoiceConversation();
+  }, [
+    applyEmotionState,
+    dismissMicToast,
+    dispatchVoiceEvent,
+    releaseActiveMicStream,
+    startVoiceConversation,
+  ]);
+
+  const handleFallbackRecordToggle = useCallback(async () => {
+    if (!isActiveRef.current || inFlightVoiceTurnRef.current) return;
+    speechSyncRef.current.unlockAudioOnTap();
+    dismissMicToast();
+
+    if (fallbackRecorderRef.current.isRecording()) {
+      setFallbackRecording(false);
+      syncStatus('processing');
+      const mySeq = voiceSessionSeqRef.current;
+      const clip = await fallbackRecorderRef.current.stopRecording();
+      if (!clip || !isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
+        if (isActiveRef.current && voiceSessionSeqRef.current === mySeq) {
+          syncStatus('manual_fallback');
+        }
+        return;
+      }
+
+      inFlightVoiceTurnRef.current = true;
+      try {
+        const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
+        const langHint =
+          lockedLanguageRef.current ||
+          resolveInitialSpeechHintLang({
+            nativeLanguage: nativeLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+            historyCount: historyRef.current.length,
+          });
+        const sttRes = await fetch('/api/stt', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          signal: AbortSignal.timeout(12000),
+          body: JSON.stringify({
+            userId,
+            telegram_user_id: telegramUserId,
+            tgInitData,
+            audioBase64: clip.base64,
+            mimeType: clip.mimeType,
+            languageHint: langHint,
+          }),
+        });
+        const sttData = (await sttRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          transcript?: string;
+        };
+        const { valid, cleanText } = sanitizeUserMessage(sttData.transcript || '');
+        if (!sttRes.ok || !valid) {
+          showMicPermissionToast('Could not hear clearly — tap to speak again.');
+          return;
+        }
+        await runTurnRequest({
+          textInput: cleanText,
+          fromVoiceSession: true,
+          awaitPlayback: true,
+        });
+      } catch {
+        showMicPermissionToast('Voice upload hiccup — tap to speak again.');
+      } finally {
+        inFlightVoiceTurnRef.current = false;
+        if (
+          isActiveRef.current &&
+          voiceSessionSeqRef.current === mySeq &&
+          balanceRef.current.totalSecondsRemaining > 0
+        ) {
+          syncStatus('manual_fallback');
+          applyEmotionState('activelistening');
+        }
+      }
+      return;
+    }
+
+    speechSyncRef.current.cancelSynthesis();
+    stopFallbackAudio();
+    speechSyncRef.current.stopRecognition();
+    const started = await fallbackRecorderRef.current.startRecording({
+      onAutoStop: () => {
+        setFallbackRecording(false);
+      },
+      onError: (errCode) => {
+        setFallbackRecording(false);
+        showMicPermissionToast(
+          errCode === 'not-allowed'
+            ? 'Microphone permission denied — allow mic access or use Chat.'
+            : 'Microphone busy — try again in a second or use Chat.'
+        );
+      },
+    });
+    if (started) {
+      setFallbackRecording(true);
+      silenceTrackerRef.current.onVoiceActivity();
+    }
+  }, [
+    applyEmotionState,
+    dismissMicToast,
+    runTurnRequest,
+    showMicPermissionToast,
+    stopFallbackAudio,
     syncStatus,
   ]);
 
   const handleToggleMute = useCallback(() => {
     if (!isActiveRef.current) return;
     const cur = statusRef.current;
-    if (cur === 'muted' || cur === 'paused') {
+    if (cur === 'muted' || cur === 'paused' || cur === 'microphone_busy') {
       if (balanceRef.current.totalSecondsRemaining <= 0) {
         stopAllAudioPipeline();
         setAutoCheckoutPackageId(null);
@@ -1940,41 +2236,32 @@ export default function App() {
       }
       speechSyncRef.current.unlockAudioOnTap();
       dismissMicToast();
-      setMicStreamMuted(false);
-      const mySeq = voiceSessionSeqRef.current;
-      void (async () => {
-        const streamRes = await acquireSingleMicStream();
-        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) {
-          releaseActiveMicStream();
-          return;
-        }
-        if (!streamRes.ok) {
-          if (streamRes.errorCode === 'not-allowed') {
-            showMicPermissionToast(
-              'Microphone permission denied — allow mic access or continue in Chat.'
-            );
-            return;
-          }
-          showMicPermissionToast(
-            'Telegram may be using the microphone — trying voice connection or tap Chat.'
-          );
-        }
-        silenceTrackerRef.current.reset();
-        silenceTrackerRef.current.onVoiceActivity();
-        dispatchVoiceEvent({
-          type: cur === 'paused' ? 'RESUME_MIC' : 'UNMUTE_MIC',
-          totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
-        });
-        applyEmotionState('activelistening');
-        speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
-      })();
+      releaseActiveMicStream();
+      silenceTrackerRef.current.reset();
+      silenceTrackerRef.current.onVoiceActivity();
+      dispatchVoiceEvent({
+        type: cur === 'muted' ? 'UNMUTE_MIC' : 'RESUME_MIC',
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+      });
+      applyEmotionState('activelistening');
+      speechSyncRef.current.resumeRecognition(
+        lockedLanguageRef.current ||
+          resolveInitialSpeechHintLang({
+            nativeLanguage: nativeLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+            historyCount: historyRef.current.length,
+          })
+      );
       return;
     }
 
     inFlightVoiceTurnRef.current = false;
-    setMicStreamMuted(true);
+    fallbackRecorderRef.current.cancel();
+    setFallbackRecording(false);
     speechSyncRef.current.pauseRecognition('MUTED');
     speechSyncRef.current.cancelSynthesis();
+    stopFallbackAudio();
+    releaseActiveMicStream();
     setAudioLevel(0);
     silenceTrackerRef.current.reset();
     dispatchVoiceEvent({ type: 'MUTE_MIC' });
@@ -1983,14 +2270,13 @@ export default function App() {
       void flushBufferedUserState();
     }
   }, [
-    acquireSingleMicStream,
     applyEmotionState,
     dismissMicToast,
     dispatchVoiceEvent,
     flushBufferedUserState,
     releaseActiveMicStream,
-    showMicPermissionToast,
     stopAllAudioPipeline,
+    stopFallbackAudio,
   ]);
 
   const handleToggleMic = useCallback(() => {
@@ -2091,11 +2377,21 @@ export default function App() {
       voiceSessionSeqRef.current === mySeq &&
       !wasMutedOrPaused &&
       statusRef.current !== 'muted' &&
-      statusRef.current !== 'paused'
+      statusRef.current !== 'paused' &&
+      statusRef.current !== 'microphone_busy'
     ) {
       dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
       applyEmotionState('activelistening');
-      speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
+      if (voiceModeRef.current === 'speech_recognition') {
+        speechSyncRef.current.resumeRecognition(
+          lockedLanguageRef.current ||
+            resolveInitialSpeechHintLang({
+              nativeLanguage: nativeLanguageRef.current,
+              browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+              historyCount: historyRef.current.length,
+            })
+        );
+      }
     } else if (!isActiveRef.current) {
       syncStatus('idle');
     }
@@ -2310,12 +2606,17 @@ export default function App() {
       setSubtitleNeedsTapToHear(false);
       setCanReplaySubtitle(false);
       setSubtitleText('');
-      const preservedLang = lockedLanguageRef.current || 'en-US';
-      lockedLanguageRef.current = preservedLang;
-      setLockedLanguage(preservedLang);
+      lockedLanguageRef.current = null;
+      setLockedLanguage(null);
       setUserMood('neutral');
       setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
-      speechSyncRef.current.setLanguage(preservedLang);
+      speechSyncRef.current.setLanguage(
+        resolveInitialSpeechHintLang({
+          nativeLanguage: nativeLanguageRef.current,
+          browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+          historyCount: 0,
+        })
+      );
       persistLocalSnapshot();
     } catch {
       // ignore delete failure silently
@@ -2549,10 +2850,22 @@ export default function App() {
         if (
           isActiveRef.current &&
           statusRef.current !== 'muted' &&
-          statusRef.current !== 'paused'
+          statusRef.current !== 'paused' &&
+          statusRef.current !== 'microphone_busy'
         ) {
-          syncStatus('listening');
-          speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
+          if (voiceModeRef.current === 'manual_fallback') {
+            syncStatus('manual_fallback');
+          } else {
+            syncStatus('listening');
+            speechSyncRef.current.resumeRecognition(
+              lockedLanguageRef.current ||
+                resolveInitialSpeechHintLang({
+                  nativeLanguage: nativeLanguageRef.current,
+                  browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+                  historyCount: historyRef.current.length,
+                })
+            );
+          }
         } else if (!isActiveRef.current) {
           syncStatus('idle');
           applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
@@ -2662,10 +2975,22 @@ export default function App() {
           if (
             isActiveRef.current &&
             statusRef.current !== 'muted' &&
-            statusRef.current !== 'paused'
+            statusRef.current !== 'paused' &&
+            statusRef.current !== 'microphone_busy'
           ) {
-            syncStatus('listening');
-            speechSyncRef.current.resumeRecognition(lockedLanguageRef.current || 'en-US');
+            if (voiceModeRef.current === 'manual_fallback') {
+              syncStatus('manual_fallback');
+            } else {
+              syncStatus('listening');
+              speechSyncRef.current.resumeRecognition(
+                lockedLanguageRef.current ||
+                  resolveInitialSpeechHintLang({
+                    nativeLanguage: nativeLanguageRef.current,
+                    browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+                    historyCount: historyRef.current.length,
+                  })
+              );
+            }
           } else if (!isActiveRef.current) {
             syncStatus('idle');
             const idleId = getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion;
@@ -2823,7 +3148,18 @@ export default function App() {
           needsTapToHear={subtitleNeedsTapToHear}
           canReplaySubtitle={canReplaySubtitle}
           ttsError={subtitleTtsError}
+          fallbackRecording={fallbackRecording}
+          fallbackSupported={isMediaRecorderFallbackSupported()}
           onReplaySubtitle={() => void handleReplaySubtitle()}
+          onFallbackRecordToggle={() => void handleFallbackRecordToggle()}
+          onRetryVoice={handleRetryVoice}
+          onEnterFallback={handleEnterFallback}
+          onOpenChat={() => {
+            dismissMicToast();
+            setChatInitialSettingsOpen(false);
+            setHistoryDrawerOpen(true);
+            void refreshHistoryFromServer();
+          }}
           disabled={!balanceLoaded}
           onToggleMic={handleToggleMic}
           onToggleMute={handleToggleMute}
@@ -2843,9 +3179,7 @@ export default function App() {
           className={`fixed left-4 sm:left-6 z-20 ${
             timeExhausted
               ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
-              : status !== 'idle'
-                ? 'bottom-[max(6.5rem,calc(env(safe-area-inset-bottom)+5.5rem))]'
-                : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
+              : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
           } min-h-[46px] px-3.5 sm:px-4 py-2.5 rounded-full bg-gradient-to-r from-[#ff7a45] via-[#ff9f2e] to-[#f5b700] hover:brightness-105 active:scale-[0.97] text-[#160b03] border border-amber-200/70 text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_26px_rgba(255,145,45,0.42)] transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300`}
         >
           <UtensilsCrossed className="w-4 h-4 shrink-0 stroke-[2.3]" aria-hidden="true" />

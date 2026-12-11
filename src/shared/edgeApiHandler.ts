@@ -96,6 +96,14 @@ import {
 import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 import {
+  type AiProviderId,
+  type AiTaskKind,
+  estimateTokensForText,
+  recordProviderFailure,
+  recordProviderSuccess,
+  routeAttemptsByQuotaAndTask,
+} from './providerQuota';
+import {
   buildSendPhotoPayload,
   evaluateDailyPushEligibility,
   generateDailyNotificationCaption,
@@ -2342,6 +2350,7 @@ async function callAiChatWithFallbackEdge(params: {
   practiceLanguage?: string | null;
   lastTopic?: string | null;
   includeFullRecentContext?: boolean;
+  taskType?: AiTaskKind;
 }): Promise<{
   output: EdgeChatTurnOutput;
   usedProvider: 'gemini' | 'groq' | 'mistral' | 'cloudflare-ai' | 'openrouter' | 'cohere';
@@ -2429,7 +2438,18 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         : 'AI keys are not configured on the server.'
     );
   }
-  const attempts = filterActiveAiAttempts(rawAttempts);
+  const activeAttempts = filterActiveAiAttempts(rawAttempts);
+  const resolvedTaskType: AiTaskKind =
+    params.taskType ?? (hasImage ? 'food_vision' : 'text_chat');
+  const estimatedInputTokens =
+    estimateTokensForText(sysPrompt) +
+    recentList.reduce((acc, m) => acc + estimateTokensForText(m.content), 0) +
+    estimateTokensForText(params.textInput);
+  const attempts = routeAttemptsByQuotaAndTask(activeAttempts, {
+    taskType: resolvedTaskType,
+    estimatedTokens: estimatedInputTokens + (hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
+    rotateVoiceProviders: resolvedTaskType === 'voice_chat',
+  });
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
   let groqPreLang: string | null = null;
@@ -2515,6 +2535,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           maxOutputTokens: maxCascadeTokens,
           lockedLanguage: fallbackLang,
         });
+        recordProviderSuccess({
+          provider: 'gemini',
+          model: attempt.model,
+          estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
+        });
         return { output, usedProvider: 'gemini', usedKey: attempt.usedKey };
       }
 
@@ -2531,6 +2556,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             mimeType: imageMimeType,
             maxTokens: maxCascadeTokens,
             timeoutMs: attempt.timeoutMs,
+          });
+          recordProviderSuccess({
+            provider: 'groq',
+            model: attempt.model,
+            estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
           });
           return {
             output: buildStructuredCascadeTurnOutput(
@@ -2564,6 +2594,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           practiceLanguage: params.practiceLanguage,
           lastTopic: params.lastTopic,
         });
+        recordProviderSuccess({
+          provider: 'groq',
+          model: attempt.model,
+          estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
+        });
         return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
       }
 
@@ -2579,6 +2614,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           mimeType: imageMimeType,
           maxTokens: maxCascadeTokens,
           timeoutMs: attempt.timeoutMs,
+        });
+        recordProviderSuccess({
+          provider: 'mistral',
+          model: attempt.model,
+          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
         });
         return {
           output: buildStructuredCascadeTurnOutput(
@@ -2599,6 +2639,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
           timeoutMs: attempt.timeoutMs,
+        });
+        recordProviderSuccess({
+          provider: 'cloudflare-ai',
+          model: attempt.model,
+          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
         });
         return {
           output: buildStructuredCascadeTurnOutput(
@@ -2624,6 +2669,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           maxTokens: maxCascadeTokens,
           timeoutMs: attempt.timeoutMs,
         });
+        recordProviderSuccess({
+          provider: 'openrouter',
+          model: attempt.model,
+          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
+        });
         return {
           output: buildStructuredCascadeTurnOutput(
             res.text,
@@ -2643,6 +2693,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         maxTokens: maxCascadeTokens,
         timeoutMs: attempt.timeoutMs,
       });
+      recordProviderSuccess({
+        provider: 'cohere',
+        model: attempt.model,
+        estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
+      });
       return {
         output: buildStructuredCascadeTurnOutput(
           res.text,
@@ -2654,6 +2709,16 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       };
     } catch (err) {
       lastError = err;
+      const errStatusNum =
+        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : undefined;
+      recordProviderFailure({
+        provider: attempt.provider as AiProviderId,
+        model: attempt.model,
+        status: errStatusNum,
+        estimatedTokens: estimatedInputTokens,
+      });
       markAiAttemptCooldown({
         provider: attempt.provider,
         model: attempt.model,
@@ -4028,6 +4093,95 @@ export async function handleEdgeApiRequest(
     });
   }
 
+  if (pathname === '/api/stt' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
+    if (!userId) {
+      return edgeJsonResponse({ error: 'Unauthorized session' }, 401);
+    }
+
+    const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const audioMimeType =
+      (typeof body.audioMimeType === 'string' && body.audioMimeType.trim()) || 'audio/webm';
+    if (!audioBase64) {
+      return edgeJsonResponse({ error: 'audioBase64 is required' }, 400);
+    }
+
+    if (env.GROQ_API_KEY?.trim()) {
+      try {
+        const whisperModel = env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3-turbo';
+        const stt = await transcribeWithGroqWhisper({
+          apiKey: env.GROQ_API_KEY.trim(),
+          whisperModel,
+          audioBase64,
+          audioMimeType,
+          timeoutMs: 6500,
+        });
+        recordProviderSuccess({
+          provider: 'groq',
+          model: whisperModel,
+          estimatedTokens: estimateTokensForText(stt.text) + 40,
+        });
+        return edgeJsonResponse({
+          ok: true,
+          transcript: stt.text,
+          detectedLanguage: stt.detectedLanguage,
+          provider: 'groq',
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : undefined;
+        recordProviderFailure({
+          provider: 'groq',
+          model: env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3-turbo',
+          status,
+        });
+      }
+    }
+
+    if (env.GEMINI_API_KEY?.trim()) {
+      try {
+        const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_CHAT_MODEL;
+        const cleanB64 = audioBase64.includes(',')
+          ? audioBase64.slice(audioBase64.indexOf(',') + 1)
+          : audioBase64;
+        const out = await callSingleGeminiChatEdge({
+          apiKey: env.GEMINI_API_KEY.trim(),
+          model,
+          timeoutMs: 6500,
+          sysPrompt:
+            'Transcribe the user audio accurately verbatim in its original spoken language. Return strict JSON with keys: transcript, reply (empty string), emotionId ("activelistening"), detectedLanguage (BCP-47).',
+          parts: [
+            { inlineData: { data: cleanB64, mimeType: audioMimeType } },
+            { text: 'Transcribe this audio verbatim and detect its language.' },
+          ],
+          audioBase64: cleanB64,
+          maxOutputTokens: 120,
+        });
+        recordProviderSuccess({
+          provider: 'gemini',
+          model,
+          estimatedTokens: estimateTokensForText(out.transcript) + 60,
+        });
+        return edgeJsonResponse({
+          ok: true,
+          transcript: out.transcript,
+          detectedLanguage: out.detectedLanguage,
+          provider: 'gemini',
+        });
+      } catch {
+        // fall through to unavailable
+      }
+    }
+
+    return edgeJsonResponse(
+      { ok: false, error: 'Speech-to-text provider temporarily unavailable' },
+      503
+    );
+  }
+
   if ((pathname === '/api/chat' || pathname === '/api/chat/turn') && request.method === 'POST') {
     let recordForError: EdgeUserRecord | null = null;
     try {
@@ -4064,6 +4218,8 @@ export async function handleEdgeApiRequest(
         generateVoice?: boolean;
         deferPersistence?: boolean;
         lastTopic?: string | null;
+        isFirstTurn?: boolean;
+        isVoiceSession?: boolean;
       };
 
       const rawText =
@@ -4185,8 +4341,11 @@ export async function handleEdgeApiRequest(
           : typeof body.practice_language === 'string' && body.practice_language.trim()
             ? body.practice_language.trim()
             : null;
-      const effectiveLockedLang =
-        typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
+      const isFirstTurnAutoDetect =
+        body.isFirstTurn === true && body.lockedLanguage === null;
+      const effectiveLockedLang = isFirstTurnAutoDetect
+        ? null
+        : typeof body.lockedLanguage === 'string' && body.lockedLanguage.trim()
           ? body.lockedLanguage.trim()
           : explicitBodyPractice ??
             (body.lockedLanguage === null
@@ -4243,8 +4402,11 @@ export async function handleEdgeApiRequest(
         recentMessages: priorHistory,
         firstName: record.first_name ?? record.firstName,
         nativeLanguage: effectiveNativeLang,
-        practiceLanguage: effectiveLockedLang ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
+        practiceLanguage: isFirstTurnAutoDetect
+          ? null
+          : effectiveLockedLang ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
         lastTopic: incomingLastTopic,
+        taskType: hasImage ? 'food_vision' : isVoiceTurn ? 'voice_chat' : 'text_chat',
       });
       const ai = chatTurnResult.output;
 
@@ -4370,7 +4532,6 @@ export async function handleEdgeApiRequest(
       const shouldAttemptGeminiTts =
         canSpeakVoice &&
         Boolean(ai.reply) &&
-        chatTurnResult.usedProvider === 'gemini' &&
         Boolean(env.GEMINI_API_KEY);
       let audioBase64: string | undefined;
       if (shouldAttemptGeminiTts) {

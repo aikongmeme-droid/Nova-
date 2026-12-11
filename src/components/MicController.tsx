@@ -1,14 +1,20 @@
-import { Mic, MicOff, Square, Volume2 } from 'lucide-react';
+import { Mic, MicOff, Radio, RefreshCw, Square, Volume2 } from 'lucide-react';
 import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
 
 export type NovaVoiceStatus =
   | 'idle'
+  | 'requesting_permission'
   | 'connecting'
   | 'listening'
+  | 'processing'
   | 'thinking'
   | 'speaking'
+  | 'recovering'
+  | 'microphone_busy'
+  | 'manual_fallback'
   | 'muted'
   | 'paused'
+  | 'stopped'
   | 'error';
 
 interface MicControllerProps {
@@ -20,7 +26,13 @@ interface MicControllerProps {
   needsTapToHear?: boolean;
   canReplaySubtitle?: boolean;
   ttsError?: string | null;
+  fallbackRecording?: boolean;
+  fallbackSupported?: boolean;
   onReplaySubtitle?: () => void;
+  onFallbackRecordToggle?: () => void;
+  onRetryVoice?: () => void;
+  onEnterFallback?: () => void;
+  onOpenChat?: () => void;
   disabled: boolean;
   onToggleMic: () => void;
   onToggleMute?: () => void;
@@ -35,17 +47,28 @@ export function MicController({
   needsTapToHear = false,
   canReplaySubtitle = false,
   ttsError = null,
+  fallbackRecording = false,
+  fallbackSupported = false,
   onReplaySubtitle,
+  onFallbackRecordToggle,
+  onRetryVoice,
+  onEnterFallback,
+  onOpenChat,
   disabled,
   onToggleMic,
   onToggleMute,
 }: MicControllerProps) {
-  const isMutedOrPaused = status === 'muted' || status === 'paused';
+  const isMutedOrPaused =
+    status === 'muted' || status === 'paused' || status === 'microphone_busy';
+  const isProcessing = status === 'thinking' || status === 'processing';
   const isActivelyRunning =
+    status === 'requesting_permission' ||
     status === 'connecting' ||
     status === 'listening' ||
-    status === 'thinking' ||
-    status === 'speaking';
+    isProcessing ||
+    status === 'speaking' ||
+    status === 'recovering' ||
+    status === 'manual_fallback';
   const isActive = isActivelyRunning || isMutedOrPaused;
 
   const initMeta = getVoiceInitPhaseMeta(voiceInitPhase);
@@ -56,7 +79,7 @@ export function MicController({
     (showSubtitles || needsTapToHear) && subtitleText.trim().length > 0;
   const showReplayAction =
     Boolean(onReplaySubtitle) &&
-    status !== 'thinking' &&
+    !isProcessing &&
     status !== 'speaking' &&
     (needsTapToHear || canReplaySubtitle);
 
@@ -101,8 +124,8 @@ export function MicController({
         </div>
       )}
 
-      {/* Explicit visual state indicator strictly during Microphone-to-Session initialization */}
-      {initMeta.isInitializing && (
+      {/* Explicit visual state indicator during Microphone-to-Session initialization */}
+      {(initMeta.isInitializing || status === 'requesting_permission') && (
         <div
           role="status"
           aria-live="polite"
@@ -115,13 +138,15 @@ export function MicController({
             className="w-3.5 h-3.5 rounded-full border-2 border-emerald-300/30 border-t-[#24ff82] animate-spin shrink-0"
           />
           <span className="font-semibold tracking-wide text-[#24ff82]">
-            {initMeta.label}
+            {initMeta.isInitializing ? initMeta.label : 'Mic Access'}
           </span>
-          <span className="text-white/75">{initMeta.detail}</span>
+          <span className="text-white/75">
+            {initMeta.isInitializing ? initMeta.detail : 'Allowing microphone...'}
+          </span>
         </div>
       )}
 
-      {/* Explicit English status badge for active Web Speech states */}
+      {/* Active Listening badge */}
       {!initMeta.isInitializing && status === 'listening' && (
         <div
           role="status"
@@ -139,7 +164,8 @@ export function MicController({
         </div>
       )}
 
-      {!initMeta.isInitializing && status === 'thinking' && (
+      {/* Thinking / Processing badge */}
+      {!initMeta.isInitializing && isProcessing && (
         <div
           role="status"
           aria-live="polite"
@@ -161,6 +187,7 @@ export function MicController({
         </div>
       )}
 
+      {/* Speaking badge */}
       {!initMeta.isInitializing && status === 'speaking' && (
         <div
           role="status"
@@ -178,6 +205,117 @@ export function MicController({
         </div>
       )}
 
+      {/* Recovering badge during Android/Telegram backoff */}
+      {!initMeta.isInitializing && status === 'recovering' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-recovering-indicator"
+          className="pointer-events-auto mb-3.5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl bg-black/75 backdrop-blur-xl border border-amber-400/40 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-amber-100"
+        >
+          <span
+            aria-hidden="true"
+            className="w-3.5 h-3.5 rounded-full border-2 border-amber-300/30 border-t-amber-300 animate-spin shrink-0"
+          />
+          <span className="font-semibold tracking-wide text-amber-200">
+            Reconnecting mic...
+          </span>
+          {fallbackSupported && onEnterFallback && (
+            <button
+              type="button"
+              onClick={onEnterFallback}
+              data-testid="recovering-fallback-button"
+              className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold cursor-pointer"
+            >
+              Push-to-Talk
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Microphone Busy card with instant Retry / Push-to-Talk / Open Chat */}
+      {!initMeta.isInitializing && status === 'microphone_busy' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-mic-busy-indicator"
+          className="pointer-events-auto mb-3.5 flex flex-wrap items-center justify-center gap-2 px-3.5 py-2 rounded-2xl bg-black/80 backdrop-blur-xl border border-amber-400/45 shadow-[0_8px_24px_rgba(0,0,0,0.6)] text-xs text-amber-100"
+        >
+          <MicOff className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+          <span className="font-semibold tracking-wide text-amber-200">
+            Microphone busy
+          </span>
+          {onRetryVoice && (
+            <button
+              type="button"
+              onClick={onRetryVoice}
+              data-testid="mic-busy-retry-button"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          )}
+          {fallbackSupported && onEnterFallback && (
+            <button
+              type="button"
+              onClick={onEnterFallback}
+              data-testid="mic-busy-fallback-button"
+              className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold cursor-pointer"
+            >
+              Push-to-Talk
+            </button>
+          )}
+          {onOpenChat && (
+            <button
+              type="button"
+              onClick={onOpenChat}
+              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white/90 font-semibold cursor-pointer"
+            >
+              Chat
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Manual Push-to-Talk Fallback controls */}
+      {!initMeta.isInitializing && status === 'manual_fallback' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="voice-manual-fallback-indicator"
+          className="pointer-events-auto mb-3.5 flex flex-col items-center gap-2"
+        >
+          {onFallbackRecordToggle && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onFallbackRecordToggle}
+              data-testid="push-to-talk-button"
+              className={`min-h-[44px] px-5 py-2.5 rounded-full inline-flex items-center gap-2 text-xs sm:text-sm font-bold tracking-wide transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82] ${
+                fallbackRecording
+                  ? 'bg-rose-500 hover:bg-rose-400 text-white shadow-[0_0_24px_rgba(244,63,94,0.55)] animate-pulse'
+                  : 'bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] shadow-[0_8px_24px_rgba(36,255,130,0.4)]'
+              }`}
+            >
+              <Radio className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{fallbackRecording ? 'Tap to Send Voice' : 'Tap to Speak'}</span>
+            </button>
+          )}
+          {onRetryVoice && !fallbackRecording && (
+            <button
+              type="button"
+              onClick={onRetryVoice}
+              data-testid="fallback-retry-auto-button"
+              className="px-3 py-1 rounded-lg bg-black/70 hover:bg-black/85 border border-white/15 text-[11px] font-medium text-white/80 cursor-pointer"
+            >
+              Switch to Hands-Free Mic
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Muted badge */}
       {!initMeta.isInitializing && status === 'muted' && (
         <div
           role="status"
@@ -192,6 +330,7 @@ export function MicController({
         </div>
       )}
 
+      {/* Paused badge */}
       {!initMeta.isInitializing && status === 'paused' && (
         <div
           role="status"
@@ -207,8 +346,8 @@ export function MicController({
       )}
 
       {/* Primary centered microphone / Stop control with optional Mute / Resume action */}
-      <div className="pointer-events-auto relative flex items-center justify-center">
-        {isActive && onToggleMute && (
+      <div className="pointer-events-auto relative flex flex-col items-center justify-center">
+        {isActive && onToggleMute && status !== 'manual_fallback' && (
           <button
             type="button"
             disabled={disabled}
@@ -216,7 +355,7 @@ export function MicController({
             aria-label={muteButtonLabel}
             aria-pressed={isMutedOrPaused}
             data-testid="mic-mute-button"
-            className={`absolute right-full mr-3.5 min-h-[44px] px-3.5 py-2 rounded-full flex items-center gap-1.5 text-xs font-semibold tracking-wide transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82]/70 active:scale-95 ${
+            className={`mb-2.5 sm:mb-0 sm:absolute sm:right-full sm:top-1/2 sm:-translate-y-1/2 sm:mr-3.5 min-h-[40px] sm:min-h-[44px] px-3.5 py-1.5 sm:py-2 rounded-full flex items-center gap-1.5 text-xs font-semibold tracking-wide transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82]/70 active:scale-95 whitespace-nowrap ${
               isMutedOrPaused
                 ? 'bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] border border-emerald-200/80 shadow-[0_8px_24px_rgba(36,255,130,0.35)]'
                 : 'bg-black/70 hover:bg-black/85 backdrop-blur-xl text-white/90 border border-white/20 shadow-[0_8px_24px_rgba(0,0,0,0.55)]'
@@ -231,32 +370,33 @@ export function MicController({
           </button>
         )}
 
-        {/* Expanding luminous ring while actively listening/speaking */}
-        {isActivelyRunning && (
+        <div className="relative flex items-center justify-center">
+          {/* Expanding luminous ring while actively listening/speaking */}
+          {isActivelyRunning && (
+            <span
+              aria-hidden="true"
+              className="animate-nova-ring absolute inset-0 rounded-full border border-[#24ff82]/60"
+            />
+          )}
+
+          {/* Audio-reactive ambient aura */}
           <span
             aria-hidden="true"
-            className="animate-nova-ring absolute inset-0 rounded-full border border-[#24ff82]/60"
+            className="absolute inset-0 rounded-full transition-transform duration-150 ease-out pointer-events-none"
+            style={{
+              transform: `scale(${isActivelyRunning ? haloScale : 1})`,
+              background:
+                status === 'speaking'
+                  ? 'radial-gradient(circle, rgba(36,255,130,0.42) 0%, rgba(16,185,129,0) 72%)'
+                  : status === 'listening' || status === 'manual_fallback'
+                    ? 'radial-gradient(circle, rgba(52,211,153,0.38) 0%, rgba(16,185,129,0) 72%)'
+                    : isProcessing || initMeta.isInitializing || status === 'recovering'
+                      ? 'radial-gradient(circle, rgba(251,191,36,0.34) 0%, rgba(251,191,36,0) 72%)'
+                      : isMutedOrPaused
+                        ? 'radial-gradient(circle, rgba(148,163,184,0.22) 0%, rgba(148,163,184,0) 72%)'
+                        : 'radial-gradient(circle, rgba(36,255,130,0.18) 0%, rgba(36,255,130,0) 70%)',
+            }}
           />
-        )}
-
-        {/* Audio-reactive ambient aura */}
-        <span
-          aria-hidden="true"
-          className="absolute inset-0 rounded-full transition-transform duration-150 ease-out pointer-events-none"
-          style={{
-            transform: `scale(${isActivelyRunning ? haloScale : 1})`,
-            background:
-              status === 'speaking'
-                ? 'radial-gradient(circle, rgba(36,255,130,0.42) 0%, rgba(16,185,129,0) 72%)'
-                : status === 'listening'
-                  ? 'radial-gradient(circle, rgba(52,211,153,0.38) 0%, rgba(16,185,129,0) 72%)'
-                  : status === 'thinking' || initMeta.isInitializing
-                    ? 'radial-gradient(circle, rgba(251,191,36,0.34) 0%, rgba(251,191,36,0) 72%)'
-                    : status === 'muted' || status === 'paused'
-                      ? 'radial-gradient(circle, rgba(148,163,184,0.22) 0%, rgba(148,163,184,0) 72%)'
-                      : 'radial-gradient(circle, rgba(36,255,130,0.18) 0%, rgba(36,255,130,0) 70%)',
-          }}
-        />
 
         <button
           type="button"
@@ -305,6 +445,7 @@ export function MicController({
             </>
           )}
         </button>
+        </div>
       </div>
     </div>
   );

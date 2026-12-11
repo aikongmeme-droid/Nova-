@@ -1550,7 +1550,6 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 5 G
     assert.deepEqual(seenEvents, [
       'key1:gemini:gemini-2.5-flash-lite',
       'key1:gemini:gemini-2.5-flash',
-      'key1:gemini:gemini-3.5-flash-lite',
       'key1:gemini:gemma-3-27b-it',
       'key2:groq:llama-3.1-8b-instant',
     ]);

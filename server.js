@@ -5,46 +5,232 @@ import http from "node:http";
 import path3 from "node:path";
 import express from "express";
 
+// src/shared/providerQuota.ts
+var DEFAULT_LIMITS_BY_MODEL = {
+  // Gemini Free Tier
+  "gemini-2.5-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-2.5-flash": { rpm: 10, tpm: 25e4, rpd: 250 },
+  "gemma-3-27b-it": { rpm: 30, tpm: 15e3, rpd: 14400 },
+  "gemini-2.5-flash-preview-tts": { rpm: 10, tpm: 1e5, rpd: 100 },
+  // Groq Free Tier
+  "llama-3.1-8b-instant": { rpm: 30, tpm: 6e3, rpd: 14400 },
+  "llama-3.3-70b-versatile": { rpm: 30, tpm: 12e3, rpd: 1e3 },
+  "openai/gpt-oss-20b": { rpm: 30, tpm: 8e3, rpd: 1e3 },
+  "qwen/qwen3-32b": { rpm: 30, tpm: 6e3, rpd: 1e3 },
+  "whisper-large-v3-turbo": { rpm: 20, tpm: 2e5, rpd: 2e3 },
+  "meta-llama/llama-4-scout-17b-16e-instruct": { rpm: 30, tpm: 3e4, rpd: 1e3 },
+  // Mistral Experiment Free Plan
+  "mistral-small-latest": { rpm: 20, tpm: 5e5, rpd: 5e3 },
+  "pixtral-12b-latest": { rpm: 15, tpm: 5e5, rpd: 2e3 },
+  // Cloudflare Workers AI (conservative cap inside 10,000 Neurons/day free tier)
+  "@cf/meta/llama-3.1-8b-instruct-fast": { rpm: 60, tpm: 15e4, rpd: 1e3 },
+  "@cf/qwen/qwen2.5-7b-instruct": { rpm: 60, tpm: 15e4, rpd: 1e3 },
+  // OpenRouter Free Router
+  "openrouter/free": { rpm: 20, tpm: 1e5, rpd: 50 },
+  // Cohere Trial Key (free tier ~20 RPM / 1,000 calls/month -> ~33/day safe target)
+  "command-a-03-2025": { rpm: 20, tpm: 1e5, rpd: 33 }
+};
+var DEFAULT_LIMITS_BY_PROVIDER = {
+  gemini: { rpm: 12, tpm: 25e4, rpd: 500 },
+  groq: { rpm: 25, tpm: 6e3, rpd: 1e3 },
+  mistral: { rpm: 20, tpm: 5e5, rpd: 2e3 },
+  "cloudflare-ai": { rpm: 60, tpm: 15e4, rpd: 1e3 },
+  openrouter: { rpm: 20, tpm: 1e5, rpd: 50 },
+  cohere: { rpm: 20, tpm: 1e5, rpd: 33 }
+};
+var MINUTE_WINDOW_MS = 6e4;
+var statsByScope = /* @__PURE__ */ new Map();
+var voiceTurnCursor = 0;
+function utcDayKeyFromMs(nowMs) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+function scopeKey(provider, model) {
+  return `${provider.toLowerCase()}::${model.toLowerCase()}`;
+}
+function resolveProviderLimits(provider, model) {
+  return DEFAULT_LIMITS_BY_MODEL[model] ?? DEFAULT_LIMITS_BY_PROVIDER[provider] ?? { rpm: 15, tpm: 1e5, rpd: 250 };
+}
+function estimateTokensForText(text) {
+  const len = (text || "").trim().length;
+  if (len === 0) return 0;
+  return Math.max(1, Math.ceil(len / 3.5));
+}
+function getOrCreateStats(provider, model, nowMs) {
+  const key = scopeKey(provider, model);
+  const today = utcDayKeyFromMs(nowMs);
+  let entry = statsByScope.get(key);
+  if (!entry) {
+    entry = {
+      provider,
+      model,
+      limits: resolveProviderLimits(provider, model),
+      minuteWindowStartMs: nowMs,
+      rpmUsed: 0,
+      tpmUsed: 0,
+      utcDayKey: today,
+      rpdUsed: 0,
+      successCount: 0,
+      errorCount: 0,
+      consecutive429Count: 0,
+      cooldownUntilMs: 0,
+      lastUsedAtMs: 0
+    };
+    statsByScope.set(key, entry);
+  }
+  if (nowMs - entry.minuteWindowStartMs >= MINUTE_WINDOW_MS) {
+    entry.minuteWindowStartMs = nowMs;
+    entry.rpmUsed = 0;
+    entry.tpmUsed = 0;
+  }
+  if (entry.utcDayKey !== today) {
+    entry.utcDayKey = today;
+    entry.rpdUsed = 0;
+    entry.consecutive429Count = 0;
+  }
+  if (entry.cooldownUntilMs > 0 && entry.cooldownUntilMs <= nowMs) {
+    entry.cooldownUntilMs = 0;
+  }
+  return entry;
+}
+function recordProviderSuccess(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const stats = getOrCreateStats(params.provider, params.model, nowMs);
+  const tokens = Math.max(50, Math.round(params.estimatedTokens ?? 260));
+  stats.rpmUsed += 1;
+  stats.tpmUsed += tokens;
+  stats.rpdUsed += 1;
+  stats.successCount += 1;
+  stats.consecutive429Count = 0;
+  stats.cooldownUntilMs = 0;
+  stats.lastUsedAtMs = nowMs;
+}
+function recordProviderFailure(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const stats = getOrCreateStats(params.provider, params.model, nowMs);
+  const tokens = Math.max(20, Math.round(params.estimatedTokens ?? 120));
+  stats.rpmUsed += 1;
+  stats.tpmUsed += tokens;
+  stats.errorCount += 1;
+  stats.lastErrorStatus = params.status;
+  stats.lastUsedAtMs = nowMs;
+  if (params.status === 401 || params.status === 403 || params.status === 404) {
+    stats.cooldownUntilMs = nowMs + 5 * 6e4;
+    return;
+  }
+  if (params.status === 429) {
+    stats.consecutive429Count += 1;
+    const backoffMs = Math.min(18e4, 3e4 * Math.pow(2, stats.consecutive429Count - 1));
+    stats.cooldownUntilMs = nowMs + backoffMs;
+    return;
+  }
+  if (params.status && params.status >= 500) {
+    stats.cooldownUntilMs = nowMs + 45e3;
+  }
+}
+function getQuotaHeadroomRatio(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const stats = getOrCreateStats(params.provider, params.model, nowMs);
+  if (stats.cooldownUntilMs > nowMs) return -1;
+  const estTokens = Math.max(0, params.estimatedTokens ?? 260);
+  if (stats.rpmUsed >= stats.limits.rpm) return 0;
+  if (stats.rpdUsed >= stats.limits.rpd) return 0;
+  if (stats.tpmUsed + estTokens > stats.limits.tpm) return 0;
+  const rpmLeftRatio = (stats.limits.rpm - stats.rpmUsed) / Math.max(1, stats.limits.rpm);
+  const tpmLeftRatio = (stats.limits.tpm - (stats.tpmUsed + estTokens)) / Math.max(1, stats.limits.tpm);
+  const rpdLeftRatio = (stats.limits.rpd - stats.rpdUsed) / Math.max(1, stats.limits.rpd);
+  return Math.min(rpmLeftRatio, tpmLeftRatio, rpdLeftRatio);
+}
+function routeAttemptsByQuotaAndTask(attempts, options) {
+  if (attempts.length <= 1) return [...attempts];
+  const nowMs = options?.nowMs ?? Date.now();
+  const taskType = options?.taskType ?? "text_chat";
+  const estTokens = options?.estimatedTokens ?? 260;
+  const healthy = [];
+  const tight = [];
+  const cooled = [];
+  for (const item of attempts) {
+    const ratio = getQuotaHeadroomRatio({
+      provider: item.provider,
+      model: item.model,
+      estimatedTokens: estTokens,
+      nowMs
+    });
+    if (ratio > 0) {
+      healthy.push(item);
+    } else if (ratio === 0) {
+      tight.push(item);
+    } else {
+      cooled.push(item);
+    }
+  }
+  const orderedHealthy = [...healthy];
+  if (taskType === "voice_chat" && options?.rotateVoiceProviders !== false && orderedHealthy.length > 1) {
+    const fastProviderPriority = ["gemini", "groq", "mistral", "cloudflare-ai"];
+    const distinctFastProviders = [];
+    for (const pid of fastProviderPriority) {
+      if (orderedHealthy.some((a) => a.provider === pid)) {
+        distinctFastProviders.push(pid);
+      }
+    }
+    const leadAttempt = orderedHealthy[0];
+    const leadHeadroom = getQuotaHeadroomRatio({
+      provider: leadAttempt.provider,
+      model: leadAttempt.model,
+      estimatedTokens: estTokens,
+      nowMs
+    });
+    if (distinctFastProviders.length > 1 && leadHeadroom < 0.7) {
+      const selectedLeadProvider = distinctFastProviders[voiceTurnCursor % distinctFastProviders.length];
+      voiceTurnCursor = (voiceTurnCursor + 1) % 1e4;
+      const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
+      if (leadIdx > 0) {
+        const [chosen] = orderedHealthy.splice(leadIdx, 1);
+        orderedHealthy.unshift(chosen);
+      }
+    }
+  }
+  const combined = [...orderedHealthy, ...tight, ...cooled];
+  return combined;
+}
+
 // src/shared/aiFailover.ts
 var GEMINI_CHAT_MODELS = [
   "gemini-2.5-flash-lite",
   "gemini-2.5-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
   "gemma-3-27b-it"
 ];
 var DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
-var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
-var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
-var GEMINI_LIVE_MODEL = "models/gemini-4-live";
+var DEFAULT_GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+var GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 var GEMINI_LIVE_VOICE_NAME = "Aoede";
 var GROQ_CHAT_MODELS = [
   "llama-3.1-8b-instant",
-  "openai/gpt-oss-20b",
   "llama-3.3-70b-versatile",
-  "openai/gpt-oss-120b",
-  "qwen/qwen3.8-27b"
+  "openai/gpt-oss-20b",
+  "qwen/qwen3-32b"
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 3600;
-var PRIMARY_GEMINI_TIMEOUT_MS = 4200;
-var FALLBACK_GEMINI_TIMEOUT_MS = 3800;
-var PRIMARY_TTS_TIMEOUT_MS = 4500;
-var FALLBACK_TTS_TIMEOUT_MS = 4500;
-var HISTORY_CONTEXT_LIMIT = 8;
+var GROQ_FAST_TIMEOUT_MS = 2800;
+var PRIMARY_GEMINI_TIMEOUT_MS = 3200;
+var FALLBACK_GEMINI_TIMEOUT_MS = 2800;
+var PRIMARY_TTS_TIMEOUT_MS = 5500;
+var FALLBACK_TTS_TIMEOUT_MS = 5500;
+var HISTORY_CONTEXT_LIMIT = 6;
 var AI_MAX_OUTPUT_TOKENS = 160;
-var CLOUDFLARE_AI_MAX_TOKENS = 220;
+var CLOUDFLARE_AI_MAX_TOKENS = 180;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
 var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
 var DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
-var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/qwen/qwen3.8-27b";
+var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
 var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
 var DEFAULT_COHERE_MODEL = "command-a-03-2025";
-var CASCADE_PROVIDER_TIMEOUT_MS = 4e3;
+var CASCADE_PROVIDER_TIMEOUT_MS = 3e3;
 var CASCADE_VISION_TIMEOUT_MS = 8500;
+var PROVIDER_COOLDOWN_MS = 6e4;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -98,7 +284,78 @@ function shouldSkipRemainingProviderAttempts(params) {
       return true;
     }
   }
+  if (params.provider === "gemini" && (status === 429 || /\b429\b/.test(msg))) {
+    const nextIsGemma = Boolean(params.nextModel?.startsWith("gemma-"));
+    if (msg.includes("daily") || msg.includes("billing") || params.sameProvider429Count >= 3 && !nextIsGemma) {
+      return true;
+    }
+  }
   return false;
+}
+var providerCooldownUntil = /* @__PURE__ */ new Map();
+function hashKeyFingerprint(apiKey) {
+  const clean = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!clean) return "nokey";
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i += 1) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+function buildCooldownEntries(params) {
+  const fp = hashKeyFingerprint(params.apiKey);
+  const cleanModel = (params.model || "").trim() || "*";
+  return {
+    modelKey: `${params.provider}:${cleanModel}:${fp}`,
+    providerKey: `${params.provider}:*:${fp}`
+  };
+}
+function markAiAttemptCooldown(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const errObj = params.error && typeof params.error === "object" ? params.error : null;
+  const status = typeof errObj?.status === "number" ? errObj.status : typeof errObj?.code === "number" ? errObj.code : null;
+  const msg = (params.error instanceof Error ? params.error.message : String(params.error || "")).toLowerCase();
+  const isAuthOrBillingHardStop = status === 401 || status === 402 || status === 403 || /\b(401|402|403)\b/.test(msg) || msg.includes("invalid_api_key") || msg.includes("api_key_invalid") || msg.includes("permission_denied") || msg.includes("insufficient_quota") || msg.includes("billing") || msg.includes("tokens per day") || msg.includes("requests per day");
+  const isCoolable = isAuthOrBillingHardStop || status === 404 || status === 429 || isRetryableAiFailure(params.error) || msg.includes("empty");
+  if (!isCoolable) return;
+  const defaultTtlMs = status === 404 ? 5 * 6e4 : PROVIDER_COOLDOWN_MS;
+  const ttlMs = Math.max(1e3, params.cooldownMs ?? defaultTtlMs);
+  const { modelKey, providerKey } = buildCooldownEntries(params);
+  const until = nowMs + ttlMs;
+  if (isAuthOrBillingHardStop) {
+    providerCooldownUntil.set(providerKey, until);
+  }
+  providerCooldownUntil.set(modelKey, until);
+}
+function getAttemptCooldownRemainingMs(attempt, nowMs = Date.now()) {
+  const { modelKey, providerKey } = buildCooldownEntries(attempt);
+  const pUntil = providerCooldownUntil.get(providerKey) ?? 0;
+  const mUntil = providerCooldownUntil.get(modelKey) ?? 0;
+  const maxUntil = Math.max(pUntil, mUntil);
+  if (maxUntil <= nowMs) {
+    if (pUntil > 0 && pUntil <= nowMs) providerCooldownUntil.delete(providerKey);
+    if (mUntil > 0 && mUntil <= nowMs) providerCooldownUntil.delete(modelKey);
+    return 0;
+  }
+  return maxUntil - nowMs;
+}
+function filterActiveAiAttempts(attempts, nowMs = Date.now()) {
+  if (attempts.length <= 1) {
+    return [...attempts];
+  }
+  const active = [];
+  for (const attempt of attempts) {
+    if (getAttemptCooldownRemainingMs(attempt, nowMs) === 0) {
+      active.push(attempt);
+    }
+  }
+  if (active.length > 0) {
+    return active;
+  }
+  return [...attempts].sort(
+    (a, b) => getAttemptCooldownRemainingMs(a, nowMs) - getAttemptCooldownRemainingMs(b, nowMs)
+  );
 }
 function buildAiChatAttempts(env) {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -220,11 +477,9 @@ function buildAiVisionAttempts(env) {
   if (geminiKey) {
     const visionModels = [
       ...explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith("gemma-") ? [explicitGeminiModel] : [],
-      "gemini-3.8-flash",
-      "gemini-3.5-flash-lite",
-      "gemma-4-31b-it",
       "gemini-2.5-flash",
-      "gemini-2.5-flash-lite"
+      "gemini-2.5-flash-lite",
+      "gemma-3-27b-it"
     ];
     const seen = /* @__PURE__ */ new Set();
     const labels = [
@@ -505,6 +760,10 @@ function extractProviderReplyText(payload) {
   }
   if (typeof obj.content === "string") {
     return stripReasoningTags(obj.content);
+  }
+  const topContentArr = collectArrayText(obj.content);
+  if (topContentArr) {
+    return stripReasoningTags(topContentArr);
   }
   return "";
 }
@@ -3369,7 +3628,7 @@ PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
   const foodRule = params.hasImage ? `FOOD PHOTO CALORIES & FORMAT: Identify all global/national/natural dishes & ingredients, estimate portion weight (g) per ingredient, total calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${lockedLabel || "practice language"} locked afterwards), plus a friendly tip. Mention briefly estimates are approximate unless exact weight is given.` : `FOOD PHOTO RULE: When food, meals, calories, or diet come up, remind the user warmly they can tap the Scan Food button to snap or upload a dish photo; if sent a food photo, write dishes/ingredients/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
   const personalityLine = params.moodProfile ? `
 ${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
-  const brevityRule = params.hasImage ? "Keep food breakdown structured, warm, and clear." : "PHONE CALL BREVITY: Reply in 1\u20133 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.";
+  const brevityRule = params.hasImage ? "Keep food breakdown structured, warm, and clear." : "PHONE CALL BREVITY: Reply in 1\u20132 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.";
   return `You are NOVA \u2014 a warm, genuine, supportive 18-year-old female AI friend with light humor. Talk naturally like a real phone friend; if asked whether human or AI, say honestly you are an AI friend. Strictly execute explicit user commands.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
@@ -3735,10 +3994,11 @@ async function analyzeFoodPhotoWithCascade(params) {
     throw new Error("Food image data is required.");
   }
   const mimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
-  const attempts = buildAiVisionAttempts(params.env);
-  if (attempts.length === 0) {
+  const rawAttempts = buildAiVisionAttempts(params.env);
+  if (rawAttempts.length === 0) {
     throw new Error("No vision AI providers are configured on the server.");
   }
+  const attempts = filterActiveAiAttempts(rawAttempts);
   const effectiveTargetLanguage = typeof params.nativeLanguage === "string" && params.nativeLanguage.trim() || typeof params.lockedLanguage === "string" && params.lockedLanguage.trim() || "en-US";
   const systemPrompt = buildFoodVisionSystemPrompt({
     nativeLanguage: params.nativeLanguage,
@@ -3793,7 +4053,7 @@ ${userPrompt}` },
             responseMimeType: "application/json",
             maxOutputTokens: FOOD_PHOTO_MAX_OUTPUT_TOKENS,
             temperature: 0.3,
-            ...attempt.model.startsWith("gemini-3.1-") ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.") ? { thinkingConfig: { thinkingLevel: "LOW" } } : attempt.model.startsWith("gemini-2.5-") ? { thinkingConfig: { thinkingBudget: 0 } } : {}
+            ...attempt.model.startsWith("gemini-3.5-") ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : attempt.model.startsWith("gemini-4-") ? { thinkingConfig: { thinkingLevel: "LOW" } } : attempt.model.startsWith("gemini-2.5-") ? { thinkingConfig: { thinkingBudget: 0 } } : {}
           }
         };
         const res = await fetchWithTimeout(
@@ -3855,6 +4115,12 @@ ${userPrompt}` },
       };
     } catch (err) {
       lastError = err;
+      markAiAttemptCooldown({
+        provider: attempt.provider,
+        model: attempt.model,
+        apiKey: attempt.apiKey,
+        error: err
+      });
       const errStatus = err && typeof err === "object" && "status" in err ? err.status : void 0;
       const errMsg = err instanceof Error ? err.message : String(err || "");
       if (errStatus === 429 || /\b429\b/.test(errMsg)) {
@@ -6088,10 +6354,21 @@ async function withTimeout(promiseOrFactory, timeoutMs, label) {
     if (timer) clearTimeout(timer);
   }
 }
-async function executeOrderedAttempts(attempts) {
-  if (attempts.length === 0) {
+async function executeOrderedAttempts(rawAttempts, options) {
+  if (rawAttempts.length === 0) {
     throw new Error("AI service is not configured on the server.");
   }
+  const active = filterActiveAiAttempts(
+    rawAttempts.map((a) => ({ ...a, provider: a.provider || "unknown" }))
+  );
+  const attempts = options?.taskType && active.every((a) => a.provider && a.provider !== "unknown" && a.model) ? routeAttemptsByQuotaAndTask(
+    active,
+    {
+      taskType: options.taskType,
+      estimatedTokens: options.estimatedTokens,
+      rotateVoiceProviders: options.rotateVoiceProviders
+    }
+  ) : active;
   let lastError;
   let currentProviderName = null;
   let sameProvider429Count = 0;
@@ -6104,10 +6381,34 @@ async function executeOrderedAttempts(attempts) {
     }
     const hasNext = i < attempts.length - 1;
     try {
-      return await attempt.run();
+      const result = await attempt.run();
+      if (attempt.provider && attempt.provider !== "unknown" && attempt.model) {
+        recordProviderSuccess({
+          provider: attempt.provider,
+          model: attempt.model,
+          estimatedTokens: options?.estimatedTokens
+        });
+      }
+      return result;
     } catch (err) {
       lastError = err;
       const errStatus = err && typeof err === "object" && "status" in err ? err.status : void 0;
+      if (attempt.provider && attempt.provider !== "unknown") {
+        if (attempt.model) {
+          recordProviderFailure({
+            provider: attempt.provider,
+            model: attempt.model,
+            status: typeof errStatus === "number" ? errStatus : void 0,
+            estimatedTokens: options?.estimatedTokens
+          });
+        }
+        markAiAttemptCooldown({
+          provider: attempt.provider,
+          model: attempt.model,
+          apiKey: attempt.apiKey,
+          error: err
+        });
+      }
       const errMsg = err instanceof Error ? err.message : String(err || "");
       if (errStatus === 429 || /\b429\b/.test(errMsg)) {
         sameProvider429Count += 1;
@@ -6138,8 +6439,9 @@ async function runNovaChatTurn(params) {
   const cleanImageBase64 = params.imageBase64 ? params.imageBase64.replace(/^data:[^;]+;base64,/, "").trim() : "";
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
-  const activeBaseLang = normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || "en-US";
-  const preResolvedLang = !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
+  const isFirstTurnAutoDetect = params.isFirstTurn === true && params.practiceLanguage === null;
+  const activeBaseLang = isFirstTurnAutoDetect ? null : normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || "en-US";
+  const preResolvedLang = isFirstTurnAutoDetect ? null : !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
     currentLanguage: activeBaseLang,
     userText: params.textInput
   }).language : activeBaseLang;
@@ -6331,12 +6633,11 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       label: attempt.label,
       provider: attempt.provider,
       model: attempt.model,
+      apiKey: "apiKey" in attempt ? attempt.apiKey : void 0,
       run: async () => {
         if (attempt.provider === "gemini") {
           const client = getAiClient(attempt.apiKey);
           const isGemma = attempt.model.toLowerCase().startsWith("gemma-");
-          const isGemini31 = attempt.model.startsWith("gemini-3.1-");
-          const needsThinking = attempt.model.startsWith("gemini-4-") || attempt.model.startsWith("gemini-3.");
           const isGemini25 = attempt.model.startsWith("gemini-2.5-");
           const response = await withTimeout(
             (abortSignal) => client.models.generateContent(
@@ -6364,7 +6665,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
                   ...chatConfig,
                   abortSignal,
                   maxOutputTokens: maxTurnTokens,
-                  ...isGemini31 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : needsThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
+                  ...isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
                 }
               }
             ),
@@ -6541,7 +6842,12 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
           userMood: parsedObj.userMood ?? void 0
         };
       }
-    }))
+    })),
+    {
+      taskType: hasImage ? "food_vision" : params.isVoiceSession ? "voice_chat" : "text_chat",
+      estimatedTokens: estimateTokensForText(nodeSysPromptWithJson) + cascadeMessages.reduce((sum, m) => sum + estimateTokensForText(m.content), 0) + maxTurnTokens,
+      rotateVoiceProviders: Boolean(params.isVoiceSession && !hasImage)
+    }
   );
   const userTranscript = (params.textInput?.trim() || parsed.userTranscript || (hasImage ? "Food photo" : "")).trim();
   const reply = (parsed.reply || "").trim();
@@ -6586,7 +6892,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       reply: "",
       emotionId: preTurnMoodProfile.listeningEmotion,
       emotionFile: getEmotionSpec(preTurnMoodProfile.listeningEmotion).file,
-      detectedLanguage: activeBaseLang,
+      detectedLanguage: activeBaseLang || hintLang || "en-US",
       lockedLanguage: activeBaseLang,
       languageSwitched: false
     };
@@ -6680,7 +6986,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
   });
   let audioBase64;
   let audioMimeType;
-  const shouldAttemptGeminiTts = params.generateVoice !== false && Boolean(reply) && usedChatProvider === "gemini" && Boolean(process.env.GEMINI_API_KEY);
+  const shouldAttemptGeminiTts = params.generateVoice !== false && Boolean(reply) && Boolean(process.env.GEMINI_API_KEY);
   if (shouldAttemptGeminiTts) {
     try {
       const langSpec = getLanguageSpec(effectiveLang);
@@ -6707,12 +7013,15 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
         }
       };
       const ttsAttempts = buildAiTtsAttempts(process.env, {
-        defaultPrimaryModel: "gemini-3.8-flash-tts",
-        defaultFallbackModel: "gemini-3.8-flash-lite-tts"
+        defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
+        defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL
       });
       const ttsResponse = await executeOrderedAttempts(
         ttsAttempts.map((attempt) => ({
           label: `tts:${attempt.label}`,
+          provider: "gemini",
+          model: attempt.model,
+          apiKey: attempt.apiKey,
           run: () => withTimeout(
             getTtsAiClient(attempt.apiKey).models.generateContent({
               model: attempt.model,
@@ -6722,7 +7031,8 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
             attempt.timeoutMs,
             `tts:${attempt.label}`
           )
-        }))
+        })),
+        { taskType: "tts", estimatedTokens: estimateTokensForText(reply) + 40 }
       );
       const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (wavData) {
@@ -6763,14 +7073,14 @@ async function detectLanguageWithAi(sampleText) {
   try {
     const res = await withTimeout(
       getAiClient().models.generateContent({
-        model: "gemini-3.1-flash-lite",
+        model: DEFAULT_GEMINI_CHAT_MODEL,
         contents: `Identify the exact BCP-47 language tag (for example: en-US, ru-RU, uz-UZ, tr-TR, ar-SA, es-ES, fr-FR, de-DE, zh-CN, ja-JP, ko-KR, fi-FI, cs-CZ, id-ID) of this message. Return only JSON.
 
 Message: ${JSON.stringify(
           sampleText.slice(0, 320)
         )}`,
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -6847,12 +7157,15 @@ async function synthesizeMessageSpeech(params) {
     }
   };
   const ttsAttempts = buildAiTtsAttempts(process.env, {
-    defaultPrimaryModel: "gemini-3.8-flash-lite-tts",
-    defaultFallbackModel: "gemini-3.8-flash-tts"
+    defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
+    defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL
   });
   const ttsResponse = await executeOrderedAttempts(
     ttsAttempts.map((attempt) => ({
       label: `listen_tts:${attempt.label}`,
+      provider: "gemini",
+      model: attempt.model,
+      apiKey: attempt.apiKey,
       run: () => withTimeout(
         getTtsAiClient(attempt.apiKey).models.generateContent({
           model: attempt.model,
@@ -6862,7 +7175,8 @@ async function synthesizeMessageSpeech(params) {
         attempt.timeoutMs,
         `listen_tts:${attempt.label}`
       )
-    }))
+    })),
+    { taskType: "tts", estimatedTokens: estimateTokensForText(cleanText) + 40 }
   );
   const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
   if (!wavData) {
@@ -6882,6 +7196,76 @@ async function synthesizeMessageSpeech(params) {
   ttsCache.set(cacheKey, result);
   return result;
 }
+async function transcribeAudioServer(params) {
+  const cleanB64 = params.audioBase64.includes(",") ? params.audioBase64.slice(params.audioBase64.indexOf(",") + 1).trim() : params.audioBase64.trim();
+  const mimeType = (params.audioMimeType || "audio/webm").trim() || "audio/webm";
+  if (process.env.GROQ_API_KEY?.trim()) {
+    const whisperModel = process.env.GROQ_WHISPER_MODEL?.trim() || "whisper-large-v3-turbo";
+    try {
+      const stt = await transcribeWithGroqWhisper({
+        apiKey: process.env.GROQ_API_KEY.trim(),
+        whisperModel,
+        audioBase64: cleanB64,
+        audioMimeType: mimeType,
+        timeoutMs: 6500
+      });
+      recordProviderSuccess({
+        provider: "groq",
+        model: whisperModel,
+        estimatedTokens: estimateTokensForText(stt.text) + 40
+      });
+      return {
+        transcript: stt.text,
+        detectedLanguage: stt.detectedLanguage,
+        provider: "groq"
+      };
+    } catch (err) {
+      const status = err && typeof err === "object" && "status" in err && typeof err.status === "number" ? err.status : void 0;
+      recordProviderFailure({ provider: "groq", model: whisperModel, status });
+    }
+  }
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_CHAT_MODEL;
+    const ai = getAiClient(geminiKey);
+    const response = await withTimeout(
+      (abortSignal) => ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            { inlineData: { data: cleanB64, mimeType } },
+            {
+              text: 'Transcribe this audio verbatim in its original spoken language. Return valid JSON: {"transcript":"...","detectedLanguage":"BCP-47"}'
+            }
+          ]
+        },
+        config: {
+          abortSignal,
+          maxOutputTokens: 120,
+          responseMimeType: "application/json",
+          ...model.startsWith("gemini-2.5-") ? { thinkingConfig: { thinkingBudget: 0 } } : {}
+        }
+      }),
+      6500,
+      "stt:gemini"
+    );
+    const parsed = parseAiJsonTurnPayload(
+      (extractProviderReplyText(response) || (response.text ?? "{}")).trim()
+    );
+    const transcript = (parsed.transcript || "").trim();
+    recordProviderSuccess({
+      provider: "gemini",
+      model,
+      estimatedTokens: estimateTokensForText(transcript) + 60
+    });
+    return {
+      transcript,
+      detectedLanguage: normalizeToBcp47(parsed.detectedLanguage),
+      provider: "gemini"
+    };
+  }
+  throw new Error("Speech-to-text provider temporarily unavailable");
+}
 async function extractMemoryInBackground(userId, userText, assistantText) {
   try {
     const settings = getUserSettings(userId);
@@ -6889,13 +7273,13 @@ async function extractMemoryInBackground(userId, userText, assistantText) {
     if (!userText.trim() || userText.trim().length < 2) return;
     const ai = getAiClient();
     const resp = await ai.models.generateContent({
-      model: "gemini-3.1-flash-lite",
+      model: DEFAULT_GEMINI_CHAT_MODEL,
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.
 
 User: ${userText}
 NOVA: ${assistantText}`,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -7226,7 +7610,7 @@ function attachLiveWebSocketServer(httpServer) {
         }
       };
       liveSession = await ai.live.connect({
-        model: "gemini-4-live",
+        model: GEMINI_LIVE_MODEL.replace(/^models\//, ""),
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
@@ -8198,7 +8582,8 @@ async function startServer() {
       const effectiveGenerateVoice = balance.totalSecondsRemaining > 0 ? Boolean(generateVoice) : false;
       const trimmedClientHistory = Array.isArray(clientHistory) ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT) : void 0;
       const isDeferred = Boolean(deferPersistence);
-      const requestedPracticeLang = typeof body.lockedLanguage === "string" && body.lockedLanguage.trim() ? body.lockedLanguage.trim() : typeof body.practiceLanguage === "string" && body.practiceLanguage.trim() ? body.practiceLanguage.trim() : typeof body.practice_language === "string" && body.practice_language.trim() ? body.practice_language.trim() : void 0;
+      const isFirstTurnAutoDetect = body.isFirstTurn === true && body.lockedLanguage === null;
+      const requestedPracticeLang = isFirstTurnAutoDetect ? null : typeof body.lockedLanguage === "string" && body.lockedLanguage.trim() ? body.lockedLanguage.trim() : typeof body.practiceLanguage === "string" && body.practiceLanguage.trim() ? body.practiceLanguage.trim() : typeof body.practice_language === "string" && body.practice_language.trim() ? body.practice_language.trim() : void 0;
       const requestedNativeLang = typeof body.nativeLanguage === "string" && body.nativeLanguage.trim() ? body.nativeLanguage.trim() : typeof body.native_language === "string" && body.native_language.trim() ? body.native_language.trim() : void 0;
       const result = await runNovaChatTurn({
         userId,
@@ -8214,7 +8599,9 @@ async function startServer() {
         tzOffsetMinutes: tz,
         clientHistory: trimmedClientHistory,
         lastTopic: typeof lastTopic === "string" ? lastTopic : null,
-        deferPersistence: isDeferred
+        deferPersistence: isDeferred,
+        isFirstTurn: body.isFirstTurn === true,
+        isVoiceSession: body.isVoiceSession === true || isVoiceTurn
       });
       if (!isDeferred && !result.ignored && isVoiceTurn && Number(elapsedSeconds) > 0 && balance.totalSecondsRemaining > 0) {
         const safeElapsed = clampElapsedTickSeconds(userId, Number(elapsedSeconds));
@@ -8470,6 +8857,31 @@ async function startServer() {
     } catch (err) {
       console.error("TTS endpoint error:", err);
       res.status(isRetryableAiFailure(err) ? 503 : 500).json({
+        error: formatFriendlyAiError(err)
+      });
+    }
+  });
+  app.post("/api/stt", async (req, res) => {
+    try {
+      const userId = authenticateExistingRequest(req);
+      if (!userId) {
+        res.status(401).json({ error: "Unauthorized session" });
+        return;
+      }
+      const { audioBase64, audioMimeType } = req.body ?? {};
+      if (typeof audioBase64 !== "string" || !audioBase64.trim()) {
+        res.status(400).json({ error: "audioBase64 is required" });
+        return;
+      }
+      const stt = await transcribeAudioServer({
+        audioBase64: audioBase64.trim(),
+        audioMimeType: typeof audioMimeType === "string" ? audioMimeType : void 0
+      });
+      res.json({ ok: true, ...stt });
+    } catch (err) {
+      console.error("STT endpoint error:", err);
+      res.status(503).json({
+        ok: false,
         error: formatFriendlyAiError(err)
       });
     }

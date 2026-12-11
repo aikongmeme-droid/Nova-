@@ -554,3 +554,104 @@ test('classifySpeechRecognitionError and SpeechSyncController back off 1800ms on
     env.restore();
   }
 });
+
+test('SpeechSyncController enforces single-mic exclusivity and tolerates repeated no-speech pauses without rapid-end-loop autoPause', async () => {
+  const { acquireMicStreamSingleton, hasActiveMicStream, releaseMicStreamSingleton } = await import('./micStreamSingleton');
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  let trackStopped = false;
+  const mockNav = {
+    mediaDevices: {
+      async getUserMedia() {
+        const track = {
+          enabled: true,
+          readyState: 'live',
+          stop() {
+            this.readyState = 'ended';
+            trackStopped = true;
+          },
+        };
+        return {
+          getAudioTracks: () => [track],
+          getTracks: () => [track],
+        } as unknown as MediaStream;
+      },
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: mockNav,
+  });
+
+  const scheduledTimers: Array<{ delay: number; fn: () => void }> = [];
+  win.setTimeout = (fn: () => void, delay = 0) => {
+    scheduledTimers.push({ delay, fn });
+    return scheduledTimers.length;
+  };
+  win.clearTimeout = () => {};
+
+  let recRef: {
+    onerror: ((ev: { error?: string }) => void) | null;
+    onend: (() => void) | null;
+  } | null = null;
+  let startCount = 0;
+
+  class MockNoSpeechRec {
+    lang = 'en-US';
+    continuous = true;
+    interimResults = true;
+    maxAlternatives = 1;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: { error?: string }) => void) | null = null;
+    onend: (() => void) | null = null;
+    onspeechstart: (() => void) | null = null;
+    onsoundstart: (() => void) | null = null;
+    start() {
+      startCount += 1;
+      recRef = this;
+    }
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockNoSpeechRec;
+  try {
+    // Acquire a singleton MediaStream first, then verify SpeechRecognition releases it before rec.start()
+    await acquireMicStreamSingleton();
+    assert.equal(hasActiveMicStream(), true);
+
+    const controller = new SpeechSyncController('ru-RU');
+    let autoPaused = false;
+    controller.startRecognition({
+      lang: 'ru-RU',
+      onFinalTranscript: () => {},
+      onAutoPause: () => {
+        autoPaused = true;
+      },
+    });
+    assert.equal(trackStopped, true);
+    assert.equal(hasActiveMicStream(), false);
+    assert.equal(startCount, 1);
+
+    // Fire 10 consecutive 'no-speech' onerror -> onend cycles (simulating 10-20s pauses in Android WebView)
+    for (let i = 0; i < 10; i += 1) {
+      recRef!.onerror?.({ error: 'no-speech' });
+      recRef!.onend?.();
+      const nextTimer = scheduledTimers.pop();
+      assert.ok(nextTimer);
+      assert.equal(nextTimer.delay, 150);
+      nextTimer.fn();
+    }
+
+    assert.equal(autoPaused, false);
+    assert.equal(controller.getSessionState().loopState, 'LISTENING');
+    controller.stopRecognition();
+  } finally {
+    releaseMicStreamSingleton();
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    env.restore();
+  }
+});

@@ -33,7 +33,7 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 single-key Groq models second', () => {
+test('buildAiChatAttempts strictly runs 3 single-key Gemini models first and 4 single-key Groq models second', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
@@ -42,11 +42,10 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   assert.equal(HISTORY_CONTEXT_LIMIT, 6);
   assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
-  assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/qwen/qwen3.8-27b');
+  assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
-    'gemini-3.5-flash-lite',
     'gemma-3-27b-it',
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
@@ -60,9 +59,9 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
   assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3200);
   assert.equal(GROQ_FAST_TIMEOUT_MS, 2800);
   assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3000);
-  assert.equal(attempts.length, 8);
+  assert.equal(attempts.length, 7);
 
-  // First 4 attempts: single-key Gemini free-tier cascade
+  // First 3 attempts: single-key Gemini free-tier cascade
   assert.equal(attempts[0].provider, 'gemini');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
@@ -77,31 +76,27 @@ test('buildAiChatAttempts strictly runs 4 single-key Gemini models first and 4 s
 
   assert.equal(attempts[2].provider, 'gemini');
   assert.equal(attempts[2].label, 'gemini_tertiary');
-  assert.equal(attempts[2].model, 'gemini-3.5-flash-lite');
-
-  assert.equal(attempts[3].provider, 'gemini');
-  assert.equal(attempts[3].label, 'gemini_quaternary');
-  assert.equal(attempts[3].model, 'gemma-3-27b-it');
+  assert.equal(attempts[2].model, 'gemma-3-27b-it');
 
   // Next 4 attempts: single-key Groq free-tier cascade
+  assert.equal(attempts[3].provider, 'groq');
+  assert.equal(attempts[3].usedKey, 'key2');
+  assert.equal(attempts[3].apiKey, 'single-groq-key');
+  assert.equal(attempts[3].label, 'groq_primary');
+  assert.equal(attempts[3].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[3].timeoutMs, 2800);
+
   assert.equal(attempts[4].provider, 'groq');
-  assert.equal(attempts[4].usedKey, 'key2');
-  assert.equal(attempts[4].apiKey, 'single-groq-key');
-  assert.equal(attempts[4].label, 'groq_primary');
-  assert.equal(attempts[4].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[4].timeoutMs, 2800);
+  assert.equal(attempts[4].label, 'groq_secondary');
+  assert.equal(attempts[4].model, 'llama-3.3-70b-versatile');
 
   assert.equal(attempts[5].provider, 'groq');
-  assert.equal(attempts[5].label, 'groq_secondary');
-  assert.equal(attempts[5].model, 'llama-3.3-70b-versatile');
+  assert.equal(attempts[5].label, 'groq_tertiary');
+  assert.equal(attempts[5].model, 'openai/gpt-oss-20b');
 
   assert.equal(attempts[6].provider, 'groq');
-  assert.equal(attempts[6].label, 'groq_tertiary');
-  assert.equal(attempts[6].model, 'openai/gpt-oss-20b');
-
-  assert.equal(attempts[7].provider, 'groq');
-  assert.equal(attempts[7].label, 'groq_quaternary');
-  assert.equal(attempts[7].model, 'qwen/qwen3-32b');
+  assert.equal(attempts[6].label, 'groq_quaternary');
+  assert.equal(attempts[6].model, 'qwen/qwen3-32b');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -117,21 +112,21 @@ test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_K
   assert.equal(attempts[3].model, 'qwen/qwen3-32b');
 });
 
-test('buildAiChatAttempts adds all 4 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
+test('buildAiChatAttempts adds all 3 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'only-primary-key',
   });
 
-  assert.equal(attempts.length, 4);
+  assert.equal(attempts.length, 3);
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-2.5-flash-lite');
-  assert.equal(attempts[3].label, 'gemini_quaternary');
-  assert.equal(attempts[3].apiKey, 'only-primary-key');
-  assert.equal(attempts[3].model, 'gemma-3-27b-it');
+  assert.equal(attempts[2].label, 'gemini_tertiary');
+  assert.equal(attempts[2].apiKey, 'only-primary-key');
+  assert.equal(attempts[2].model, 'gemma-3-27b-it');
 });
 
 test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {
-  assert.equal(GEMINI_LIVE_MODEL, 'models/gemini-4-live');
+  assert.equal(GEMINI_LIVE_MODEL, 'models/gemini-2.5-flash-native-audio-preview-12-2025');
   assert.equal(GEMINI_LIVE_VOICE_NAME, 'Aoede');
   const urls = buildGeminiLiveWebSocketUrls('auth_tokens/abc+123');
   assert.ok(
@@ -148,13 +143,11 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
     GEMINI_API_KEY: 'pk',
   });
 
-  assert.equal(attempts.length, 2);
+  assert.equal(attempts.length, 1);
   assert.equal(attempts[0].apiKey, 'pk');
   assert.equal(attempts[0].usedKey, 'key1');
-  assert.equal(attempts[0].model, 'gemini-3.8-flash-lite-tts');
+  assert.equal(attempts[0].model, 'gemini-2.5-flash-preview-tts');
   assert.equal(attempts[0].timeoutMs, PRIMARY_TTS_TIMEOUT_MS);
-  assert.equal(attempts[1].apiKey, 'pk');
-  assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
 test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
@@ -407,7 +400,7 @@ test('shouldSkipRemainingProviderAttempts fast-skips bad keys and exhausted quot
       provider: 'gemini',
       currentModel: 'gemini-2.5-flash',
       nextProvider: 'gemini',
-      nextModel: 'gemini-3.5-flash-lite',
+      nextModel: 'gemma-3-27b-it',
       error: Object.assign(new Error('API_KEY_INVALID'), { status: 403 }),
       sameProvider429Count: 0,
     }),

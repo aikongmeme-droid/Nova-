@@ -87,21 +87,21 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(hasAnyAiProviderConfigured({ COHERE_API_KEY: 'c' }), true);
 
   const chatAttempts = buildAiChatAttempts(fullEnv);
-  assert.equal(chatAttempts.length, 12); // 4 Gemini + 4 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
+  assert.equal(chatAttempts.length, 11); // 3 Gemini + 4 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
   for (const attempt of chatAttempts) {
     assert.ok(
       attempt.timeoutMs >= 2500 && attempt.timeoutMs <= 3500,
       `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
     );
   }
-  assert.equal(chatAttempts[8].provider, 'mistral');
-  assert.equal(chatAttempts[8].model, 'mistral-small-latest');
-  assert.equal(chatAttempts[9].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[9].model, '@cf/qwen/qwen3.8-27b');
-  assert.equal(chatAttempts[10].provider, 'openrouter');
-  assert.equal(chatAttempts[10].model, 'openrouter/free');
-  assert.equal(chatAttempts[11].provider, 'cohere');
-  assert.equal(chatAttempts[11].model, 'command-a-03-2025');
+  assert.equal(chatAttempts[7].provider, 'mistral');
+  assert.equal(chatAttempts[7].model, 'mistral-small-latest');
+  assert.equal(chatAttempts[8].provider, 'cloudflare-ai');
+  assert.equal(chatAttempts[8].model, '@cf/meta/llama-3.1-8b-instruct-fast');
+  assert.equal(chatAttempts[9].provider, 'openrouter');
+  assert.equal(chatAttempts[9].model, 'openrouter/free');
+  assert.equal(chatAttempts[10].provider, 'cohere');
+  assert.equal(chatAttempts[10].model, 'command-a-03-2025');
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
@@ -185,7 +185,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       'gemini',
       'groq',
       'mistral',
-      'cloudflare-ai:@cf/qwen/qwen3.8-27b',
+      'cloudflare-ai:@cf/meta/llama-3.1-8b-instruct-fast',
       'openrouter',
       'cohere',
     ]);
@@ -196,13 +196,13 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
   }
 });
 
-test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=180 and strips think tags cleanly', async () => {
+test('Cloudflare Workers AI uses @cf/meta/llama-3.1-8b-instruct-fast with max_tokens<=180 and strips think tags cleanly', async () => {
   const cfAi = {
     async run(
       model: string,
       input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }
     ) {
-      assert.equal(model, '@cf/qwen/qwen3.8-27b');
+      assert.equal(model, '@cf/meta/llama-3.1-8b-instruct-fast');
       assert.equal(input.max_tokens, 180);
       return {
         response: '<think>brief reasoning</think>\nПривет! Я здесь, расскажи как проходит твой день.',
@@ -220,7 +220,7 @@ test('Cloudflare Workers AI uses @cf/qwen/qwen3.8-27b with max_tokens<=180 and s
   );
 
   assert.equal(res.provider, 'cloudflare-ai');
-  assert.equal(res.model, '@cf/qwen/qwen3.8-27b');
+  assert.equal(res.model, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.equal(res.text, 'Привет! Я здесь, расскажи как проходит твой день.');
 });
 

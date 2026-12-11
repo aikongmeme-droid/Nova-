@@ -1415,3 +1415,27 @@ export function resolveMessagePlaybackLanguage(
   }
   return normalizeToBcp47(fallbackLanguage) || 'en-US';
 }
+
+/**
+ * Resolves the initial SpeechRecognition language hint without locking Turn 1 prematurely.
+ * When history is empty and the user hasn't explicitly chosen a language, prefers any saved
+ * native language or browser locale as a gentle ASR hint while keeping lockedLanguage = null.
+ */
+export function resolveInitialSpeechHintLang(params: {
+  lockedLanguage?: string | null;
+  nativeLanguage?: string | null;
+  browserLanguage?: string | null;
+  historyCount?: number;
+}): string {
+  const locked = normalizeToBcp47(params.lockedLanguage);
+  if (locked && (params.historyCount ?? 0) > 0) {
+    return locked;
+  }
+  const native = normalizeToBcp47(params.nativeLanguage);
+  if (native) return native;
+  if (locked) return locked;
+  const browser = normalizeToBcp47(params.browserLanguage);
+  if (browser) return browser;
+  return 'en-US';
+}
+

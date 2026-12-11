@@ -5,12 +5,18 @@ const REQUIRED_SPEECH_FRAMES = 2;
 
 export type SilenceMonitorVoiceStatus =
   | 'idle'
+  | 'requesting_permission'
   | 'connecting'
   | 'listening'
+  | 'processing'
   | 'thinking'
   | 'speaking'
+  | 'recovering'
+  | 'microphone_busy'
+  | 'manual_fallback'
   | 'muted'
   | 'paused'
+  | 'stopped'
   | 'error';
 
 export class SilenceAutoStopTracker {

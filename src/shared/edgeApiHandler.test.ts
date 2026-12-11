@@ -92,7 +92,7 @@ test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY
     const data = JSON.parse(bodyText) as Record<string, unknown>;
     assert.equal(data.ok, true);
     assert.equal(data.token, 'auth_tokens/ephemeral_xyz');
-    assert.equal(data.model, 'models/gemini-4-live');
+    assert.equal(data.model, 'models/gemini-2.5-flash-native-audio-preview-12-2025');
     assert.equal(data.voiceName, 'Aoede');
     assert.equal(data.thinkingLevel, 'MINIMAL');
     assert.ok(requestedUrl.includes('v1alpha/auth_tokens'));
@@ -325,7 +325,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     assert.equal(json.ok, true);
     assert.equal(json.persistenceDeferred, true);
     assert.equal(putCount, 0);
-    assert.equal(callNum, 4);
+    assert.equal(callNum, 3);
     assert.ok(json.history.some((m) => m.content === 'Hey! Good to hear from you.'));
     const capturedPayload = gemmaPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
@@ -406,3 +406,118 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
   assert.equal(data.settings.lockedLanguage, 'ru-RU');
   assert.ok(data.memories.some((m) => m.fact.toLowerCase().includes('амир')));
 });
+
+test('POST /api/stt enforces 401 auth, transcribes audio via Groq whisper, and falls back to Gemini on Groq failure', async () => {
+  const env: EdgeApiEnv = {
+    NOVA_KV: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-123',
+    GROQ_API_KEY: 'groq-key-stt',
+    GEMINI_API_KEY: 'gemini-key-stt',
+  };
+
+  const unauth = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/stt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'web_test_user_1', audioBase64: 'Tk9WQQ==' }),
+    }),
+    env
+  );
+  assert.equal(unauth?.status, 401);
+
+  const sess = await createAuthedSession(env);
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1) Groq Whisper primary succeeds
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      assert.ok(url.includes('api.groq.com/openai/v1/audio/transcriptions'));
+      return new Response(JSON.stringify({ text: 'Привет Нова', language: 'ru' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const okRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/stt', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          audioBase64: 'Tk9WQQ==',
+          audioMimeType: 'audio/webm',
+        }),
+      }),
+      env
+    );
+    assert.equal(okRes?.status, 200);
+    const okJson = (await okRes!.json()) as { ok: boolean; transcript: string; provider: string };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.transcript, 'Привет Нова');
+    assert.equal(okJson.provider, 'groq');
+
+    // 2) Groq returns 503 -> falls back cleanly to Gemini audio transcription
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('groq.com')) {
+        return new Response('groq down', { status: 503 });
+      }
+      assert.ok(url.includes('generativelanguage.googleapis.com'));
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      transcript: 'Assalomu alaykum',
+                      reply: '',
+                      emotionId: 'activelistening',
+                      detectedLanguage: 'uz-UZ',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const fbRes = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/stt', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          audioBase64: 'Tk9WQQ==',
+          audioMimeType: 'audio/webm',
+        }),
+      }),
+      env
+    );
+    assert.equal(fbRes?.status, 200);
+    const fbJson = (await fbRes!.json()) as {
+      ok: boolean;
+      transcript: string;
+      detectedLanguage: string;
+      provider: string;
+    };
+    assert.equal(fbJson.ok, true);
+    assert.equal(fbJson.transcript, 'Assalomu alaykum');
+    assert.equal(fbJson.detectedLanguage, 'uz-UZ');
+    assert.equal(fbJson.provider, 'gemini');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

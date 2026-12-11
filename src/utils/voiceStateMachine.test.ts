@@ -4,6 +4,7 @@ import {
   VOICE_RECOGNITION_RESTART_DELAY_MS,
   VOICE_TTS_TIMEOUT_MS,
   isVoiceStateActive,
+  isVoiceStateListeningOrFallback,
   mapVoiceStateToUiStatus,
   transitionVoiceLoopState,
   type VoiceLoopState,
@@ -92,3 +93,47 @@ test('voiceStateMachine supports MUTED and PAUSED transitions without ending the
     'IDLE'
   );
 });
+
+test('voiceStateMachine handles REQUESTING_PERMISSION, RECOVERING, MICROPHONE_BUSY, PROCESSING, and MANUAL_FALLBACK loop cleanly', () => {
+  let state: VoiceLoopState = 'IDLE';
+
+  state = transitionVoiceLoopState(state, { type: 'REQUEST_PERMISSION', totalSecondsRemaining: 900 });
+  assert.equal(state, 'REQUESTING_PERMISSION');
+  assert.equal(mapVoiceStateToUiStatus(state), 'requesting_permission');
+  assert.equal(isVoiceStateListeningOrFallback(state), false);
+
+  state = transitionVoiceLoopState(state, { type: 'CONFLICT_RECOVERING' }, { totalSecondsRemaining: 900 });
+  assert.equal(state, 'RECOVERING');
+  assert.equal(mapVoiceStateToUiStatus(state), 'recovering');
+
+  state = transitionVoiceLoopState(state, { type: 'MIC_BUSY' }, { totalSecondsRemaining: 900 });
+  assert.equal(state, 'MICROPHONE_BUSY');
+  assert.equal(mapVoiceStateToUiStatus(state), 'microphone_busy');
+
+  state = transitionVoiceLoopState(state, { type: 'RECOGNITION_UNSUPPORTED' }, { totalSecondsRemaining: 900 });
+  assert.equal(state, 'MANUAL_FALLBACK');
+  assert.equal(mapVoiceStateToUiStatus(state), 'manual_fallback');
+  assert.equal(isVoiceStateListeningOrFallback(state), true);
+
+  state = transitionVoiceLoopState(state, { type: 'START_PROCESSING' }, { totalSecondsRemaining: 900, fallbackActive: true });
+  assert.equal(state, 'PROCESSING');
+  assert.equal(mapVoiceStateToUiStatus(state), 'processing');
+
+  state = transitionVoiceLoopState(
+    state,
+    { type: 'AI_REPLY_RECEIVED', shouldSpeak: true },
+    { totalSecondsRemaining: 895, fallbackActive: true }
+  );
+  assert.equal(state, 'SPEAKING');
+
+  state = transitionVoiceLoopState(
+    state,
+    { type: 'TTS_COMPLETED' },
+    { totalSecondsRemaining: 890, fallbackActive: true }
+  );
+  assert.equal(state, 'MANUAL_FALLBACK');
+
+  state = transitionVoiceLoopState(state, { type: 'RECOVERY_SUCCEEDED', totalSecondsRemaining: 890 });
+  assert.equal(state, 'LISTENING');
+});
+

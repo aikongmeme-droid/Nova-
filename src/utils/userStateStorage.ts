@@ -73,12 +73,12 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
       settings: parsed.settings
         ? {
             ...parsed.settings,
-            lockedLanguage: parsed.settings.lockedLanguage || 'en-US',
+            lockedLanguage: parsed.settings.lockedLanguage ?? null,
           }
         : {
             memoryEnabled: true,
             subtitlesEnabled: true,
-            lockedLanguage: 'en-US',
+            lockedLanguage: null,
             personalityArchetype: 'adaptive',
             personalityTraits: {
               warmth: 65,

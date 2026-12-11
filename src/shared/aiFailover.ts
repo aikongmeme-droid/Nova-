@@ -1,14 +1,15 @@
+import { clearProviderQuotaForTests } from './providerQuota';
+
 export const GEMINI_CHAT_MODELS = [
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
-  'gemini-3.5-flash-lite',
   'gemma-3-27b-it',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
-export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
-export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
-export const GEMINI_LIVE_MODEL = 'models/gemini-4-live';
+export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const GEMINI_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
   'llama-3.1-8b-instant',
@@ -22,8 +23,8 @@ export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 export const GROQ_FAST_TIMEOUT_MS = 2800;
 export const PRIMARY_GEMINI_TIMEOUT_MS = 3200;
 export const FALLBACK_GEMINI_TIMEOUT_MS = 2800;
-export const PRIMARY_TTS_TIMEOUT_MS = 3000;
-export const FALLBACK_TTS_TIMEOUT_MS = 3000;
+export const PRIMARY_TTS_TIMEOUT_MS = 5500;
+export const FALLBACK_TTS_TIMEOUT_MS = 5500;
 export const HISTORY_CONTEXT_LIMIT = 6;
 export const AI_MAX_OUTPUT_TOKENS = 160;
 export const CLOUDFLARE_AI_MAX_TOKENS = 180;
@@ -31,7 +32,7 @@ export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
 export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
 export const DEFAULT_GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
-export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen3.8-27b';
+export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
 export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
 export const CASCADE_PROVIDER_TIMEOUT_MS = 3000;
@@ -333,6 +334,7 @@ function buildCooldownEntries(params: {
 
 export function clearAiCooldownsForTests(): void {
   providerCooldownUntil.clear();
+  clearProviderQuotaForTests();
 }
 
 export function markAiAttemptCooldown(params: {
@@ -344,7 +346,6 @@ export function markAiAttemptCooldown(params: {
   nowMs?: number;
 }): void {
   const nowMs = params.nowMs ?? Date.now();
-  const ttlMs = Math.max(1000, params.cooldownMs ?? PROVIDER_COOLDOWN_MS);
   const errObj =
     params.error && typeof params.error === 'object'
       ? (params.error as { status?: unknown; code?: unknown; message?: unknown })
@@ -380,6 +381,9 @@ export function markAiAttemptCooldown(params: {
     msg.includes('empty');
 
   if (!isCoolable) return;
+
+  const defaultTtlMs = status === 404 ? 5 * 60_000 : PROVIDER_COOLDOWN_MS;
+  const ttlMs = Math.max(1000, params.cooldownMs ?? defaultTtlMs);
 
   const { modelKey, providerKey } = buildCooldownEntries(params);
   const until = nowMs + ttlMs;
@@ -586,7 +590,6 @@ export function buildAiVisionAttempts(
         : []),
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
-      'gemini-3.5-flash-lite',
       'gemma-3-27b-it',
     ];
     const seen = new Set<string>();

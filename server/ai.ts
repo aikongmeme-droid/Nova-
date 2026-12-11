@@ -63,6 +63,7 @@ import {
   AI_MAX_OUTPUT_TOKENS,
   CLOUDFLARE_AI_MAX_TOKENS,
   DEFAULT_GEMINI_CHAT_MODEL,
+  DEFAULT_GEMINI_TTS_MODEL,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
@@ -79,6 +80,14 @@ import {
   parseAiJsonTurnPayload,
   shouldSkipRemainingProviderAttempts,
 } from '../src/shared/aiFailover';
+import {
+  type AiProviderId,
+  type AiTaskKind,
+  estimateTokensForText,
+  recordProviderFailure,
+  recordProviderSuccess,
+  routeAttemptsByQuotaAndTask,
+} from '../src/shared/providerQuota';
 import {
   callCloudflareAI,
   callCohereChat,
@@ -165,14 +174,30 @@ async function executeOrderedAttempts<T>(
     model?: string;
     apiKey?: string;
     run: () => Promise<T>;
-  }>
+  }>,
+  options?: {
+    taskType?: AiTaskKind;
+    estimatedTokens?: number;
+    rotateVoiceProviders?: boolean;
+  }
 ): Promise<T> {
   if (rawAttempts.length === 0) {
     throw new Error('AI service is not configured on the server.');
   }
-  const attempts = filterActiveAiAttempts(
+  const active = filterActiveAiAttempts(
     rawAttempts.map((a) => ({ ...a, provider: a.provider || 'unknown' }))
   );
+  const attempts =
+    options?.taskType && active.every((a) => a.provider && a.provider !== 'unknown' && a.model)
+      ? routeAttemptsByQuotaAndTask(
+          active as Array<(typeof active)[number] & { provider: AiProviderId; model: string }>,
+          {
+            taskType: options.taskType,
+            estimatedTokens: options.estimatedTokens,
+            rotateVoiceProviders: options.rotateVoiceProviders,
+          }
+        )
+      : active;
   let lastError: unknown;
   let currentProviderName: string | null = null;
   let sameProvider429Count = 0;
@@ -186,10 +211,30 @@ async function executeOrderedAttempts<T>(
     }
     const hasNext = i < attempts.length - 1;
     try {
-      return await attempt.run();
+      const result = await attempt.run();
+      if (attempt.provider && attempt.provider !== 'unknown' && attempt.model) {
+        recordProviderSuccess({
+          provider: attempt.provider as AiProviderId,
+          model: attempt.model,
+          estimatedTokens: options?.estimatedTokens,
+        });
+      }
+      return result;
     } catch (err) {
       lastError = err;
+      const errStatus =
+        err && typeof err === 'object' && 'status' in err
+          ? (err as { status?: unknown }).status
+          : undefined;
       if (attempt.provider && attempt.provider !== 'unknown') {
+        if (attempt.model) {
+          recordProviderFailure({
+            provider: attempt.provider as AiProviderId,
+            model: attempt.model,
+            status: typeof errStatus === 'number' ? errStatus : undefined,
+            estimatedTokens: options?.estimatedTokens,
+          });
+        }
         markAiAttemptCooldown({
           provider: attempt.provider,
           model: attempt.model,
@@ -197,10 +242,6 @@ async function executeOrderedAttempts<T>(
           error: err,
         });
       }
-      const errStatus =
-        err && typeof err === 'object' && 'status' in err
-          ? (err as { status?: unknown }).status
-          : undefined;
       const errMsg = err instanceof Error ? err.message : String(err || '');
       if (errStatus === 429 || /\b429\b/.test(errMsg)) {
         sameProvider429Count += 1;
@@ -235,13 +276,15 @@ export async function runNovaChatTurn(params: {
   imageBase64?: string;
   imageMimeType?: string;
   hintLanguage?: string;
-  practiceLanguage?: string;
+  practiceLanguage?: string | null;
   nativeLanguage?: string;
   generateVoice?: boolean;
   tzOffsetMinutes?: number;
   clientHistory?: Array<{ role: string; content: string }>;
   lastTopic?: string | null;
   deferPersistence?: boolean;
+  isFirstTurn?: boolean;
+  isVoiceSession?: boolean;
 }): Promise<{
   ignored?: boolean;
   reason?: string;
@@ -283,12 +326,16 @@ export async function runNovaChatTurn(params: {
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || 'image/jpeg').trim() || 'image/jpeg';
 
-  const activeBaseLang =
-    normalizeToBcp47(params.practiceLanguage) ||
-    settings.lockedLanguage ||
-    'en-US';
-  const preResolvedLang =
-    !hasImage && params.textInput?.trim()
+  const isFirstTurnAutoDetect =
+    params.isFirstTurn === true && params.practiceLanguage === null;
+  const activeBaseLang = isFirstTurnAutoDetect
+    ? null
+    : normalizeToBcp47(params.practiceLanguage) ||
+      settings.lockedLanguage ||
+      'en-US';
+  const preResolvedLang = isFirstTurnAutoDetect
+    ? null
+    : !hasImage && params.textInput?.trim()
       ? resolveNextConversationLanguage({
           currentLanguage: activeBaseLang,
           userText: params.textInput,
@@ -537,8 +584,6 @@ export async function runNovaChatTurn(params: {
         if (attempt.provider === 'gemini') {
           const client = getAiClient(attempt.apiKey);
           const isGemma = attempt.model.toLowerCase().startsWith('gemma-');
-          const isGemini35 = attempt.model.startsWith('gemini-3.5-');
-          const isGemini4 = attempt.model.startsWith('gemini-4-');
           const isGemini25 = attempt.model.startsWith('gemini-2.5-');
           const response = await withTimeout(
             (abortSignal) =>
@@ -567,13 +612,7 @@ export async function runNovaChatTurn(params: {
                         ...chatConfig,
                         abortSignal,
                         maxOutputTokens: maxTurnTokens,
-                        ...(isGemini35
-                          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                          : isGemini4
-                            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                            : isGemini25
-                              ? { thinkingConfig: { thinkingBudget: 0 } }
-                              : {}),
+                        ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
                       },
                     }
               ),
@@ -759,7 +798,15 @@ export async function runNovaChatTurn(params: {
           userMood: parsedObj.userMood ?? undefined,
         };
       },
-    }))
+    })),
+    {
+      taskType: hasImage ? 'food_vision' : params.isVoiceSession ? 'voice_chat' : 'text_chat',
+      estimatedTokens:
+        estimateTokensForText(nodeSysPromptWithJson) +
+        cascadeMessages.reduce((sum, m) => sum + estimateTokensForText(m.content), 0) +
+        maxTurnTokens,
+      rotateVoiceProviders: Boolean(params.isVoiceSession && !hasImage),
+    }
   );
 
   const userTranscript = (
@@ -819,7 +866,7 @@ export async function runNovaChatTurn(params: {
       reply: '',
       emotionId: preTurnMoodProfile.listeningEmotion,
       emotionFile: getEmotionSpec(preTurnMoodProfile.listeningEmotion).file,
-      detectedLanguage: activeBaseLang,
+      detectedLanguage: activeBaseLang || hintLang || 'en-US',
       lockedLanguage: activeBaseLang,
       languageSwitched: false,
     };
@@ -961,7 +1008,6 @@ export async function runNovaChatTurn(params: {
   const shouldAttemptGeminiTts =
     params.generateVoice !== false &&
     Boolean(reply) &&
-    usedChatProvider === 'gemini' &&
     Boolean(process.env.GEMINI_API_KEY);
   if (shouldAttemptGeminiTts) {
     try {
@@ -993,12 +1039,15 @@ export async function runNovaChatTurn(params: {
       };
 
       const ttsAttempts = buildAiTtsAttempts(process.env, {
-        defaultPrimaryModel: 'gemini-3.8-flash-tts',
-        defaultFallbackModel: 'gemini-3.8-flash-lite-tts',
+        defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
+        defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL,
       });
       const ttsResponse = await executeOrderedAttempts(
         ttsAttempts.map((attempt) => ({
           label: `tts:${attempt.label}`,
+          provider: 'gemini',
+          model: attempt.model,
+          apiKey: attempt.apiKey,
           run: () =>
             withTimeout(
               getTtsAiClient(attempt.apiKey).models.generateContent({
@@ -1009,7 +1058,8 @@ export async function runNovaChatTurn(params: {
               attempt.timeoutMs,
               `tts:${attempt.label}`
             ),
-        }))
+        })),
+        { taskType: 'tts', estimatedTokens: estimateTokensForText(reply) + 40 }
       );
 
       const wavData =
@@ -1168,12 +1218,15 @@ export async function synthesizeMessageSpeech(params: {
   };
 
   const ttsAttempts = buildAiTtsAttempts(process.env, {
-    defaultPrimaryModel: 'gemini-3.8-flash-lite-tts',
-    defaultFallbackModel: 'gemini-3.8-flash-tts',
+    defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
+    defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL,
   });
   const ttsResponse = await executeOrderedAttempts(
     ttsAttempts.map((attempt) => ({
       label: `listen_tts:${attempt.label}`,
+      provider: 'gemini',
+      model: attempt.model,
+      apiKey: attempt.apiKey,
       run: () =>
         withTimeout(
           getTtsAiClient(attempt.apiKey).models.generateContent({
@@ -1184,7 +1237,8 @@ export async function synthesizeMessageSpeech(params: {
           attempt.timeoutMs,
           `listen_tts:${attempt.label}`
         ),
-    }))
+    })),
+    { taskType: 'tts', estimatedTokens: estimateTokensForText(cleanText) + 40 }
   );
 
   const wavData =
@@ -1206,6 +1260,89 @@ export async function synthesizeMessageSpeech(params: {
   }
   ttsCache.set(cacheKey, result);
   return result;
+}
+
+export async function transcribeAudioServer(params: {
+  audioBase64: string;
+  audioMimeType?: string;
+}): Promise<{ transcript: string; detectedLanguage: string | null; provider: 'groq' | 'gemini' }> {
+  const cleanB64 = params.audioBase64.includes(',')
+    ? params.audioBase64.slice(params.audioBase64.indexOf(',') + 1).trim()
+    : params.audioBase64.trim();
+  const mimeType = (params.audioMimeType || 'audio/webm').trim() || 'audio/webm';
+
+  if (process.env.GROQ_API_KEY?.trim()) {
+    const whisperModel = process.env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3-turbo';
+    try {
+      const stt = await transcribeWithGroqWhisper({
+        apiKey: process.env.GROQ_API_KEY.trim(),
+        whisperModel,
+        audioBase64: cleanB64,
+        audioMimeType: mimeType,
+        timeoutMs: 6500,
+      });
+      recordProviderSuccess({
+        provider: 'groq',
+        model: whisperModel,
+        estimatedTokens: estimateTokensForText(stt.text) + 40,
+      });
+      return {
+        transcript: stt.text,
+        detectedLanguage: stt.detectedLanguage,
+        provider: 'groq',
+      };
+    } catch (err) {
+      const status =
+        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : undefined;
+      recordProviderFailure({ provider: 'groq', model: whisperModel, status });
+    }
+  }
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_CHAT_MODEL;
+    const ai = getAiClient(geminiKey);
+    const response = await withTimeout(
+      (abortSignal) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              { inlineData: { data: cleanB64, mimeType } },
+              {
+                text: 'Transcribe this audio verbatim in its original spoken language. Return valid JSON: {"transcript":"...","detectedLanguage":"BCP-47"}',
+              },
+            ],
+          },
+          config: {
+            abortSignal,
+            maxOutputTokens: 120,
+            responseMimeType: 'application/json',
+            ...(model.startsWith('gemini-2.5-') ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          },
+        }),
+      6500,
+      'stt:gemini'
+    );
+    const parsed = parseAiJsonTurnPayload(
+      (extractProviderReplyText(response) || (response.text ?? '{}')).trim()
+    );
+    const transcript = (parsed.transcript || '').trim();
+    recordProviderSuccess({
+      provider: 'gemini',
+      model,
+      estimatedTokens: estimateTokensForText(transcript) + 60,
+    });
+    return {
+      transcript,
+      detectedLanguage: normalizeToBcp47(parsed.detectedLanguage),
+      provider: 'gemini',
+    };
+  }
+
+  throw new Error('Speech-to-text provider temporarily unavailable');
 }
 
 async function extractMemoryInBackground(userId: string, userText: string, assistantText: string) {
@@ -1606,7 +1743,7 @@ export function attachLiveWebSocketServer(httpServer: HttpServer): void {
       };
 
       liveSession = await ai.live.connect({
-        model: 'gemini-4-live',
+        model: GEMINI_LIVE_MODEL.replace(/^models\//, ''),
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {

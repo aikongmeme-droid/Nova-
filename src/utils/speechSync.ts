@@ -2,6 +2,10 @@ import {
   VOICE_RECOGNITION_RESTART_DELAY_MS,
   type VoiceLoopState,
 } from './voiceStateMachine';
+import {
+  hasActiveMicStream,
+  releaseMicStreamSingleton,
+} from './micStreamSingleton';
 
 export interface VoiceLike {
   name: string;
@@ -424,6 +428,7 @@ export class SpeechSyncController {
   private conflictBackoffRetries = 0;
   private consecutiveNetworkErrors = 0;
   private rapidEmptyEndsCount = 0;
+  private lastErrorCode = '';
   private lastStartAttemptAtMs = 0;
   private sessionWindowEpoch = 0;
   private processedFinalIndices = new Set<number>();
@@ -839,6 +844,11 @@ export class SpeechSyncController {
     rec.onerror = (ev) => {
       if (this.recognition !== rec) return;
       const opts = this.recognitionOptions;
+      const rawCode =
+        ev && typeof ev === 'object' && typeof ev.error === 'string'
+          ? ev.error.trim().toLowerCase()
+          : '';
+      this.lastErrorCode = rawCode;
       const classified = classifySpeechRecognitionError(ev);
       if (classified.isConflict) {
         this.handleRecognitionConflict(classified.kind, opts);
@@ -880,7 +890,11 @@ export class SpeechSyncController {
       }
 
       const elapsedSinceStartMs = Date.now() - this.lastStartAttemptAtMs;
-      if (elapsedSinceStartMs < 250) {
+      if (this.lastErrorCode === 'no-speech') {
+        // Android WebView fires no-speech on normal 5-10s human pauses: stay active smoothly
+        this.rapidEmptyEndsCount = 0;
+        this.lastErrorCode = '';
+      } else if (elapsedSinceStartMs < 250) {
         this.rapidEmptyEndsCount += 1;
       } else {
         this.rapidEmptyEndsCount = 0;
@@ -947,8 +961,14 @@ export class SpeechSyncController {
       return true;
     }
 
+    // Strict single-owner microphone policy: never run SpeechRecognition while a getUserMedia stream is open.
+    if (hasActiveMicStream()) {
+      releaseMicStreamSingleton();
+    }
+
     try {
       this.resetTranscriptDeduplicationWindow();
+      this.lastErrorCode = '';
       this.lastStartAttemptAtMs = Date.now();
       rec.start();
       this.recognitionStarted = true;
@@ -1028,7 +1048,9 @@ export class SpeechSyncController {
     return this.startPersistentRecognition();
   }
 
-  public pauseRecognition(targetState: 'THINKING' | 'SPEAKING' | 'MUTED' | 'PAUSED' = 'THINKING'): void {
+  public pauseRecognition(
+    targetState: 'THINKING' | 'PROCESSING' | 'SPEAKING' | 'RECOVERING' | 'MICROPHONE_BUSY' | 'MANUAL_FALLBACK' | 'MUTED' | 'PAUSED' = 'THINKING'
+  ): void {
     if (!this.recognitionActive) return;
     this.recognitionPaused = true;
     this.loopState = this.isSpeaking() ? 'SPEAKING' : targetState;
@@ -1192,6 +1214,9 @@ export class SpeechSyncController {
         finish(fromCancel, fromCancel ? 'cancelled' : 'ended');
       };
 
+      const effectiveStartTimeoutMs =
+        availableVoices.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
+
       this.activeSynthCleanup = cleanupProxy;
       safetyTimer = window.setTimeout(() => finish(false, 'ended'), estimatedMs);
       startWatchdogTimer = window.setTimeout(() => {
@@ -1215,7 +1240,7 @@ export class SpeechSyncController {
           : 'TTS unavailable: audio engine did not start';
         options?.onStartTimeout?.(timeoutMessage);
         finish(false, 'start-timeout', timeoutErrorCode, timeoutMessage);
-      }, startTimeoutMs);
+      }, effectiveStartTimeoutMs);
 
       if (options?.onProgress) {
         utterance.onboundary = (ev) => {
