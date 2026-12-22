@@ -38,9 +38,14 @@ export interface ProviderModelStats {
 
 const DEFAULT_LIMITS_BY_MODEL: Record<string, ProviderQuotaLimits> = {
   // Gemini Free Tier
+  'gemini-4-hydrogen': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemini-3.8-flash': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemini-3.6-flash': { rpm: 15, tpm: 250_000, rpd: 1_000 },
   'gemini-3.5-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
   'gemini-flash-lite-latest': { rpm: 15, tpm: 250_000, rpd: 1_000 },
   'gemini-3.1-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemma-4-31b-it': { rpm: 30, tpm: 15_000, rpd: 14_400 },
+  'gemma-4-26b-a4b-it': { rpm: 30, tpm: 15_000, rpd: 14_400 },
   'gemini-3.8-flash-lite-tts': { rpm: 10, tpm: 100_000, rpd: 100 },
   'gemini-3.1-flash-tts-preview': { rpm: 10, tpm: 100_000, rpd: 100 },
   'gemini-2.5-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
@@ -52,16 +57,21 @@ const DEFAULT_LIMITS_BY_MODEL: Record<string, ProviderQuotaLimits> = {
   'llama-3.1-8b-instant': { rpm: 30, tpm: 6_000, rpd: 14_400 },
   'llama-3.3-70b-versatile': { rpm: 30, tpm: 12_000, rpd: 1_000 },
   'openai/gpt-oss-20b': { rpm: 30, tpm: 8_000, rpd: 1_000 },
+  'openai/gpt-oss-120b': { rpm: 30, tpm: 8_000, rpd: 1_000 },
   'qwen/qwen3-32b': { rpm: 30, tpm: 6_000, rpd: 1_000 },
   'whisper-large-v3-turbo': { rpm: 20, tpm: 200_000, rpd: 2_000 },
   'meta-llama/llama-4-scout-17b-16e-instruct': { rpm: 30, tpm: 30_000, rpd: 1_000 },
 
   // Mistral Experiment Free Plan
   'mistral-small-latest': { rpm: 20, tpm: 500_000, rpd: 5_000 },
+  'open-mistral-nemo': { rpm: 20, tpm: 500_000, rpd: 5_000 },
+  'ministral-8b-latest': { rpm: 20, tpm: 500_000, rpd: 5_000 },
+  'ministral-3b-latest': { rpm: 20, tpm: 500_000, rpd: 5_000 },
   'pixtral-12b-latest': { rpm: 15, tpm: 500_000, rpd: 2_000 },
 
   // Cloudflare Workers AI (conservative cap inside 10,000 Neurons/day free tier)
   '@cf/meta/llama-3.1-8b-instruct-fast': { rpm: 60, tpm: 150_000, rpd: 1_000 },
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast': { rpm: 40, tpm: 120_000, rpd: 500 },
   '@cf/qwen/qwen2.5-7b-instruct': { rpm: 60, tpm: 150_000, rpd: 1_000 },
 
   // OpenRouter Free Router
@@ -69,6 +79,8 @@ const DEFAULT_LIMITS_BY_MODEL: Record<string, ProviderQuotaLimits> = {
 
   // Cohere Trial Key (free tier ~20 RPM / 1,000 calls/month -> ~33/day safe target)
   'command-a-03-2025': { rpm: 20, tpm: 100_000, rpd: 33 },
+  'command-r-08-2024': { rpm: 20, tpm: 100_000, rpd: 33 },
+  'command-r7b-12-2024': { rpm: 20, tpm: 100_000, rpd: 33 },
 };
 
 const DEFAULT_LIMITS_BY_PROVIDER: Record<AiProviderId, ProviderQuotaLimits> = {

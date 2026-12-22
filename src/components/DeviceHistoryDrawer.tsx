@@ -1,7 +1,18 @@
-import { useEffect, useState } from 'react';
-import { Clock, History, Sparkles, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Activity, ChevronDown, Clock, History, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { FREE_TRIAL_MAX_DAYS, formatCountdownSeconds } from '../shared/billing';
+import {
+  TELEMETRY_PROVIDER_IDS,
+  type ProviderTelemetrySnapshot,
+} from '../shared/providerTelemetry';
 import type { HistoryMessage, PurchaseLedgerItem } from '../shared/userStateTypes';
+
+interface HealthTelemetryResponse {
+  lastUsed?: { provider: string; model: string; at: number } | null;
+  activeCooldowns?: Array<{ provider: string; model: string; remainingMs: number }>;
+  telemetry?: ProviderTelemetrySnapshot;
+  testMode430?: boolean;
+}
 
 interface DeviceHistoryDrawerProps {
   open: boolean;
@@ -14,6 +25,10 @@ interface DeviceHistoryDrawerProps {
   paidSecondsRemaining: number;
   purchaseHistory: PurchaseLedgerItem[];
   onOpenBuyModal: () => void;
+  testMode430Enabled?: boolean;
+  testMode430RemainingSeconds?: number;
+  onToggleTestMode430?: (enabled: boolean) => void;
+  onResetTestMode430?: () => void;
 }
 
 type DrawerTab = 'device' | 'ledger';
@@ -56,9 +71,40 @@ export function DeviceHistoryDrawer({
   paidSecondsRemaining,
   purchaseHistory,
   onOpenBuyModal,
+  testMode430Enabled = false,
+  testMode430RemainingSeconds = 0,
+  onToggleTestMode430,
+  onResetTestMode430,
 }: DeviceHistoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>('device');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [telemetryData, setTelemetryData] = useState<HealthTelemetryResponse | null>(null);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+
+  const fetchTelemetry = useCallback(async () => {
+    setTelemetryLoading(true);
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) {
+        const json = (await res.json()) as HealthTelemetryResponse;
+        setTelemetryData(json);
+      }
+    } catch {
+      // Ignore transient network errors inside optional telemetry panel
+    } finally {
+      setTelemetryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'ledger' || !telemetryOpen) return;
+    void fetchTelemetry();
+    const id = window.setInterval(() => {
+      void fetchTelemetry();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [activeTab, fetchTelemetry, open, telemetryOpen]);
 
   useEffect(() => {
     if (!open) {
@@ -289,6 +335,188 @@ export function DeviceHistoryDrawer({
                       </li>
                     ))}
                   </ul>
+                )}
+              </div>
+
+              {/* Compact collapsible Test Telemetry & 430-min Soak Test section */}
+              <div className="rounded-xl bg-white/4 border border-white/10 overflow-hidden">
+                <button
+                  type="button"
+                  data-testid="test-telemetry-toggle"
+                  aria-expanded={telemetryOpen}
+                  onClick={() => setTelemetryOpen((v) => !v)}
+                  className="w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-white/75 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
+                    <span>Test Telemetry</span>
+                    {testMode430Enabled && (
+                      <span className="text-[10px] font-semibold text-cyan-200 uppercase tracking-wider">
+                        430m on
+                      </span>
+                    )}
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 text-white/55 transition-transform ${
+                      telemetryOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {telemetryOpen && (
+                  <div
+                    data-testid="test-telemetry-panel"
+                    className="px-3.5 pb-3.5 pt-2 border-t border-white/10 space-y-3 text-xs"
+                  >
+                    {/* Owner-only 430-minute local soak test toggle */}
+                    {onToggleTestMode430 && (
+                      <div className="rounded-lg bg-black/35 border border-white/10 p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white/90">
+                              430-Min Test Mode
+                            </div>
+                            <div className="text-[10px] text-white/50 leading-snug">
+                              Local 24h countdown only. Never modifies DB or Stars ledger.
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={testMode430Enabled}
+                            data-testid="toggle-test-mode-430"
+                            onClick={() => onToggleTestMode430(!testMode430Enabled)}
+                            className={`min-h-[32px] px-3 rounded-lg text-[11px] font-semibold shrink-0 border transition-colors cursor-pointer ${
+                              testMode430Enabled
+                                ? 'bg-cyan-400/25 border-cyan-300/50 text-cyan-100'
+                                : 'bg-white/8 border-white/15 text-white/75 hover:text-white'
+                            }`}
+                          >
+                            {testMode430Enabled ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
+                        {testMode430Enabled && (
+                          <div className="flex items-center justify-between text-[11px] text-cyan-200 tabular-nums">
+                            <span>
+                              Remaining: {formatCountdownSeconds(Math.max(0, testMode430RemainingSeconds))}
+                            </span>
+                            {onResetTestMode430 && (
+                              <button
+                                type="button"
+                                onClick={onResetTestMode430}
+                                className="text-[11px] text-white/70 hover:text-white underline cursor-pointer"
+                              >
+                                Reset 430m
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Summary stats */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-3 tabular-nums text-[11px] text-white/75">
+                        <span>
+                          Turns:{' '}
+                          <strong className="text-white">
+                            {telemetryData?.telemetry?.total_turns ?? 0}
+                          </strong>
+                        </span>
+                        <span>
+                          Avg:{' '}
+                          <strong className="text-white">
+                            {telemetryData?.telemetry?.avg_turn_latency_ms ?? 0}ms
+                          </strong>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void fetchTelemetry()}
+                        aria-label="Refresh telemetry"
+                        className="p-1.5 rounded-lg bg-white/5 hover:bg-white/12 text-white/70 hover:text-white cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${telemetryLoading ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+
+                    {telemetryData?.lastUsed && (
+                      <div className="text-[11px] text-white/60 truncate">
+                        Last:{' '}
+                        <span className="text-white/90 font-medium">
+                          {telemetryData.lastUsed.provider} / {telemetryData.lastUsed.model}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Per-provider counters */}
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[11px] tabular-nums border-collapse">
+                        <thead>
+                          <tr className="text-white/45 border-b border-white/10">
+                            <th className="py-1 text-left font-medium">Provider</th>
+                            <th className="py-1 text-right font-medium">OK</th>
+                            <th className="py-1 text-right font-medium">429</th>
+                            <th className="py-1 text-right font-medium">TO</th>
+                            <th className="py-1 text-right font-medium">Err</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {TELEMETRY_PROVIDER_IDS.map((pid) => {
+                            const b = telemetryData?.telemetry?.providers?.[pid];
+                            return (
+                              <tr key={pid} className="border-b border-white/5 text-white/80">
+                                <td className="py-1 pr-2 font-medium">
+                                  <div>{pid}</div>
+                                  {b?.first_429_at && (
+                                    <div className="text-[9px] text-amber-300/80">
+                                      1st 429: {b.first_429_at.slice(11, 19)}Z
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-1 text-right text-emerald-300">{b?.ok ?? 0}</td>
+                                <td className="py-1 text-right text-amber-300">
+                                  {b?.rate_limited ?? 0}
+                                </td>
+                                <td className="py-1 text-right text-orange-300">
+                                  {b?.timeout ?? 0}
+                                </td>
+                                <td className="py-1 text-right text-rose-300">{b?.error ?? 0}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Active cooldowns */}
+                    {telemetryData?.activeCooldowns && telemetryData.activeCooldowns.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] uppercase tracking-wider text-white/45">
+                          Active Cooldowns
+                        </div>
+                        <div className="space-y-1">
+                          {telemetryData.activeCooldowns.slice(0, 8).map((c, idx) => (
+                            <div
+                              key={`${c.provider}-${c.model}-${idx}`}
+                              className="flex items-center justify-between text-[10px] text-amber-200/85 tabular-nums"
+                            >
+                              <span className="truncate pr-2">
+                                {c.provider}: {c.model}
+                              </span>
+                              <span className="shrink-0">
+                                {Math.max(1, Math.ceil(c.remainingMs / 1000))}s
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </>

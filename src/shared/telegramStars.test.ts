@@ -1105,7 +1105,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
       const key = decodeURIComponent(match[2]);
       seenKeyModelPairs.push(`${key}::${model}`);
 
-      if (model === 'gemini-3.5-flash-lite') {
+      if (model === 'gemini-4-hydrogen') {
         return new Response(
           JSON.stringify({
             error: { code: 503, message: 'This model is currently experiencing high demand', status: 'UNAVAILABLE' },
@@ -1114,7 +1114,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
         );
       }
 
-      if (model === 'gemini-flash-lite-latest') {
+      if (model === 'gemini-3.8-flash') {
         return new Response(
           JSON.stringify({
             candidates: [
@@ -1167,8 +1167,8 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
     };
     assert.equal(json.reply, 'Привет! Всё отлично, я рядом.');
     assert.equal(json.usedKey, 'key1');
-    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-3.5-flash-lite');
-    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-flash-lite-latest');
+    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-4-hydrogen');
+    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.8-flash');
     assert.equal(json.freeSeconds, 895);
     assert.equal(json.history.length, 0);
   } finally {
@@ -1281,8 +1281,8 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.equal(json.usedKey, 'key2');
     assert.equal(json.provider, 'gemini');
     assert.ok(json.reply.includes("I'm doing great"));
-    // Groq is attempted first (fastest); when Groq fails, Gemini reserve succeeds seamlessly
-    assert.deepEqual(callSequence, ['groq', 'groq', 'groq', 'groq', 'gemini']);
+    // Groq is attempted first (6 free models); when Groq fails, Gemini reserve succeeds seamlessly
+    assert.deepEqual(callSequence, ['groq', 'groq', 'groq', 'groq', 'groq', 'groq', 'gemini']);
     // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
     assert.ok(!geminiPayloadSerialized.includes('HIST_06'));

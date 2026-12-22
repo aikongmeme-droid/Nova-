@@ -65,6 +65,7 @@ import {
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_FALLBACK_TTS_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
+  DEFAULT_NOVA_VOICE_NAME,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
@@ -79,6 +80,7 @@ import {
   markAiAttemptCooldown,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
+  recordLastUsedAiModel,
   shouldSkipRemainingProviderAttempts,
 } from '../src/shared/aiFailover';
 import {
@@ -89,6 +91,11 @@ import {
   recordProviderSuccess,
   routeAttemptsByQuotaAndTask,
 } from '../src/shared/providerQuota';
+import {
+  classifyTelemetryOutcome,
+  recordProviderTelemetryAttempt,
+  recordTurnTelemetry,
+} from '../src/shared/providerTelemetry';
 import {
   callCloudflareAI,
   callCohereChat,
@@ -200,6 +207,7 @@ async function executeOrderedAttempts<T>(
         )
       : active;
   let lastError: unknown;
+  const turnStartedAt = Date.now();
   let currentProviderName: string | null = null;
   let sameProvider429Count = 0;
 
@@ -219,6 +227,15 @@ async function executeOrderedAttempts<T>(
           model: attempt.model,
           estimatedTokens: options?.estimatedTokens,
         });
+        if (options?.taskType !== 'tts') {
+          recordProviderTelemetryAttempt({
+            provider: attempt.provider,
+            model: attempt.model,
+            outcome: 'ok',
+          });
+          recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+          recordLastUsedAiModel(attempt.provider, attempt.model);
+        }
       }
       return result;
     } catch (err) {
@@ -236,6 +253,13 @@ async function executeOrderedAttempts<T>(
             estimatedTokens: options?.estimatedTokens,
           });
         }
+        if (options?.taskType !== 'tts') {
+          recordProviderTelemetryAttempt({
+            provider: attempt.provider,
+            model: attempt.model,
+            outcome: classifyTelemetryOutcome(err),
+          });
+        }
         markAiAttemptCooldown({
           provider: attempt.provider,
           model: attempt.model,
@@ -248,6 +272,9 @@ async function executeOrderedAttempts<T>(
         sameProvider429Count += 1;
       }
       if (!hasNext) {
+        if (options?.taskType !== 'tts') {
+          recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+        }
         throw err;
       }
       while (
@@ -1027,7 +1054,7 @@ export async function runNovaChatTurn(params: {
             {
               text: reply,
               speechMetadata: {
-                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
+                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with subtle breathing, calm steady pacing, and caring human warmth. Keep the exact same voice identity throughout.`,
               },
             },
           ],
@@ -1037,7 +1064,7 @@ export async function runNovaChatTurn(params: {
         responseModalities: ['AUDIO'],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: postTurnMoodProfile.preferredVoice },
+            prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME },
           },
         },
       };
@@ -1235,7 +1262,7 @@ export async function synthesizeMessageSpeech(params: {
         {
           text: cleanText,
           speechMetadata: {
-            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice.`,
+            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with calm steady pacing. Keep the exact same voice identity throughout.`,
           },
         },
       ],
@@ -1245,7 +1272,7 @@ export async function synthesizeMessageSpeech(params: {
     responseModalities: ['AUDIO'],
     speechConfig: {
       voiceConfig: {
-        prebuiltVoiceConfig: { voiceName: archetypeSpec.preferredVoice },
+        prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME },
       },
     },
   };

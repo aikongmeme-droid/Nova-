@@ -60,6 +60,7 @@ import {
   type CloudflareAiBinding,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
+  DEFAULT_NOVA_VOICE_NAME,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
@@ -71,12 +72,15 @@ import {
   fetchWithTimeout,
   filterActiveAiAttempts,
   formatFriendlyAiError,
+  getActiveAiCooldowns,
+  getLastUsedAiModel,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   isRetryableAiStatus,
   markAiAttemptCooldown,
   mintGeminiLiveEphemeralToken,
   parseAiJsonTurnPayload,
+  recordLastUsedAiModel,
   shouldSkipRemainingProviderAttempts,
 } from './aiFailover';
 import {
@@ -103,6 +107,14 @@ import {
   recordProviderSuccess,
   routeAttemptsByQuotaAndTask,
 } from './providerQuota';
+import {
+  classifyTelemetryOutcome,
+  flushTelemetryToKv,
+  getProviderTelemetrySnapshot,
+  loadTelemetryFromKv,
+  recordProviderTelemetryAttempt,
+  recordTurnTelemetry,
+} from './providerTelemetry';
 import {
   buildSendPhotoPayload,
   evaluateDailyPushEligibility,
@@ -186,6 +198,7 @@ export interface EdgeApiEnv {
   NOVA_PHOTO_FILE_ID?: string;
   NOVA_PHOTO_URL?: string;
   NOVA_MINI_APP_URL?: string;
+  TEST_MODE_430?: string;
   DAILY_INACTIVE_HOURS?: string | number;
   CRON_SECRET?: string;
   APP_URL?: string;
@@ -2149,7 +2162,7 @@ async function callGeminiTtsEdge(params: {
               ? {
                   text: params.text,
                   speechMetadata: {
-                    style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
+                    style: `${params.styleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with subtle breathing, calm steady pacing, and caring human warmth. Keep the exact same voice identity throughout.`,
                   },
                 }
               : {
@@ -2162,7 +2175,7 @@ async function callGeminiTtsEdge(params: {
         responseModalities: ['AUDIO'],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
+            prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME },
           },
         },
       },
@@ -2286,7 +2299,7 @@ async function callSingleGeminiChatEdge(params: {
             },
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
-          maxOutputTokens,
+          maxOutputTokens: params.hasImage ? maxOutputTokens : Math.max(maxOutputTokens, 360),
           ...(params.model.startsWith('gemini-3.5-')
             ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
             : params.model.startsWith('gemini-4-')
@@ -2620,8 +2633,16 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const maxCascadeTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
 
   let lastError: unknown;
+  const turnStartedAt = Date.now();
   let currentProviderName: string | null = null;
   let sameProvider429Count = 0;
+
+  const markEdgeTurnSuccess = (provider: string, model: string) => {
+    recordProviderTelemetryAttempt({ provider, model, outcome: 'ok' });
+    recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+    recordLastUsedAiModel(provider, model);
+    void flushTelemetryToKv(params.kv);
+  };
 
   for (let i = 0; i < effectiveAttempts.length; i++) {
     const attempt = effectiveAttempts[i];
@@ -2649,6 +2670,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
+        markEdgeTurnSuccess('gemini', attempt.model);
         return { output, usedProvider: 'gemini', usedKey: attempt.usedKey };
       }
 
@@ -2671,6 +2693,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             model: attempt.model,
             estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
           });
+          markEdgeTurnSuccess('groq', attempt.model);
           return {
             output: buildStructuredCascadeTurnOutput(
               res.text,
@@ -2708,6 +2731,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
+        markEdgeTurnSuccess('groq', attempt.model);
         return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
       }
 
@@ -2729,6 +2753,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
         });
+        markEdgeTurnSuccess('mistral', attempt.model);
         return {
           output: buildStructuredCascadeTurnOutput(
             res.text,
@@ -2754,6 +2779,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
         });
+        markEdgeTurnSuccess('cloudflare-ai', attempt.model);
         return {
           output: buildStructuredCascadeTurnOutput(
             res.text,
@@ -2783,6 +2809,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
         });
+        markEdgeTurnSuccess('openrouter', attempt.model);
         return {
           output: buildStructuredCascadeTurnOutput(
             res.text,
@@ -2807,6 +2834,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         model: attempt.model,
         estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
       });
+      markEdgeTurnSuccess('cohere', attempt.model);
       return {
         output: buildStructuredCascadeTurnOutput(
           res.text,
@@ -2828,6 +2856,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         status: errStatusNum,
         estimatedTokens: estimatedInputTokens,
       });
+      recordProviderTelemetryAttempt({
+        provider: attempt.provider,
+        model: attempt.model,
+        outcome: classifyTelemetryOutcome(err),
+      });
       markAiAttemptCooldown({
         provider: attempt.provider,
         model: attempt.model,
@@ -2846,6 +2879,8 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         sameProvider429Count += 1;
       }
       if (!hasNext) {
+        recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+        void flushTelemetryToKv(params.kv);
         throw err;
       }
       while (
@@ -2898,6 +2933,9 @@ export async function handleEdgeApiRequest(
     const cohereConfigured = Boolean(env.COHERE_API_KEY?.trim());
     const cloudflareAiConfigured = Boolean(env.AI && typeof env.AI.run === 'function');
     const telegramConfigured = Boolean(botToken);
+    const telemetry = kv.isCloudflareKv
+      ? await loadTelemetryFromKv(kv)
+      : getProviderTelemetrySnapshot();
     return edgeJsonResponse({
       ok: true,
       runtime: env.runtimeName || 'edge-worker',
@@ -2927,6 +2965,10 @@ export async function handleEdgeApiRequest(
       d1BindingName: env.DB ? 'DB' : env.NOVA_DB ? 'NOVA_DB' : 'none',
       kvBound: kv.isCloudflareKv,
       kvBindingName: kv.kvBindingName,
+      lastUsed: getLastUsedAiModel(),
+      activeCooldowns: getActiveAiCooldowns(),
+      telemetry,
+      testMode430: env.TEST_MODE_430 === 'true',
     });
   }
 
@@ -4246,13 +4288,12 @@ export async function handleEdgeApiRequest(
     let audioBase64 = '';
     if (env.GEMINI_API_KEY) {
       try {
-        const ttsArchSpec = getPersonalityArchetypeSpec(archetypeId);
         audioBase64 = await callGeminiTtsEdge({
           env,
           text,
           language,
           styleDirective: prosody.ttsStyleDirective,
-          voiceName: ttsArchSpec.preferredVoice,
+          voiceName: DEFAULT_NOVA_VOICE_NAME,
         });
       } catch {
         audioBase64 = '';
@@ -4724,7 +4765,7 @@ export async function handleEdgeApiRequest(
             text: ai.reply,
             language: langState.lockedLanguage || ai.detectedLanguage,
             styleDirective: voiceProsody.ttsStyleDirective,
-            voiceName: effectiveArchSpec.preferredVoice,
+            voiceName: DEFAULT_NOVA_VOICE_NAME,
           })) || undefined;
       }
 

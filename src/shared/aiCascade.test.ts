@@ -84,24 +84,27 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   assert.equal(hasAnyAiProviderConfigured({ COHERE_API_KEY: 'c' }), true);
 
   const chatAttempts = buildAiChatAttempts(fullEnv);
-  assert.equal(chatAttempts.length, 11); // 3 Gemini + 4 Groq + 1 Mistral + 1 CF AI + 1 OpenRouter + 1 Cohere
+  assert.equal(chatAttempts.length, 24); // 6 Groq + 7 Gemini + 4 Mistral + 1 OpenRouter + 3 Cohere + 3 CF AI
   for (const attempt of chatAttempts) {
-    assert.ok(
-      attempt.timeoutMs >= 2500 && attempt.timeoutMs <= 3500,
-      `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
+    assert.equal(
+      attempt.timeoutMs,
+      2500,
+      `Expected strict 2500ms timeout for ${attempt.provider}:${attempt.model}, got ${attempt.timeoutMs}`
     );
   }
   assert.equal(chatAttempts[0].provider, 'groq');
-  assert.equal(chatAttempts[4].provider, 'gemini');
-  assert.equal(chatAttempts[4].model, 'gemini-3.5-flash-lite');
-  assert.equal(chatAttempts[7].provider, 'mistral');
-  assert.equal(chatAttempts[7].model, 'mistral-small-latest');
-  assert.equal(chatAttempts[8].provider, 'openrouter');
-  assert.equal(chatAttempts[8].model, 'openrouter/free');
-  assert.equal(chatAttempts[9].provider, 'cohere');
-  assert.equal(chatAttempts[9].model, 'command-a-03-2025');
-  assert.equal(chatAttempts[10].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[10].model, '@cf/meta/llama-3.1-8b-instruct-fast');
+  assert.equal(chatAttempts[6].provider, 'gemini');
+  assert.equal(chatAttempts[6].model, 'gemini-4-hydrogen');
+  assert.equal(chatAttempts[9].provider, 'gemini');
+  assert.equal(chatAttempts[9].model, 'gemini-3.5-flash-lite');
+  assert.equal(chatAttempts[13].provider, 'mistral');
+  assert.equal(chatAttempts[13].model, 'mistral-small-latest');
+  assert.equal(chatAttempts[17].provider, 'openrouter');
+  assert.equal(chatAttempts[17].model, 'openrouter/free');
+  assert.equal(chatAttempts[18].provider, 'cohere');
+  assert.equal(chatAttempts[18].model, 'command-a-03-2025');
+  assert.equal(chatAttempts[21].provider, 'cloudflare-ai');
+  assert.equal(chatAttempts[21].model, '@cf/meta/llama-3.1-8b-instruct-fast');
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
@@ -181,13 +184,15 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
 
     assert.equal(res.provider, 'cohere');
     assert.equal(res.text, 'Привет! Всё получилось через Cohere.');
-    assert.deepEqual(called, [
+    const uniqueOrdered = called.filter((p, idx) => idx === 0 || called[idx - 1] !== p);
+    assert.deepEqual(uniqueOrdered, [
       'groq',
       'gemini',
       'mistral',
       'openrouter',
       'cohere',
     ]);
+    assert.ok(called.length >= 5);
     assert.equal(cfSeenMaxTokens, 0);
     assert.equal(cohereMessagesCount, 7);
   } finally {

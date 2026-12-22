@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FAST_END_OF_SPEECH_MS,
+  INSTANT_RESTART_DELAY_MS,
   SPEECH_CONFLICT_BACKOFF_MS,
   SpeechSyncController,
   classifySpeechRecognitionError,
@@ -642,7 +644,7 @@ test('SpeechSyncController enforces single-mic exclusivity and tolerates repeate
       recRef!.onend?.();
       const nextTimer = scheduledTimers.pop();
       assert.ok(nextTimer);
-      assert.equal(nextTimer.delay, 150);
+      assert.equal(nextTimer.delay, INSTANT_RESTART_DELAY_MS);
       nextTimer.fn();
     }
 
@@ -652,6 +654,85 @@ test('SpeechSyncController enforces single-mic exclusivity and tolerates repeate
   } finally {
     releaseMicStreamSingleton();
     if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    env.restore();
+  }
+});
+
+test('FAST_END_OF_SPEECH_MS auto-finalizes interim silence and deduplicates late matching isFinal', () => {
+  const env = setupMockSpeechEnvironment();
+  const win = globalThis.window as unknown as {
+    SpeechRecognition?: new () => unknown;
+    setTimeout: (fn: () => void, ms?: number) => number;
+    clearTimeout: (id: number) => void;
+  };
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; delay: number }>();
+  win.setTimeout = (fn: () => void, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay: ms });
+    return id;
+  };
+  win.clearTimeout = (id: number) => {
+    timers.delete(id);
+  };
+
+  let recRef: {
+    onresult: ((ev: {
+      resultIndex: number;
+      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+    }) => void) | null;
+    start: () => void;
+    stop: () => void;
+    abort: () => void;
+  } | null = null;
+
+  class MockInterimRec {
+    lang = 'en-US';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult = null;
+    onerror = null;
+    onend = null;
+    onstart = null;
+    constructor() {
+      recRef = this;
+    }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockInterimRec;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    const finals: string[] = [];
+    controller.startRecognition({
+      lang: 'en-US',
+      onFinalTranscript: (text) => finals.push(text),
+    });
+
+    // Emit interim speech without isFinal
+    recRef!.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: false, 0: { transcript: 'How are you today' } }],
+    });
+    assert.equal(finals.length, 0);
+
+    const fastEntry = Array.from(timers.values()).find((t) => t.delay === FAST_END_OF_SPEECH_MS);
+    assert.ok(fastEntry, `expected interim timer with delay ${FAST_END_OF_SPEECH_MS}ms`);
+    fastEntry!.fn();
+    assert.deepEqual(finals, ['How are you today']);
+
+    // Late matching isFinal must be deduplicated
+    recRef!.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: true, 0: { transcript: 'How are you today' } }],
+    });
+    assert.deepEqual(finals, ['How are you today']);
+
+    controller.stopRecognition();
+  } finally {
     env.restore();
   }
 });

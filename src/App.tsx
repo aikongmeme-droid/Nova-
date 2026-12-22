@@ -52,12 +52,17 @@ import {
 } from './utils/clientIdentity';
 import {
   type MicPermissionState,
+  NOVA_TENDER_VOICE_NAME,
+  NOVA_TENDER_VOICE_PITCH,
+  NOVA_TENDER_VOICE_RATE,
   SpeechSyncController,
   getSharedAudioContext,
   getSharedFallbackAudioElement,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
+  loadLockedVoiceProfile,
   queryMicPermissionState,
+  saveLockedVoiceProfile,
 } from './utils/speechSync';
 import {
   hasActiveMicStream,
@@ -93,6 +98,15 @@ import {
   mapVoiceStateToUiStatus,
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
+import {
+  type TestMode430State,
+  createDisabledTestMode430State,
+  createTestMode430State,
+  isTestMode430Active,
+  loadTestMode430State,
+  saveTestMode430State,
+  tickTestMode430Seconds,
+} from './utils/testMode430';
 
 const ACTIVE_CALL_SYNC_INTERVAL_MS = 18_000;
 const BUFFER_SYNC_INTERVAL_MS = 240_000;
@@ -186,6 +200,7 @@ export default function App() {
   const [adaptedStyle, setAdaptedStyle] = useState<string>('Natural Blend');
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [subtitleText, setSubtitleText] = useState<string>('');
+  const [subtitleProgress, setSubtitleProgress] = useState<number>(0);
   const [userSubtitleText, setUserSubtitleText] = useState<string>('');
   const [subtitleNeedsTapToHear, setSubtitleNeedsTapToHear] = useState<boolean>(false);
   const [canReplaySubtitle, setCanReplaySubtitle] = useState<boolean>(false);
@@ -198,6 +213,10 @@ export default function App() {
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
+  const [testMode430, setTestMode430] = useState<TestMode430State | null>(() =>
+    loadTestMode430State()
+  );
+  const testMode430Ref = useRef<TestMode430State | null>(testMode430);
 
   // Web Speech API controller, single fallback MediaRecorder, & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
@@ -207,7 +226,12 @@ export default function App() {
   const voiceModeRef = useRef<'speech_recognition' | 'manual_fallback'>('speech_recognition');
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
   const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const webViewTtsNeedsServerRef = useRef<boolean>(false);
+  const webViewTtsNeedsServerRef = useRef<boolean>(
+    loadLockedVoiceProfile()?.engine === 'server'
+  );
+  const lockedVoiceEngineRef = useRef<'server' | 'device' | null>(
+    loadLockedVoiceProfile()?.engine ?? null
+  );
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
   const lastAiReplyRef = useRef<{
@@ -240,6 +264,32 @@ export default function App() {
   useEffect(() => {
     balanceRef.current = balance;
   }, [balance]);
+
+  useEffect(() => {
+    testMode430Ref.current = testMode430;
+  }, [testMode430]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/health', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { testMode430?: boolean } | null) => {
+        if (cancelled || !data?.testMode430) return;
+        setTestMode430((prev) => {
+          if (prev && (prev.userDisabled || isTestMode430Active(prev))) {
+            return prev;
+          }
+          const created = createTestMode430State();
+          saveTestMode430State(created);
+          testMode430Ref.current = created;
+          return created;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     currentEmotionRef.current = emotionId;
@@ -367,6 +417,13 @@ export default function App() {
         !stateHydratedRef.current ||
         (!id.sessionToken && !id.tgInitData && !id.telegramUserId)
       ) {
+        return;
+      }
+
+      if (isTestMode430Active(testMode430Ref.current)) {
+        // Test Mode 430m is strictly local-only: never deduct or overwrite real DB/Stars balance
+        callElapsedSecondsRef.current = 0;
+        hasUnsyncedStateRef.current = false;
         return;
       }
 
@@ -605,8 +662,11 @@ export default function App() {
 
   const dispatchVoiceEvent = useCallback(
     (event: VoiceLoopEvent) => {
+      const effectiveRemaining = isTestMode430Active(testMode430Ref.current)
+        ? testMode430Ref.current?.remainingSeconds ?? 0
+        : balanceRef.current.totalSecondsRemaining;
       const nextState = transitionVoiceLoopState(voiceStateRef.current, event, {
-        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
+        totalSecondsRemaining: effectiveRemaining,
         stopRequested: !isActiveRef.current && event.type !== 'START_SESSION' && event.type !== 'REQUEST_PERMISSION',
         fallbackActive: voiceModeRef.current === 'manual_fallback',
       });
@@ -1037,6 +1097,16 @@ export default function App() {
     if (!isMicBillingActive) return;
 
     const tick = window.setInterval(() => {
+      if (isTestMode430Active(testMode430Ref.current)) {
+        setTestMode430((prev) => {
+          if (!prev || !isTestMode430Active(prev)) return prev;
+          const next = tickTestMode430Seconds(prev, 1);
+          saveTestMode430State(next);
+          testMode430Ref.current = next;
+          return next;
+        });
+        return;
+      }
       if (inFlightTurnCountRef.current > 0) {
         heldTurnSecondsRef.current += 1;
       } else {
@@ -1070,14 +1140,19 @@ export default function App() {
     return () => window.clearInterval(tick);
   }, [isMicBillingActive]);
 
+  const testMode430Active = isTestMode430Active(testMode430);
+  const displayedTotalSeconds = testMode430Active
+    ? testMode430?.remainingSeconds ?? 0
+    : balance.totalSecondsRemaining;
+
   useEffect(() => {
-    if (!balanceLoaded || balance.totalSecondsRemaining > 0) return;
+    if (!balanceLoaded || displayedTotalSeconds > 0) return;
     if (!isActiveRef.current) return;
 
     stopAllAudioPipeline();
     setAutoCheckoutPackageId(null);
     setStarsModalOpen(true);
-  }, [balanceLoaded, balance.totalSecondsRemaining, stopAllAudioPipeline]);
+  }, [balanceLoaded, displayedTotalSeconds, stopAllAudioPipeline]);
 
   // Automatically disconnect microphone if user remains silent for more than 30 seconds while listening
   useEffect(() => {
@@ -1162,7 +1237,8 @@ export default function App() {
     async (
       audioBase64: string,
       mimeType?: string | null,
-      shouldContinue?: () => boolean
+      shouldContinue?: () => boolean,
+      onProgress?: (progress: number) => void
     ): Promise<boolean> => {
       if (!audioBase64 || (shouldContinue && !shouldContinue())) {
         return false;
@@ -1177,12 +1253,14 @@ export default function App() {
           try {
             sharedEl.muted = false;
             sharedEl.volume = 1;
+            sharedEl.preload = 'auto';
             sharedEl.src = dataUrl;
             await new Promise<void>((resolve, reject) => {
               let settled = false;
               const safetyTimer = window.setTimeout(() => {
                 if (!settled) {
                   settled = true;
+                  onProgress?.(1);
                   resolve();
                 }
               }, 22000);
@@ -1190,8 +1268,17 @@ export default function App() {
                 if (settled) return;
                 settled = true;
                 window.clearTimeout(safetyTimer);
+                sharedEl.ontimeupdate = null;
                 if (err) reject(err);
-                else resolve();
+                else {
+                  onProgress?.(1);
+                  resolve();
+                }
+              };
+              sharedEl.ontimeupdate = () => {
+                if (!settled && sharedEl.duration > 0 && Number.isFinite(sharedEl.duration)) {
+                  onProgress?.(Math.min(1, Math.max(0, sharedEl.currentTime / sharedEl.duration)));
+                }
               };
               sharedEl.onended = () => done();
               sharedEl.onerror = () => done(new Error('Audio element playback failed'));
@@ -1202,6 +1289,7 @@ export default function App() {
             });
             return true;
           } catch {
+            sharedEl.ontimeupdate = null;
             // Fall through to AudioContext buffer decoding below (WebView fallback)
           }
         }
@@ -1225,12 +1313,22 @@ export default function App() {
         }
         await new Promise<void>((resolve) => {
           let settled = false;
+          const totalMs = Math.max(400, Math.ceil(audioBuffer.duration * 1000));
+          const startedAt = Date.now();
+          const progressTimer = onProgress
+            ? window.setInterval(() => {
+                if (settled) return;
+                onProgress(Math.min(0.98, (Date.now() - startedAt) / totalMs));
+              }, 120)
+            : null;
           const safetyTimer = window.setTimeout(() => {
             if (!settled) {
               settled = true;
+              if (progressTimer !== null) window.clearInterval(progressTimer);
+              onProgress?.(1);
               resolve();
             }
-          }, Math.min(25000, Math.ceil(audioBuffer.duration * 1000) + 1500));
+          }, Math.min(25000, totalMs + 1500));
           const source = ctx.createBufferSource();
           source.buffer = audioBuffer;
           source.connect(ctx.destination);
@@ -1239,6 +1337,8 @@ export default function App() {
             if (!settled) {
               settled = true;
               window.clearTimeout(safetyTimer);
+              if (progressTimer !== null) window.clearInterval(progressTimer);
+              onProgress?.(1);
               resolve();
             }
           };
@@ -1260,7 +1360,8 @@ export default function App() {
       text: string,
       language: string,
       emotion?: string | null,
-      shouldContinue?: () => boolean
+      shouldContinue?: () => boolean,
+      onProgress?: (progress: number) => void
     ): Promise<boolean> => {
       const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
       if (!sessionToken && !tgInitData && !telegramUserId) {
@@ -1273,7 +1374,7 @@ export default function App() {
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          signal: AbortSignal.timeout(4500),
+          signal: AbortSignal.timeout(4200),
           body: JSON.stringify({
             userId,
             telegram_user_id: telegramUserId,
@@ -1281,6 +1382,7 @@ export default function App() {
             text,
             language,
             emotion: emotion || undefined,
+            voiceName: NOVA_TENDER_VOICE_NAME,
           }),
         });
         if (!res.ok) return false;
@@ -1291,7 +1393,7 @@ export default function App() {
         if (!data?.audioBase64 || (shouldContinue && !shouldContinue())) {
           return false;
         }
-        return await playServerAudioBase64(data.audioBase64, data.mimeType, shouldContinue);
+        return await playServerAudioBase64(data.audioBase64, data.mimeType, shouldContinue, onProgress);
       } catch {
         return false;
       }
@@ -1344,13 +1446,18 @@ export default function App() {
           historyCount: historyRef.current.length,
         });
       const hintLanguage = requestLockedLang || fallbackSpeakLang;
-      // Fast path: request inline server TTS only when device speechSynthesis is missing
-      // or previously failed the 800ms onstart watchdog in WebView.
+      // Fast path: request inline server TTS on the SAME /api/chat round-trip whenever
+      // server voice is locked/needed so Nova starts speaking immediately without a 2nd HTTP wait.
+      const test430Active = isTestMode430Active(testMode430Ref.current);
       const shouldGenerateServerVoice =
         Boolean(payload.fromVoiceSession) &&
-        balanceRef.current.totalSecondsRemaining > 0 &&
-        (!isSpeechSynthesisSupported() || webViewTtsNeedsServerRef.current);
-      const trackVoiceBilling = Boolean(payload.fromVoiceSession);
+        (test430Active
+          ? (testMode430Ref.current?.remainingSeconds ?? 0) > 0
+          : balanceRef.current.totalSecondsRemaining > 0) &&
+        (!isSpeechSynthesisSupported() ||
+          webViewTtsNeedsServerRef.current ||
+          lockedVoiceEngineRef.current === 'server');
+      const trackVoiceBilling = Boolean(payload.fromVoiceSession) && !test430Active;
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
       if (trackVoiceBilling) {
@@ -1680,13 +1787,14 @@ export default function App() {
         lastAiReplyRef.current = {
           text: data.reply,
           lang: replyLang,
-          rate: turnProsody.speakingRate,
-          pitch: turnProsody.pitchShift,
+          rate: NOVA_TENDER_VOICE_RATE,
+          pitch: NOVA_TENDER_VOICE_PITCH,
           emotionId: resolvedPrimaryId,
         };
         setSubtitleNeedsTapToHear(false);
         setSubtitleTtsError(null);
         setCanReplaySubtitle(true);
+        setSubtitleProgress(0);
         setSubtitleText(data.reply);
       }
 
@@ -1705,35 +1813,77 @@ export default function App() {
         const playbackPromise = (async () => {
           const canKeepPlaying = () =>
             isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq;
+          const handleSubtitleAndEmotionProgress = (progress: number) => {
+            onPlaybackProgress(progress);
+            if (voiceSessionSeqRef.current === turnSessionSeq) {
+              setSubtitleProgress(progress);
+            }
+          };
+          const lockVoiceEngine = (engine: 'server' | 'device') => {
+            lockedVoiceEngineRef.current = engine;
+            if (engine === 'server') {
+              webViewTtsNeedsServerRef.current = true;
+            }
+            const prev = loadLockedVoiceProfile();
+            saveLockedVoiceProfile({
+              engine,
+              serverVoiceId: NOVA_TENDER_VOICE_NAME,
+              deviceVoiceURI: speechSyncRef.current.getLockedVoiceURI() ?? prev?.deviceVoiceURI ?? null,
+              deviceVoiceName: prev?.deviceVoiceName ?? null,
+              lang: replyLang,
+              rate: NOVA_TENDER_VOICE_RATE,
+              pitch: NOVA_TENDER_VOICE_PITCH,
+              lockedAt: prev?.lockedAt ?? Date.now(),
+            });
+          };
 
-          // 1) If /api/chat returned inline audio (WebView fallback already active), play via unlocked shared <audio> / AudioContext
+          // Unified single voice path: prefer one consistent server Aoede tender voice when available/locked
           if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
             const playedDirect = await playServerAudioBase64(
               data.audioBase64,
               typeof data.audioMimeType === 'string' ? data.audioMimeType : 'audio/wav',
-              canKeepPlaying
+              canKeepPlaying,
+              handleSubtitleAndEmotionProgress
             );
             if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq) {
+              lockVoiceEngine('server');
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
               return;
             }
           }
 
-          // 2) Device Web Speech synthesis with fast 800ms onstart watchdog
+          if (lockedVoiceEngineRef.current !== 'device' && canKeepPlaying()) {
+            const playedServer = await tryPlayServerTtsFallback(
+              data.reply,
+              replyLang,
+              resolvedPrimaryId,
+              canKeepPlaying,
+              handleSubtitleAndEmotionProgress
+            );
+            if (playedServer && voiceSessionSeqRef.current === turnSessionSeq) {
+              lockVoiceEngine('server');
+              setSubtitleNeedsTapToHear(false);
+              setSubtitleTtsError(null);
+              return;
+            }
+          }
+
+          // Consistent device voice fallback with locked voiceURI + constant soft tender pitch/rate
           const speakResult = isSpeechSynthesisSupported()
             ? await speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
-                rate: turnProsody.speakingRate,
-                pitch: turnProsody.pitchShift,
+                rate: NOVA_TENDER_VOICE_RATE,
+                pitch: NOVA_TENDER_VOICE_PITCH,
                 maxDurationMs: 25000,
                 startTimeoutMs: 800,
                 onStart: () => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
+                    lockVoiceEngine('device');
                     setSubtitleTtsError(null);
                   }
                 },
                 onStartTimeout: (errMsg) => {
-                  webViewTtsNeedsServerRef.current = true;
+                  lockVoiceEngine('server');
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleTtsError(errMsg);
                   }
@@ -1743,7 +1893,7 @@ export default function App() {
                     setSubtitleTtsError(errMsg);
                   }
                 },
-                onProgress: (progress) => onPlaybackProgress(progress),
+                onProgress: handleSubtitleAndEmotionProgress,
               })
             : {
                 completed: false,
@@ -1752,21 +1902,22 @@ export default function App() {
                 errorMessage: 'No device voice installed',
               };
 
-          // 3) Instant /api/tts rescue via pre-unlocked shared <audio> if Web Speech failed/timed out
           if (
             !speakResult.completed &&
             speakResult.reason !== 'cancelled' &&
             !data.audioBase64 &&
+            lockedVoiceEngineRef.current === 'device' &&
             canKeepPlaying()
           ) {
-            webViewTtsNeedsServerRef.current = true;
             const playedFallback = await tryPlayServerTtsFallback(
               data.reply,
               replyLang,
               resolvedPrimaryId,
-              canKeepPlaying
+              canKeepPlaying,
+              handleSubtitleAndEmotionProgress
             );
             if (playedFallback && voiceSessionSeqRef.current === turnSessionSeq) {
+              lockVoiceEngine('server');
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
               return;
@@ -1829,6 +1980,9 @@ export default function App() {
   );
 
   const startServerBillingSession = useCallback(async (mySeq: number) => {
+    if (isTestMode430Active(testMode430Ref.current)) {
+      return;
+    }
     if (
       !identityRef.current.sessionToken &&
       !identityRef.current.tgInitData &&
@@ -1888,7 +2042,10 @@ export default function App() {
 
   const startVoiceConversation = useCallback(async () => {
     dismissMicToast();
-    if (!canActivateMicrophone(balanceRef.current)) {
+    const canStartInTest =
+      isTestMode430Active(testMode430Ref.current) &&
+      (testMode430Ref.current?.remainingSeconds ?? 0) > 0;
+    if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2080,7 +2237,9 @@ export default function App() {
             if (
               isActiveRef.current &&
               voiceSessionSeqRef.current === mySeq &&
-              balanceRef.current.totalSecondsRemaining > 0 &&
+              (isTestMode430Active(testMode430Ref.current)
+                ? (testMode430Ref.current?.remainingSeconds ?? 0) > 0
+                : balanceRef.current.totalSecondsRemaining > 0) &&
               statusRef.current !== 'muted' &&
               statusRef.current !== 'paused' &&
               statusRef.current !== 'microphone_busy'
@@ -2369,9 +2528,12 @@ export default function App() {
 
   const handleToggleMic = useCallback(() => {
     if (!balanceLoaded || !stateHydratedRef.current) return;
+    const canStartInTest =
+      isTestMode430Active(testMode430Ref.current) &&
+      (testMode430Ref.current?.remainingSeconds ?? 0) > 0;
     if (isMicActive || isActiveRef.current) {
       stopAllAudioPipeline();
-    } else if (!canActivateMicrophone(balanceRef.current)) {
+    } else if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2417,6 +2579,7 @@ export default function App() {
 
     setSubtitleNeedsTapToHear(false);
     setSubtitleTtsError(null);
+    setSubtitleProgress(0);
     speechSyncRef.current.unlockAudioOnTap();
     stopFallbackAudio();
 
@@ -2427,28 +2590,40 @@ export default function App() {
       syncStatus('speaking');
     }
 
-    const res = isSpeechSynthesisSupported()
-      ? await speechSyncRef.current.speakWithSynthesis(replyText, replayLang, {
-          rate,
-          pitch,
-          maxDurationMs: 25000,
-          startTimeoutMs: 800,
-        })
-      : {
-          completed: false,
-          didStart: false,
-          reason: 'unsupported' as const,
-          errorMessage: 'No device voice installed',
-        };
+    const onReplayProgress = (progress: number) => {
+      if (voiceSessionSeqRef.current === mySeq) {
+        setSubtitleProgress(progress);
+      }
+    };
 
-    if (!res.completed && res.reason !== 'cancelled') {
-      const playedFallback = await tryPlayServerTtsFallback(
+    let played = false;
+    if (lockedVoiceEngineRef.current !== 'device') {
+      played = await tryPlayServerTtsFallback(
         replyText,
         replayLang,
         replayEmotionId,
-        () => voiceSessionSeqRef.current === mySeq
+        () => voiceSessionSeqRef.current === mySeq,
+        onReplayProgress
       );
-      if (!playedFallback) {
+    }
+
+    if (!played) {
+      const res = isSpeechSynthesisSupported()
+        ? await speechSyncRef.current.speakWithSynthesis(replyText, replayLang, {
+            rate,
+            pitch,
+            maxDurationMs: 25000,
+            startTimeoutMs: 800,
+            onProgress: onReplayProgress,
+          })
+        : {
+            completed: false,
+            didStart: false,
+            reason: 'unsupported' as const,
+            errorMessage: 'No device voice installed',
+          };
+
+      if (!res.completed && res.reason !== 'cancelled') {
         setSubtitleNeedsTapToHear(true);
         setSubtitleTtsError(res.errorMessage || 'TTS unavailable');
       }
@@ -2488,7 +2663,9 @@ export default function App() {
   ]);
 
   const mode: NovaMode = resolveNovaMode(balance);
-  const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
+  const timeExhausted =
+    balanceLoaded &&
+    (testMode430Active ? displayedTotalSeconds <= 0 : mode === 'TEXT_ONLY');
 
   const handleClearDeviceHistory = useCallback(() => {
     historyRef.current = [];
@@ -2559,13 +2736,14 @@ export default function App() {
 
       {/* Top-left large bright green timer + top-right Buy Minutes button */}
       <TopTimerBar
-        totalSecondsRemaining={balance.totalSecondsRemaining}
+        totalSecondsRemaining={displayedTotalSeconds}
         freeSecondsRemaining={balance.freeSecondsRemaining}
         paidSecondsRemaining={balance.paidSecondsRemaining}
         dailyFreeMinutes={balance.dailyFreeMinutes}
         nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
+        testMode430Active={testMode430Active}
         onDailyResetReached={() => void refreshHistoryFromServer()}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
@@ -2602,6 +2780,7 @@ export default function App() {
           voiceInitPhase={voiceInitPhase}
           audioLevel={audioLevel}
           subtitleText={subtitleText}
+          subtitleProgress={subtitleProgress}
           userSubtitleText={userSubtitleText}
           showSubtitles={subtitlesEnabled}
           needsTapToHear={subtitleNeedsTapToHear}
@@ -2664,6 +2843,22 @@ export default function App() {
         freeSecondsRemaining={balance.freeSecondsRemaining}
         paidSecondsRemaining={balance.paidSecondsRemaining}
         purchaseHistory={purchaseHistory}
+        testMode430Enabled={testMode430Active}
+        testMode430RemainingSeconds={testMode430?.remainingSeconds ?? 0}
+        onToggleTestMode430={(enabled) => {
+          const next = enabled
+            ? createTestMode430State()
+            : createDisabledTestMode430State();
+          saveTestMode430State(next);
+          testMode430Ref.current = next;
+          setTestMode430(next);
+        }}
+        onResetTestMode430={() => {
+          const next = createTestMode430State();
+          saveTestMode430State(next);
+          testMode430Ref.current = next;
+          setTestMode430(next);
+        }}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);

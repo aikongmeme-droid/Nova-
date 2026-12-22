@@ -1,27 +1,57 @@
 import { clearProviderQuotaForTests } from './providerQuota';
 
 export const GEMINI_CHAT_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
-  'gemini-flash-lite-latest',
   'gemini-3.1-flash-lite',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
-export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
+export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[3];
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.1-flash-tts-preview';
 export const GEMINI_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
+
+// Single locked tender 18-year-old female voice identity (never alternates per reply)
+export const DEFAULT_NOVA_VOICE_NAME = 'Aoede' as const;
+export const NOVA_LOCKED_VOICE_RATE = 0.94;
+export const NOVA_LOCKED_VOICE_PITCH = 1.07;
+
 export const GROQ_CHAT_MODELS = [
   'llama-3.1-8b-instant',
   'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
   'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
   'qwen/qwen3-32b',
 ] as const;
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
+export const MISTRAL_CHAT_MODELS = [
+  'mistral-small-latest',
+  'open-mistral-nemo',
+  'ministral-8b-latest',
+  'ministral-3b-latest',
+] as const;
+export const OPENROUTER_CHAT_MODELS = ['openrouter/free'] as const;
+export const COHERE_CHAT_MODELS = [
+  'command-a-03-2025',
+  'command-r-08-2024',
+  'command-r7b-12-2024',
+] as const;
+export const CLOUDFLARE_AI_CHAT_MODELS = [
+  '@cf/meta/llama-3.1-8b-instruct-fast',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  '@cf/qwen/qwen2.5-7b-instruct',
+] as const;
+
 export const GROQ_FAST_TIMEOUT_MS = 2500;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 3000;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 2500;
 export const FALLBACK_GEMINI_TIMEOUT_MS = 2500;
 export const PRIMARY_TTS_TIMEOUT_MS = 5500;
 export const FALLBACK_TTS_TIMEOUT_MS = 5500;
@@ -29,15 +59,16 @@ export const HISTORY_CONTEXT_LIMIT = 6;
 export const AI_MAX_OUTPUT_TOKENS = 160;
 export const CLOUDFLARE_AI_MAX_TOKENS = 180;
 export const FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
-export const DEFAULT_MISTRAL_CHAT_MODEL = 'mistral-small-latest';
+export const DEFAULT_MISTRAL_CHAT_MODEL = MISTRAL_CHAT_MODELS[0];
 export const DEFAULT_MISTRAL_VISION_MODEL = 'pixtral-12b-latest';
 export const DEFAULT_GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
-export const DEFAULT_CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
-export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
-export const DEFAULT_COHERE_MODEL = 'command-a-03-2025';
-export const CASCADE_PROVIDER_TIMEOUT_MS = 3000;
+export const DEFAULT_CLOUDFLARE_AI_MODEL = CLOUDFLARE_AI_CHAT_MODELS[0];
+export const DEFAULT_OPENROUTER_MODEL = OPENROUTER_CHAT_MODELS[0];
+export const DEFAULT_COHERE_MODEL = COHERE_CHAT_MODELS[0];
+export const CASCADE_PROVIDER_TIMEOUT_MS = 2500;
 export const CASCADE_VISION_TIMEOUT_MS = 8500;
 export const PROVIDER_COOLDOWN_MS = 60_000;
+export const MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 60_000;
 
 export interface CloudflareAiBinding {
   run: (
@@ -176,6 +207,7 @@ export function hasAnyAiProviderConfigured(env: AiFailoverEnvConfig): boolean {
  */
 export function isRetryableAiStatus(status: number): boolean {
   return (
+    status === 400 ||
     status === 404 ||
     status === 408 ||
     status === 429 ||
@@ -207,7 +239,7 @@ export function isRetryableAiFailure(errOrStatus: unknown): boolean {
   if (!msg) return false;
 
   return (
-    /\b(404|408|429|500|502|503|504)\b/.test(msg) ||
+    /\b(400|404|408|429|500|502|503|504)\b/.test(msg) ||
     msg.includes('model_not_found') ||
     msg.includes('ai_timeout') ||
     msg.includes('timeout') ||
@@ -307,6 +339,126 @@ export function shouldSkipRemainingProviderAttempts(params: {
 }
 
 const providerCooldownUntil = new Map<string, number>();
+const providerCooldownMeta = new Map<string, { provider: string; model: string; untilMs: number }>();
+let lastUsedAiTelemetry: { provider: string; model: string; at: number } | null = null;
+
+// Dynamic free-model discovery caches (refreshed lazily when opted in; 10 min TTL)
+const DYNAMIC_MODELS_CACHE_TTL_MS = 10 * 60_000;
+let cachedGroqDynamicModels: { models: string[]; fetchedAt: number } | null = null;
+let cachedOpenRouterFreeModels: { models: string[]; fetchedAt: number } | null = null;
+
+export function getCachedDynamicGroqModels(nowMs = Date.now()): string[] {
+  if (!cachedGroqDynamicModels || nowMs - cachedGroqDynamicModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
+    return [];
+  }
+  return cachedGroqDynamicModels.models;
+}
+
+export function getCachedDynamicOpenRouterModels(nowMs = Date.now()): string[] {
+  if (!cachedOpenRouterFreeModels || nowMs - cachedOpenRouterFreeModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
+    return [];
+  }
+  return cachedOpenRouterFreeModels.models;
+}
+
+export async function discoverGroqFreeModels(apiKey?: string, timeoutMs = 2000): Promise<string[]> {
+  const cleanKey = cleanEnvValue(apiKey);
+  if (!cleanKey) return [];
+  const cached = getCachedDynamicGroqModels();
+  if (cached.length > 0) return cached;
+  try {
+    const res = await fetchWithTimeout(
+      'https://api.groq.com/openai/v1/models',
+      { method: 'GET', headers: { Authorization: `Bearer ${cleanKey}` } },
+      timeoutMs
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { data?: Array<{ id?: string; active?: boolean }> };
+    const excludeRe = /(whisper|guard|tts|audio|playai|orpheus|embed|vision-only)/i;
+    const discovered = (Array.isArray(data?.data) ? data.data : [])
+      .filter((m) => m?.id && m.active !== false && !excludeRe.test(m.id))
+      .map((m) => String(m.id).trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    if (discovered.length > 0) {
+      cachedGroqDynamicModels = { models: discovered, fetchedAt: Date.now() };
+    }
+    return discovered;
+  } catch {
+    return [];
+  }
+}
+
+export async function discoverOpenRouterFreeModels(apiKey?: string, timeoutMs = 2500): Promise<string[]> {
+  const cached = getCachedDynamicOpenRouterModels();
+  if (cached.length > 0) return cached;
+  try {
+    const cleanKey = cleanEnvValue(apiKey);
+    const res = await fetchWithTimeout(
+      'https://openrouter.ai/api/v1/models',
+      {
+        method: 'GET',
+        headers: cleanKey ? { Authorization: `Bearer ${cleanKey}` } : {},
+      },
+      timeoutMs
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        pricing?: { prompt?: string | number; completion?: string | number };
+      }>;
+    };
+    const freeIds = (Array.isArray(data?.data) ? data.data : [])
+      .filter((m) => {
+        const id = typeof m?.id === 'string' ? m.id.trim() : '';
+        if (!id) return false;
+        const promptZero = Number(m?.pricing?.prompt ?? 1) === 0;
+        const completionZero = Number(m?.pricing?.completion ?? 1) === 0;
+        return id.endsWith(':free') || (promptZero && completionZero);
+      })
+      .map((m) => String(m.id).trim())
+      .filter((id) => id !== 'openrouter/free')
+      .slice(0, 10);
+    if (freeIds.length > 0) {
+      cachedOpenRouterFreeModels = { models: freeIds, fetchedAt: Date.now() };
+    }
+    return freeIds;
+  } catch {
+    return [];
+  }
+}
+
+export function recordLastUsedAiModel(provider: string, model: string, nowMs = Date.now()): void {
+  const cleanProvider = String(provider || '').trim();
+  const cleanModel = String(model || '').trim();
+  if (!cleanProvider || !cleanModel) return;
+  lastUsedAiTelemetry = { provider: cleanProvider, model: cleanModel, at: nowMs };
+}
+
+export function getLastUsedAiModel(): { provider: string; model: string; at: number } | null {
+  return lastUsedAiTelemetry ? { ...lastUsedAiTelemetry } : null;
+}
+
+export function getActiveAiCooldowns(
+  nowMs = Date.now()
+): Array<{ provider: string; model: string; remainingMs: number; untilMs: number }> {
+  const active: Array<{ provider: string; model: string; remainingMs: number; untilMs: number }> = [];
+  for (const [key, meta] of providerCooldownMeta.entries()) {
+    if (meta.untilMs <= nowMs) {
+      providerCooldownMeta.delete(key);
+      providerCooldownUntil.delete(key);
+      continue;
+    }
+    active.push({
+      provider: meta.provider,
+      model: meta.model,
+      remainingMs: meta.untilMs - nowMs,
+      untilMs: meta.untilMs,
+    });
+  }
+  return active.sort((a, b) => b.remainingMs - a.remainingMs);
+}
 
 function hashKeyFingerprint(apiKey?: string): string {
   const clean = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -334,6 +486,10 @@ function buildCooldownEntries(params: {
 
 export function clearAiCooldownsForTests(): void {
   providerCooldownUntil.clear();
+  providerCooldownMeta.clear();
+  lastUsedAiTelemetry = null;
+  cachedGroqDynamicModels = null;
+  cachedOpenRouterFreeModels = null;
   clearProviderQuotaForTests();
 }
 
@@ -373,24 +529,32 @@ export function markAiAttemptCooldown(params: {
     msg.includes('tokens per day') ||
     msg.includes('requests per day');
 
+  const isModelUnavailable =
+    status === 404 ||
+    (status === 400 &&
+      /(model|not found|deprecated|no longer available|not supported|unknown|invalid model)/i.test(msg));
+
   const isCoolable =
     isAuthOrBillingHardStop ||
-    status === 404 ||
+    isModelUnavailable ||
     status === 429 ||
     isRetryableAiFailure(params.error) ||
     msg.includes('empty');
 
   if (!isCoolable) return;
 
-  const defaultTtlMs = status === 404 ? 5 * 60_000 : PROVIDER_COOLDOWN_MS;
+  const defaultTtlMs = isModelUnavailable ? MODEL_UNAVAILABLE_COOLDOWN_MS : PROVIDER_COOLDOWN_MS;
   const ttlMs = Math.max(1000, params.cooldownMs ?? defaultTtlMs);
 
   const { modelKey, providerKey } = buildCooldownEntries(params);
   const until = nowMs + ttlMs;
+  const cleanModel = (params.model || '').trim() || '*';
   if (isAuthOrBillingHardStop) {
     providerCooldownUntil.set(providerKey, until);
+    providerCooldownMeta.set(providerKey, { provider: params.provider, model: '*', untilMs: until });
   }
   providerCooldownUntil.set(modelKey, until);
+  providerCooldownMeta.set(modelKey, { provider: params.provider, model: cleanModel, untilMs: until });
 }
 
 export function getAttemptCooldownRemainingMs(
@@ -433,14 +597,12 @@ export function filterActiveAiAttempts<
 
 /**
  * Builds the strict sequential failover chain ordered for ultra-low real-time voice latency:
- * 1. Groq cascade FIRST using `GROQ_API_KEY` (target < 0.8s):
- *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `qwen/qwen3-32b`
- * 2. Gemini cascade SECOND using `GEMINI_API_KEY`:
- *    `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest` -> `gemini-3.1-flash-lite`
- * 3. Mistral (`mistral-small-latest`)
- * 4. OpenRouter (`openrouter/free`)
- * 5. Cohere (`command-a-03-2025`)
- * 6. Cloudflare Workers AI binding (`env.AI`)
+ * 1. Groq cascade FIRST (`GROQ_API_KEY`) — all configured + cached dynamic free text models
+ * 2. Gemini cascade SECOND (`GEMINI_API_KEY`) — full model list (auto-skip unavailable on 404/400)
+ * 3. Mistral (`MISTRAL_API_KEY`) — all configured free-tier chat models
+ * 4. OpenRouter (`OPENROUTER_API_KEY`) — `openrouter/free` + cached active `:free` models
+ * 5. Cohere (`COHERE_API_KEY`) — all configured free/trial chat models
+ * 6. Cloudflare Workers AI binding (`env.AI`) — lightweight edge text models
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -460,6 +622,7 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     const groqModels = [
       ...(explicitGroqModel ? [explicitGroqModel] : []),
       ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels(),
     ];
     const groqLabels: Array<GroqAttemptTarget['label']> = [
       'groq_primary',
@@ -517,55 +680,96 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     }
   }
 
-  // Step 3: Mistral free API (`mistral-small-latest`)
+  // Step 3: Mistral free-tier chat models
   const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
   if (mistralKey) {
-    attempts.push({
-      provider: 'mistral',
-      usedKey: attempts.length > 0 ? 'key2' : 'key1',
-      label: 'mistral_primary',
-      apiKey: mistralKey,
-      model: cleanEnvValue(env.MISTRAL_MODEL) || DEFAULT_MISTRAL_CHAT_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-    });
+    const seenMistral = new Set<string>();
+    const explicitMistral = cleanEnvValue(env.MISTRAL_MODEL);
+    const mistralModels = [
+      ...(explicitMistral ? [explicitMistral] : []),
+      ...MISTRAL_CHAT_MODELS,
+    ];
+    for (const model of mistralModels) {
+      if (!model || seenMistral.has(model)) continue;
+      seenMistral.add(model);
+      attempts.push({
+        provider: 'mistral',
+        usedKey: attempts.length > 0 ? 'key2' : 'key1',
+        label: 'mistral_primary',
+        apiKey: mistralKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      });
+    }
   }
 
-  // Step 4: OpenRouter free router (`openrouter/free`)
+  // Step 4: OpenRouter free router + cached active `:free` models
   const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
   if (openRouterKey) {
-    attempts.push({
-      provider: 'openrouter',
-      usedKey: attempts.length > 0 ? 'key2' : 'key1',
-      label: 'openrouter_free',
-      apiKey: openRouterKey,
-      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-    });
+    const seenOr = new Set<string>();
+    const explicitOr = cleanEnvValue(env.OPENROUTER_MODEL);
+    const orModels = [
+      ...(explicitOr ? [explicitOr] : []),
+      ...OPENROUTER_CHAT_MODELS,
+      ...getCachedDynamicOpenRouterModels(),
+    ];
+    for (const model of orModels) {
+      if (!model || seenOr.has(model)) continue;
+      seenOr.add(model);
+      attempts.push({
+        provider: 'openrouter',
+        usedKey: attempts.length > 0 ? 'key2' : 'key1',
+        label: 'openrouter_free',
+        apiKey: openRouterKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      });
+    }
   }
 
-  // Step 5: Cohere v2 Chat API (`command-a-03-2025`)
+  // Step 5: Cohere v2 free/trial lightweight chat models
   const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
   if (cohereKey) {
-    attempts.push({
-      provider: 'cohere',
-      usedKey: attempts.length > 0 ? 'key2' : 'key1',
-      label: 'cohere_primary',
-      apiKey: cohereKey,
-      model: cleanEnvValue(env.COHERE_MODEL) || DEFAULT_COHERE_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-    });
+    const seenCohere = new Set<string>();
+    const explicitCohere = cleanEnvValue(env.COHERE_MODEL);
+    const cohereModels = [
+      ...(explicitCohere ? [explicitCohere] : []),
+      ...COHERE_CHAT_MODELS,
+    ];
+    for (const model of cohereModels) {
+      if (!model || seenCohere.has(model)) continue;
+      seenCohere.add(model);
+      attempts.push({
+        provider: 'cohere',
+        usedKey: attempts.length > 0 ? 'key2' : 'key1',
+        label: 'cohere_primary',
+        apiKey: cohereKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      });
+    }
   }
 
   // Step 6: Cloudflare Workers AI binding (`env.AI`)
   if (env.AI && typeof env.AI.run === 'function') {
-    attempts.push({
-      provider: 'cloudflare-ai',
-      usedKey: attempts.length > 0 ? 'key2' : 'key1',
-      label: 'cloudflare_ai',
-      binding: env.AI,
-      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-    });
+    const seenCf = new Set<string>();
+    const explicitCf = cleanEnvValue(env.CLOUDFLARE_AI_MODEL);
+    const cfModels = [
+      ...(explicitCf ? [explicitCf] : []),
+      ...CLOUDFLARE_AI_CHAT_MODELS,
+    ];
+    for (const model of cfModels) {
+      if (!model || seenCf.has(model)) continue;
+      seenCf.add(model);
+      attempts.push({
+        provider: 'cloudflare-ai',
+        usedKey: attempts.length > 0 ? 'key2' : 'key1',
+        label: 'cloudflare_ai',
+        binding: env.AI,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+      });
+    }
   }
 
   return attempts;

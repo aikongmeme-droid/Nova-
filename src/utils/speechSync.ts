@@ -10,7 +10,62 @@ import {
 export interface VoiceLike {
   name: string;
   lang: string;
+  voiceURI?: string;
   localService?: boolean;
+}
+
+export const NOVA_LOCKED_VOICE_STORAGE_KEY = 'nova_locked_voice_v1';
+export const NOVA_TENDER_VOICE_NAME = 'Aoede';
+export const NOVA_TENDER_VOICE_RATE = 0.94;
+export const NOVA_TENDER_VOICE_PITCH = 1.07;
+
+export interface LockedVoiceProfile {
+  engine: 'server' | 'device';
+  serverVoiceId: string;
+  deviceVoiceURI: string | null;
+  deviceVoiceName: string | null;
+  lang: string;
+  rate: number;
+  pitch: number;
+  lockedAt: number;
+}
+
+export function loadLockedVoiceProfile(): LockedVoiceProfile | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(NOVA_LOCKED_VOICE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LockedVoiceProfile>;
+    if (!parsed || (parsed.engine !== 'server' && parsed.engine !== 'device')) return null;
+    return {
+      engine: parsed.engine,
+      serverVoiceId:
+        typeof parsed.serverVoiceId === 'string' && parsed.serverVoiceId.trim()
+          ? parsed.serverVoiceId.trim()
+          : NOVA_TENDER_VOICE_NAME,
+      deviceVoiceURI: typeof parsed.deviceVoiceURI === 'string' ? parsed.deviceVoiceURI : null,
+      deviceVoiceName: typeof parsed.deviceVoiceName === 'string' ? parsed.deviceVoiceName : null,
+      lang: typeof parsed.lang === 'string' && parsed.lang.trim() ? parsed.lang.trim() : 'en-US',
+      rate: NOVA_TENDER_VOICE_RATE,
+      pitch: NOVA_TENDER_VOICE_PITCH,
+      lockedAt: typeof parsed.lockedAt === 'number' && Number.isFinite(parsed.lockedAt) ? parsed.lockedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLockedVoiceProfile(profile: LockedVoiceProfile): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(NOVA_LOCKED_VOICE_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 const NATURAL_VOICE_HINTS =
@@ -145,13 +200,26 @@ export function selectBestCompatibleVoice<T extends VoiceLike>(
 
 export function selectNativeFemaleVoice(
   bcp47: string,
-  preloadedVoices?: readonly SpeechSynthesisVoice[]
+  preloadedVoices?: readonly SpeechSynthesisVoice[],
+  lockedVoiceURI?: string | null
 ): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return null;
   }
   const liveVoices = window.speechSynthesis.getVoices();
   const voices = liveVoices.length > 0 ? liveVoices : (preloadedVoices ?? []);
+  if (lockedVoiceURI && voices.length > 0) {
+    const targetBase = bcp47.toLowerCase().replace(/_/g, '-').split('-')[0];
+    const exactLocked = voices.find((v) => {
+      const vUri = (v as { voiceURI?: string }).voiceURI || v.name;
+      if (vUri !== lockedVoiceURI && v.name !== lockedVoiceURI) return false;
+      const vBase = v.lang.toLowerCase().replace(/_/g, '-').split('-')[0];
+      return !targetBase || !vBase || vBase === targetBase;
+    });
+    if (exactLocked) {
+      return exactLocked;
+    }
+  }
   return selectBestCompatibleVoice(voices, bcp47);
 }
 
@@ -164,7 +232,9 @@ export interface SpeechSpeakResult {
 }
 
 export const DEFAULT_TTS_START_TIMEOUT_MS = 800;
-export const DEFAULT_VOICES_WAIT_TIMEOUT_MS = 300;
+export const DEFAULT_VOICES_WAIT_TIMEOUT_MS = 120;
+export const FAST_END_OF_SPEECH_MS = 550;
+export const INSTANT_RESTART_DELAY_MS = 40;
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -514,6 +584,8 @@ export class SpeechSyncController {
   private loopState: VoiceLoopState = 'IDLE';
   private recognitionOptions: SpeechRecognitionStartOptions | null = null;
   private recognitionRestartTimer: number | null = null;
+  private interimFinalizeTimer: number | null = null;
+  private lastPendingInterim = '';
   private conflictBackoffTimer: number | null = null;
   private pendingConflictBackoffUntilMs = 0;
   private conflictBackoffRetries = 0;
@@ -531,10 +603,21 @@ export class SpeechSyncController {
 
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private voicesListenerAttached = false;
+  private lockedDeviceVoiceURI: string | null = null;
+  private lockedDeviceVoiceLang: string | null = null;
 
   constructor(initialLang = 'en-US') {
     this.currentLang = initialLang || 'en-US';
+    const saved = loadLockedVoiceProfile();
+    if (saved?.deviceVoiceURI) {
+      this.lockedDeviceVoiceURI = saved.deviceVoiceURI;
+      this.lockedDeviceVoiceLang = saved.lang;
+    }
     this.ensureVoicesPreloaded();
+  }
+
+  public getLockedVoiceURI(): string | null {
+    return this.lockedDeviceVoiceURI;
   }
 
   public getAvailableVoices(): SpeechSynthesisVoice[] {
@@ -694,6 +777,14 @@ export class SpeechSyncController {
     }
   }
 
+  private clearInterimFinalizeTimer(): void {
+    if (this.interimFinalizeTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.interimFinalizeTimer);
+      this.interimFinalizeTimer = null;
+    }
+    this.lastPendingInterim = '';
+  }
+
   private clearConflictBackoffTimer(): void {
     if (this.conflictBackoffTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(this.conflictBackoffTimer);
@@ -774,6 +865,7 @@ export class SpeechSyncController {
   }
 
   private resetTranscriptDeduplicationWindow(): void {
+    this.clearInterimFinalizeTimer();
     this.sessionWindowEpoch += 1;
     this.processedFinalIndices.clear();
     this.lastEmittedFinal = '';
@@ -919,9 +1011,36 @@ export class SpeechSyncController {
       if (interimChunk) {
         opts.onAudioActivity?.();
         opts.onInterimTranscript?.(interimChunk);
+        if (finalChunks.length === 0 && typeof window !== 'undefined') {
+          this.clearInterimFinalizeTimer();
+          this.lastPendingInterim = interimChunk;
+          const epochAtSchedule = this.sessionWindowEpoch;
+          this.interimFinalizeTimer = window.setTimeout(() => {
+            this.interimFinalizeTimer = null;
+            const pending = this.lastPendingInterim.trim();
+            this.lastPendingInterim = '';
+            if (
+              !pending ||
+              epochAtSchedule !== this.sessionWindowEpoch ||
+              this.recognition !== rec ||
+              !this.recognitionActive ||
+              this.recognitionPaused ||
+              this.isSpeaking() ||
+              this.loopState !== 'LISTENING' ||
+              pending === this.lastEmittedFinal
+            ) {
+              return;
+            }
+            this.lastEmittedFinal = pending;
+            this.consecutiveNetworkErrors = 0;
+            this.recognitionOptions?.onAudioActivity?.();
+            this.recognitionOptions?.onFinalTranscript(pending);
+          }, FAST_END_OF_SPEECH_MS);
+        }
       }
 
       if (finalChunks.length > 0) {
+        this.clearInterimFinalizeTimer();
         const combinedFinal = finalChunks.join(' ').trim();
         if (combinedFinal && combinedFinal !== this.lastEmittedFinal) {
           this.lastEmittedFinal = combinedFinal;
@@ -1001,8 +1120,8 @@ export class SpeechSyncController {
         this.rapidEmptyEndsCount > 1
           ? Math.min(1200, VOICE_RECOGNITION_RESTART_DELAY_MS * Math.pow(2, this.rapidEmptyEndsCount - 1))
           : this.consecutiveNetworkErrors > 0
-            ? 320
-            : VOICE_RECOGNITION_RESTART_DELAY_MS;
+            ? 280
+            : INSTANT_RESTART_DELAY_MS;
 
       if (typeof window !== 'undefined') {
         this.recognitionRestartTimer = window.setTimeout(() => {
@@ -1154,6 +1273,7 @@ export class SpeechSyncController {
     this.recognitionPaused = true;
     this.loopState = this.isSpeaking() ? 'SPEAKING' : targetState;
     this.clearRestartTimer();
+    this.clearInterimFinalizeTimer();
     this.clearConflictBackoffTimer();
     this.pendingConflictBackoffUntilMs = 0;
 
@@ -1195,6 +1315,7 @@ export class SpeechSyncController {
     this.consecutiveNetworkErrors = 0;
     this.rapidEmptyEndsCount = 0;
     this.clearRestartTimer();
+    this.clearInterimFinalizeTimer();
     this.clearConflictBackoffState();
     this.detachAndDestroyRecognition();
     this.recognitionOptions = null;
@@ -1252,8 +1373,8 @@ export class SpeechSyncController {
     this.activeSynthCleanup = null;
     prevCleanup?.(true);
 
-    const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? 0.96));
-    const pitch = Math.max(0.88, Math.min(1.15, options?.pitch ?? 1.04));
+    const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? NOVA_TENDER_VOICE_RATE));
+    const pitch = Math.max(0.88, Math.min(1.2, options?.pitch ?? NOVA_TENDER_VOICE_PITCH));
     const volume = Math.max(0.2, Math.min(1, options?.volume ?? 1));
     const maxTimeoutMs = Math.max(1500, Math.min(30000, options?.maxDurationMs ?? 25000));
     const startTimeoutMs = Math.max(300, Math.min(5000, options?.startTimeoutMs ?? DEFAULT_TTS_START_TIMEOUT_MS));
@@ -1373,10 +1494,35 @@ export class SpeechSyncController {
         if (settled) return;
         try {
           try {
-            const voice = selectNativeFemaleVoice(targetLang, voicesList);
+            const targetBase = targetLang.toLowerCase().replace(/_/g, '-').split('-')[0];
+            const lockedBase = (this.lockedDeviceVoiceLang || '')
+              .toLowerCase()
+              .replace(/_/g, '-')
+              .split('-')[0];
+            const reusableUri =
+              this.lockedDeviceVoiceURI && (!lockedBase || lockedBase === targetBase)
+                ? this.lockedDeviceVoiceURI
+                : null;
+            const voice = selectNativeFemaleVoice(targetLang, voicesList, reusableUri);
             if (voice) {
               utterance.voice = voice;
               utterance.lang = voice.lang || targetLang;
+              const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
+              if (chosenUri && chosenUri !== this.lockedDeviceVoiceURI) {
+                this.lockedDeviceVoiceURI = chosenUri;
+                this.lockedDeviceVoiceLang = voice.lang || targetLang;
+                const existing = loadLockedVoiceProfile();
+                saveLockedVoiceProfile({
+                  engine: existing?.engine ?? 'device',
+                  serverVoiceId: NOVA_TENDER_VOICE_NAME,
+                  deviceVoiceURI: chosenUri,
+                  deviceVoiceName: voice.name || null,
+                  lang: voice.lang || targetLang,
+                  rate: NOVA_TENDER_VOICE_RATE,
+                  pitch: NOVA_TENDER_VOICE_PITCH,
+                  lockedAt: existing?.lockedAt ?? Date.now(),
+                });
+              }
             }
           } catch {
             // fall back to utterance.lang default voice

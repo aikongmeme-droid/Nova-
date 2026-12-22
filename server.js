@@ -8,9 +8,14 @@ import express from "express";
 // src/shared/providerQuota.ts
 var DEFAULT_LIMITS_BY_MODEL = {
   // Gemini Free Tier
+  "gemini-4-hydrogen": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-3.8-flash": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-3.6-flash": { rpm: 15, tpm: 25e4, rpd: 1e3 },
   "gemini-3.5-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
   "gemini-flash-lite-latest": { rpm: 15, tpm: 25e4, rpd: 1e3 },
   "gemini-3.1-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemma-4-31b-it": { rpm: 30, tpm: 15e3, rpd: 14400 },
+  "gemma-4-26b-a4b-it": { rpm: 30, tpm: 15e3, rpd: 14400 },
   "gemini-3.8-flash-lite-tts": { rpm: 10, tpm: 1e5, rpd: 100 },
   "gemini-3.1-flash-tts-preview": { rpm: 10, tpm: 1e5, rpd: 100 },
   "gemini-2.5-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
@@ -21,19 +26,26 @@ var DEFAULT_LIMITS_BY_MODEL = {
   "llama-3.1-8b-instant": { rpm: 30, tpm: 6e3, rpd: 14400 },
   "llama-3.3-70b-versatile": { rpm: 30, tpm: 12e3, rpd: 1e3 },
   "openai/gpt-oss-20b": { rpm: 30, tpm: 8e3, rpd: 1e3 },
+  "openai/gpt-oss-120b": { rpm: 30, tpm: 8e3, rpd: 1e3 },
   "qwen/qwen3-32b": { rpm: 30, tpm: 6e3, rpd: 1e3 },
   "whisper-large-v3-turbo": { rpm: 20, tpm: 2e5, rpd: 2e3 },
   "meta-llama/llama-4-scout-17b-16e-instruct": { rpm: 30, tpm: 3e4, rpd: 1e3 },
   // Mistral Experiment Free Plan
   "mistral-small-latest": { rpm: 20, tpm: 5e5, rpd: 5e3 },
+  "open-mistral-nemo": { rpm: 20, tpm: 5e5, rpd: 5e3 },
+  "ministral-8b-latest": { rpm: 20, tpm: 5e5, rpd: 5e3 },
+  "ministral-3b-latest": { rpm: 20, tpm: 5e5, rpd: 5e3 },
   "pixtral-12b-latest": { rpm: 15, tpm: 5e5, rpd: 2e3 },
   // Cloudflare Workers AI (conservative cap inside 10,000 Neurons/day free tier)
   "@cf/meta/llama-3.1-8b-instruct-fast": { rpm: 60, tpm: 15e4, rpd: 1e3 },
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast": { rpm: 40, tpm: 12e4, rpd: 500 },
   "@cf/qwen/qwen2.5-7b-instruct": { rpm: 60, tpm: 15e4, rpd: 1e3 },
   // OpenRouter Free Router
   "openrouter/free": { rpm: 20, tpm: 1e5, rpd: 50 },
   // Cohere Trial Key (free tier ~20 RPM / 1,000 calls/month -> ~33/day safe target)
-  "command-a-03-2025": { rpm: 20, tpm: 1e5, rpd: 33 }
+  "command-a-03-2025": { rpm: 20, tpm: 1e5, rpd: 33 },
+  "command-r-08-2024": { rpm: 20, tpm: 1e5, rpd: 33 },
+  "command-r7b-12-2024": { rpm: 20, tpm: 1e5, rpd: 33 }
 };
 var DEFAULT_LIMITS_BY_PROVIDER = {
   gemini: { rpm: 12, tpm: 25e4, rpd: 500 },
@@ -200,26 +212,50 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
 
 // src/shared/aiFailover.ts
 var GEMINI_CHAT_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
   "gemini-3.5-flash-lite",
-  "gemini-flash-lite-latest",
-  "gemini-3.1-flash-lite"
+  "gemini-3.1-flash-lite",
+  "gemma-4-31b-it",
+  "gemma-4-26b-a4b-it"
 ];
 var DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
-var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
+var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[3];
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.1-flash-tts-preview";
 var GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 var GEMINI_LIVE_VOICE_NAME = "Aoede";
+var DEFAULT_NOVA_VOICE_NAME = "Aoede";
 var GROQ_CHAT_MODELS = [
   "llama-3.1-8b-instant",
   "llama-3.3-70b-versatile",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
   "openai/gpt-oss-20b",
+  "openai/gpt-oss-120b",
   "qwen/qwen3-32b"
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
+var MISTRAL_CHAT_MODELS = [
+  "mistral-small-latest",
+  "open-mistral-nemo",
+  "ministral-8b-latest",
+  "ministral-3b-latest"
+];
+var OPENROUTER_CHAT_MODELS = ["openrouter/free"];
+var COHERE_CHAT_MODELS = [
+  "command-a-03-2025",
+  "command-r-08-2024",
+  "command-r7b-12-2024"
+];
+var CLOUDFLARE_AI_CHAT_MODELS = [
+  "@cf/meta/llama-3.1-8b-instruct-fast",
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/qwen/qwen2.5-7b-instruct"
+];
 var GROQ_FAST_TIMEOUT_MS = 2500;
-var PRIMARY_GEMINI_TIMEOUT_MS = 3e3;
+var PRIMARY_GEMINI_TIMEOUT_MS = 2500;
 var FALLBACK_GEMINI_TIMEOUT_MS = 2500;
 var PRIMARY_TTS_TIMEOUT_MS = 5500;
 var FALLBACK_TTS_TIMEOUT_MS = 5500;
@@ -227,15 +263,16 @@ var HISTORY_CONTEXT_LIMIT = 6;
 var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 180;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
-var DEFAULT_MISTRAL_CHAT_MODEL = "mistral-small-latest";
+var DEFAULT_MISTRAL_CHAT_MODEL = MISTRAL_CHAT_MODELS[0];
 var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
 var DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
-var DEFAULT_CLOUDFLARE_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
-var DEFAULT_OPENROUTER_MODEL = "openrouter/free";
-var DEFAULT_COHERE_MODEL = "command-a-03-2025";
-var CASCADE_PROVIDER_TIMEOUT_MS = 3e3;
+var DEFAULT_CLOUDFLARE_AI_MODEL = CLOUDFLARE_AI_CHAT_MODELS[0];
+var DEFAULT_OPENROUTER_MODEL = OPENROUTER_CHAT_MODELS[0];
+var DEFAULT_COHERE_MODEL = COHERE_CHAT_MODELS[0];
+var CASCADE_PROVIDER_TIMEOUT_MS = 2500;
 var CASCADE_VISION_TIMEOUT_MS = 8500;
 var PROVIDER_COOLDOWN_MS = 6e4;
+var MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 6e4;
 function cleanEnvValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -252,7 +289,7 @@ function hasAnyAiProviderConfigured(env) {
   );
 }
 function isRetryableAiStatus(status) {
-  return status === 404 || status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+  return status === 400 || status === 404 || status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 function isRetryableAiFailure(errOrStatus) {
   if (typeof errOrStatus === "number") {
@@ -272,7 +309,7 @@ function isRetryableAiFailure(errOrStatus) {
   }
   const msg = (errOrStatus instanceof Error ? errOrStatus.message : String(errOrStatus || "")).toLowerCase();
   if (!msg) return false;
-  return /\b(404|408|429|500|502|503|504)\b/.test(msg) || msg.includes("model_not_found") || msg.includes("ai_timeout") || msg.includes("timeout") || msg.includes("timed out") || msg.includes("timeouterror") || msg.includes("aborterror") || msg.includes("aborted") || msg.includes("deadline_exceeded") || msg.includes("unavailable") || msg.includes("resource_exhausted") || msg.includes("high demand") || msg.includes("overloaded") || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota") || msg.includes("fetch failed") || msg.includes("networkerror") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("eai_again");
+  return /\b(400|404|408|429|500|502|503|504)\b/.test(msg) || msg.includes("model_not_found") || msg.includes("ai_timeout") || msg.includes("timeout") || msg.includes("timed out") || msg.includes("timeouterror") || msg.includes("aborterror") || msg.includes("aborted") || msg.includes("deadline_exceeded") || msg.includes("unavailable") || msg.includes("resource_exhausted") || msg.includes("high demand") || msg.includes("overloaded") || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota") || msg.includes("fetch failed") || msg.includes("networkerror") || msg.includes("econnreset") || msg.includes("etimedout") || msg.includes("eai_again");
 }
 function shouldSkipRemainingProviderAttempts(params) {
   if (!params.nextProvider || params.nextProvider !== params.provider) {
@@ -298,6 +335,49 @@ function shouldSkipRemainingProviderAttempts(params) {
   return false;
 }
 var providerCooldownUntil = /* @__PURE__ */ new Map();
+var providerCooldownMeta = /* @__PURE__ */ new Map();
+var lastUsedAiTelemetry = null;
+var DYNAMIC_MODELS_CACHE_TTL_MS = 10 * 6e4;
+var cachedGroqDynamicModels = null;
+var cachedOpenRouterFreeModels = null;
+function getCachedDynamicGroqModels(nowMs = Date.now()) {
+  if (!cachedGroqDynamicModels || nowMs - cachedGroqDynamicModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
+    return [];
+  }
+  return cachedGroqDynamicModels.models;
+}
+function getCachedDynamicOpenRouterModels(nowMs = Date.now()) {
+  if (!cachedOpenRouterFreeModels || nowMs - cachedOpenRouterFreeModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
+    return [];
+  }
+  return cachedOpenRouterFreeModels.models;
+}
+function recordLastUsedAiModel(provider, model, nowMs = Date.now()) {
+  const cleanProvider = String(provider || "").trim();
+  const cleanModel = String(model || "").trim();
+  if (!cleanProvider || !cleanModel) return;
+  lastUsedAiTelemetry = { provider: cleanProvider, model: cleanModel, at: nowMs };
+}
+function getLastUsedAiModel() {
+  return lastUsedAiTelemetry ? { ...lastUsedAiTelemetry } : null;
+}
+function getActiveAiCooldowns(nowMs = Date.now()) {
+  const active = [];
+  for (const [key, meta] of providerCooldownMeta.entries()) {
+    if (meta.untilMs <= nowMs) {
+      providerCooldownMeta.delete(key);
+      providerCooldownUntil.delete(key);
+      continue;
+    }
+    active.push({
+      provider: meta.provider,
+      model: meta.model,
+      remainingMs: meta.untilMs - nowMs,
+      untilMs: meta.untilMs
+    });
+  }
+  return active.sort((a, b) => b.remainingMs - a.remainingMs);
+}
 function hashKeyFingerprint(apiKey) {
   const clean = typeof apiKey === "string" ? apiKey.trim() : "";
   if (!clean) return "nokey";
@@ -322,16 +402,20 @@ function markAiAttemptCooldown(params) {
   const status = typeof errObj?.status === "number" ? errObj.status : typeof errObj?.code === "number" ? errObj.code : null;
   const msg = (params.error instanceof Error ? params.error.message : String(params.error || "")).toLowerCase();
   const isAuthOrBillingHardStop = status === 401 || status === 402 || status === 403 || /\b(401|402|403)\b/.test(msg) || msg.includes("invalid_api_key") || msg.includes("api_key_invalid") || msg.includes("permission_denied") || msg.includes("insufficient_quota") || msg.includes("billing") || msg.includes("tokens per day") || msg.includes("requests per day");
-  const isCoolable = isAuthOrBillingHardStop || status === 404 || status === 429 || isRetryableAiFailure(params.error) || msg.includes("empty");
+  const isModelUnavailable = status === 404 || status === 400 && /(model|not found|deprecated|no longer available|not supported|unknown|invalid model)/i.test(msg);
+  const isCoolable = isAuthOrBillingHardStop || isModelUnavailable || status === 429 || isRetryableAiFailure(params.error) || msg.includes("empty");
   if (!isCoolable) return;
-  const defaultTtlMs = status === 404 ? 5 * 6e4 : PROVIDER_COOLDOWN_MS;
+  const defaultTtlMs = isModelUnavailable ? MODEL_UNAVAILABLE_COOLDOWN_MS : PROVIDER_COOLDOWN_MS;
   const ttlMs = Math.max(1e3, params.cooldownMs ?? defaultTtlMs);
   const { modelKey, providerKey } = buildCooldownEntries(params);
   const until = nowMs + ttlMs;
+  const cleanModel = (params.model || "").trim() || "*";
   if (isAuthOrBillingHardStop) {
     providerCooldownUntil.set(providerKey, until);
+    providerCooldownMeta.set(providerKey, { provider: params.provider, model: "*", untilMs: until });
   }
   providerCooldownUntil.set(modelKey, until);
+  providerCooldownMeta.set(modelKey, { provider: params.provider, model: cleanModel, untilMs: until });
 }
 function getAttemptCooldownRemainingMs(attempt, nowMs = Date.now()) {
   const { modelKey, providerKey } = buildCooldownEntries(attempt);
@@ -375,7 +459,8 @@ function buildAiChatAttempts(env) {
     const seenGroq = /* @__PURE__ */ new Set();
     const groqModels = [
       ...explicitGroqModel ? [explicitGroqModel] : [],
-      ...GROQ_CHAT_MODELS
+      ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels()
     ];
     const groqLabels = [
       "groq_primary",
@@ -432,46 +517,87 @@ function buildAiChatAttempts(env) {
   }
   const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
   if (mistralKey) {
-    attempts.push({
-      provider: "mistral",
-      usedKey: attempts.length > 0 ? "key2" : "key1",
-      label: "mistral_primary",
-      apiKey: mistralKey,
-      model: cleanEnvValue(env.MISTRAL_MODEL) || DEFAULT_MISTRAL_CHAT_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-    });
+    const seenMistral = /* @__PURE__ */ new Set();
+    const explicitMistral = cleanEnvValue(env.MISTRAL_MODEL);
+    const mistralModels = [
+      ...explicitMistral ? [explicitMistral] : [],
+      ...MISTRAL_CHAT_MODELS
+    ];
+    for (const model of mistralModels) {
+      if (!model || seenMistral.has(model)) continue;
+      seenMistral.add(model);
+      attempts.push({
+        provider: "mistral",
+        usedKey: attempts.length > 0 ? "key2" : "key1",
+        label: "mistral_primary",
+        apiKey: mistralKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      });
+    }
   }
   const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
   if (openRouterKey) {
-    attempts.push({
-      provider: "openrouter",
-      usedKey: attempts.length > 0 ? "key2" : "key1",
-      label: "openrouter_free",
-      apiKey: openRouterKey,
-      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-    });
+    const seenOr = /* @__PURE__ */ new Set();
+    const explicitOr = cleanEnvValue(env.OPENROUTER_MODEL);
+    const orModels = [
+      ...explicitOr ? [explicitOr] : [],
+      ...OPENROUTER_CHAT_MODELS,
+      ...getCachedDynamicOpenRouterModels()
+    ];
+    for (const model of orModels) {
+      if (!model || seenOr.has(model)) continue;
+      seenOr.add(model);
+      attempts.push({
+        provider: "openrouter",
+        usedKey: attempts.length > 0 ? "key2" : "key1",
+        label: "openrouter_free",
+        apiKey: openRouterKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      });
+    }
   }
   const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
   if (cohereKey) {
-    attempts.push({
-      provider: "cohere",
-      usedKey: attempts.length > 0 ? "key2" : "key1",
-      label: "cohere_primary",
-      apiKey: cohereKey,
-      model: cleanEnvValue(env.COHERE_MODEL) || DEFAULT_COHERE_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-    });
+    const seenCohere = /* @__PURE__ */ new Set();
+    const explicitCohere = cleanEnvValue(env.COHERE_MODEL);
+    const cohereModels = [
+      ...explicitCohere ? [explicitCohere] : [],
+      ...COHERE_CHAT_MODELS
+    ];
+    for (const model of cohereModels) {
+      if (!model || seenCohere.has(model)) continue;
+      seenCohere.add(model);
+      attempts.push({
+        provider: "cohere",
+        usedKey: attempts.length > 0 ? "key2" : "key1",
+        label: "cohere_primary",
+        apiKey: cohereKey,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      });
+    }
   }
   if (env.AI && typeof env.AI.run === "function") {
-    attempts.push({
-      provider: "cloudflare-ai",
-      usedKey: attempts.length > 0 ? "key2" : "key1",
-      label: "cloudflare_ai",
-      binding: env.AI,
-      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-    });
+    const seenCf = /* @__PURE__ */ new Set();
+    const explicitCf = cleanEnvValue(env.CLOUDFLARE_AI_MODEL);
+    const cfModels = [
+      ...explicitCf ? [explicitCf] : [],
+      ...CLOUDFLARE_AI_CHAT_MODELS
+    ];
+    for (const model of cfModels) {
+      if (!model || seenCf.has(model)) continue;
+      seenCf.add(model);
+      attempts.push({
+        provider: "cloudflare-ai",
+        usedKey: attempts.length > 0 ? "key2" : "key1",
+        label: "cloudflare_ai",
+        binding: env.AI,
+        model,
+        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+      });
+    }
   }
   return attempts;
 }
@@ -834,6 +960,156 @@ function parseAiJsonTurnPayload(rawText) {
     requestedArchetype: pickNullableStr("requestedArchetype"),
     memoryFact: pickNullableStr("memoryFact"),
     userMood: pickNullableStr("userMood")
+  };
+}
+
+// src/shared/providerTelemetry.ts
+var TELEMETRY_PROVIDER_IDS = [
+  "groq",
+  "gemini",
+  "mistral",
+  "openrouter",
+  "cohere",
+  "workers_ai"
+];
+function emptyCounters() {
+  return {
+    ok: 0,
+    rate_limited: 0,
+    timeout: 0,
+    error: 0,
+    first_429_at: null
+  };
+}
+function emptyBucket() {
+  return {
+    ...emptyCounters(),
+    models: {}
+  };
+}
+function utcDateKey(nowMs = Date.now()) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+function createEmptySnapshot(dateKey, nowMs = Date.now()) {
+  return {
+    date: dateKey,
+    total_turns: 0,
+    avg_turn_latency_ms: 0,
+    last_turn_latency_ms: null,
+    total_latency_ms: 0,
+    updated_at: new Date(nowMs).toISOString(),
+    providers: {
+      groq: emptyBucket(),
+      gemini: emptyBucket(),
+      mistral: emptyBucket(),
+      openrouter: emptyBucket(),
+      cohere: emptyBucket(),
+      workers_ai: emptyBucket()
+    }
+  };
+}
+function normalizeTelemetryProvider(provider) {
+  const clean = String(provider || "").trim().toLowerCase();
+  if (clean === "groq" || clean.startsWith("groq-")) return "groq";
+  if (clean === "gemini" || clean.startsWith("gemini-")) return "gemini";
+  if (clean === "mistral" || clean.startsWith("mistral-")) return "mistral";
+  if (clean === "openrouter" || clean.startsWith("openrouter-")) return "openrouter";
+  if (clean === "cohere" || clean.startsWith("cohere-")) return "cohere";
+  if (clean === "workers_ai" || clean === "cloudflare-ai" || clean === "cloudflare_ai" || clean === "cf-ai" || clean === "ai") {
+    return "workers_ai";
+  }
+  return "gemini";
+}
+function classifyTelemetryOutcome(errorOrStatus) {
+  if (typeof errorOrStatus === "number") {
+    if (errorOrStatus === 429) return "rate_limited";
+    if (errorOrStatus === 408 || errorOrStatus === 504) return "timeout";
+    return "error";
+  }
+  if (errorOrStatus && typeof errorOrStatus === "object") {
+    const rec = errorOrStatus;
+    if (rec.status === 429 || rec.code === 429) return "rate_limited";
+    if (rec.name === "AbortError" || rec.name === "TimeoutError" || rec.status === 408 || rec.status === 504) {
+      return "timeout";
+    }
+  }
+  const msg = (errorOrStatus instanceof Error ? errorOrStatus.message : String(errorOrStatus || "")).toLowerCase();
+  if (/\b429\b/.test(msg) || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("resource_exhausted")) {
+    return "rate_limited";
+  }
+  if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("aborterror") || msg.includes("aborted") || msg.includes("ai_timeout") || msg.includes("deadline_exceeded")) {
+    return "timeout";
+  }
+  return "error";
+}
+var inMemorySnapshot = createEmptySnapshot(utcDateKey());
+var dirtySinceFlush = false;
+function ensureTodaySnapshot(nowMs = Date.now()) {
+  const key = utcDateKey(nowMs);
+  if (inMemorySnapshot.date !== key) {
+    inMemorySnapshot = createEmptySnapshot(key, nowMs);
+    dirtySinceFlush = false;
+  }
+  return inMemorySnapshot;
+}
+function recordProviderTelemetryAttempt(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const snap = ensureTodaySnapshot(nowMs);
+  const pid = normalizeTelemetryProvider(params.provider);
+  const bucket = snap.providers[pid];
+  const modelKey = String(params.model || "").trim() || "default";
+  const modelBucket = bucket.models[modelKey] ?? (bucket.models[modelKey] = emptyCounters());
+  bucket[params.outcome] += 1;
+  modelBucket[params.outcome] += 1;
+  if (params.outcome === "rate_limited") {
+    const iso = new Date(nowMs).toISOString();
+    if (!bucket.first_429_at) {
+      bucket.first_429_at = iso;
+    }
+    if (!modelBucket.first_429_at) {
+      modelBucket.first_429_at = iso;
+    }
+  }
+  snap.updated_at = new Date(nowMs).toISOString();
+  dirtySinceFlush = true;
+}
+function recordTurnTelemetry(params) {
+  const nowMs = params.nowMs ?? Date.now();
+  const snap = ensureTodaySnapshot(nowMs);
+  const safeLatency = Number.isFinite(params.latencyMs) ? Math.max(0, Math.round(params.latencyMs)) : 0;
+  snap.total_turns += 1;
+  snap.total_latency_ms += safeLatency;
+  snap.last_turn_latency_ms = safeLatency;
+  snap.avg_turn_latency_ms = Math.round(snap.total_latency_ms / snap.total_turns);
+  snap.updated_at = new Date(nowMs).toISOString();
+  dirtySinceFlush = true;
+}
+function getProviderTelemetrySnapshot(nowMs = Date.now()) {
+  const snap = ensureTodaySnapshot(nowMs);
+  const clonedProviders = {};
+  for (const pid of TELEMETRY_PROVIDER_IDS) {
+    const src = snap.providers[pid];
+    const clonedModels = {};
+    for (const [mKey, mVal] of Object.entries(src.models)) {
+      clonedModels[mKey] = { ...mVal };
+    }
+    clonedProviders[pid] = {
+      ok: src.ok,
+      rate_limited: src.rate_limited,
+      timeout: src.timeout,
+      error: src.error,
+      first_429_at: src.first_429_at,
+      models: clonedModels
+    };
+  }
+  return {
+    date: snap.date,
+    total_turns: snap.total_turns,
+    avg_turn_latency_ms: snap.avg_turn_latency_ms,
+    last_turn_latency_ms: snap.last_turn_latency_ms,
+    total_latency_ms: snap.total_latency_ms,
+    updated_at: snap.updated_at,
+    providers: clonedProviders
   };
 }
 
@@ -6145,6 +6421,7 @@ async function executeOrderedAttempts(rawAttempts, options) {
     }
   ) : active;
   let lastError;
+  const turnStartedAt = Date.now();
   let currentProviderName = null;
   let sameProvider429Count = 0;
   for (let i = 0; i < attempts.length; i++) {
@@ -6163,6 +6440,15 @@ async function executeOrderedAttempts(rawAttempts, options) {
           model: attempt.model,
           estimatedTokens: options?.estimatedTokens
         });
+        if (options?.taskType !== "tts") {
+          recordProviderTelemetryAttempt({
+            provider: attempt.provider,
+            model: attempt.model,
+            outcome: "ok"
+          });
+          recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+          recordLastUsedAiModel(attempt.provider, attempt.model);
+        }
       }
       return result;
     } catch (err) {
@@ -6177,6 +6463,13 @@ async function executeOrderedAttempts(rawAttempts, options) {
             estimatedTokens: options?.estimatedTokens
           });
         }
+        if (options?.taskType !== "tts") {
+          recordProviderTelemetryAttempt({
+            provider: attempt.provider,
+            model: attempt.model,
+            outcome: classifyTelemetryOutcome(err)
+          });
+        }
         markAiAttemptCooldown({
           provider: attempt.provider,
           model: attempt.model,
@@ -6189,6 +6482,9 @@ async function executeOrderedAttempts(rawAttempts, options) {
         sameProvider429Count += 1;
       }
       if (!hasNext) {
+        if (options?.taskType !== "tts") {
+          recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+        }
         throw err;
       }
       while (provider && i + 1 < attempts.length && shouldSkipRemainingProviderAttempts({
@@ -6773,7 +7069,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
             {
               text: reply,
               speechMetadata: {
-                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`
+                style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with subtle breathing, calm steady pacing, and caring human warmth. Keep the exact same voice identity throughout.`
               }
             }
           ]
@@ -6783,7 +7079,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
         responseModalities: ["AUDIO"],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: postTurnMoodProfile.preferredVoice }
+            prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME }
           }
         }
       };
@@ -6942,7 +7238,7 @@ async function synthesizeMessageSpeech(params) {
         {
           text: cleanText,
           speechMetadata: {
-            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice.`
+            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with calm steady pacing. Keep the exact same voice identity throughout.`
           }
         }
       ]
@@ -6952,7 +7248,7 @@ async function synthesizeMessageSpeech(params) {
     responseModalities: ["AUDIO"],
     speechConfig: {
       voiceConfig: {
-        prebuiltVoiceConfig: { voiceName: archetypeSpec.preferredVoice }
+        prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME }
       }
     }
   };
@@ -8026,6 +8322,10 @@ async function startServer() {
         kv: false,
         ai: false
       },
+      lastUsed: getLastUsedAiModel(),
+      activeCooldowns: getActiveAiCooldowns(),
+      telemetry: getProviderTelemetrySnapshot(),
+      testMode430: process.env.TEST_MODE_430 === "true",
       videosCount: NOVA_EMOTION_CATALOG.length
     });
   });

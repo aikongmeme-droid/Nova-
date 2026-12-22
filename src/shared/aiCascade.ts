@@ -8,7 +8,6 @@ import {
   DEFAULT_CLOUDFLARE_AI_MODEL,
   DEFAULT_COHERE_MODEL,
   DEFAULT_GROQ_VISION_MODEL,
-  DEFAULT_MISTRAL_CHAT_MODEL,
   DEFAULT_MISTRAL_VISION_MODEL,
   DEFAULT_OPENROUTER_MODEL,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
@@ -16,12 +15,21 @@ import {
   GROQ_CHAT_MODELS,
   GROQ_FAST_TIMEOUT_MS,
   HISTORY_CONTEXT_LIMIT,
+  MISTRAL_CHAT_MODELS,
+  OPENROUTER_CHAT_MODELS,
+  COHERE_CHAT_MODELS,
+  CLOUDFLARE_AI_CHAT_MODELS,
   PRIMARY_GEMINI_TIMEOUT_MS,
   extractProviderReplyText,
   fetchWithTimeout,
   filterActiveAiAttempts,
+  getAttemptCooldownRemainingMs,
+  getCachedDynamicGroqModels,
+  getCachedDynamicOpenRouterModels,
   markAiAttemptCooldown,
+  recordLastUsedAiModel,
   sanitizeAssistantReplyText,
+  shouldSkipRemainingProviderAttempts,
   stripReasoningTags,
 } from './aiFailover';
 import { buildNovaSystemPrompt, type NovaCascadeProfile } from './novaPrompt';
@@ -33,6 +41,11 @@ import {
   recordProviderSuccess,
   routeAttemptsByQuotaAndTask,
 } from './providerQuota';
+import {
+  classifyTelemetryOutcome,
+  recordProviderTelemetryAttempt,
+  recordTurnTelemetry,
+} from './providerTelemetry';
 
 export interface CascadeMessage {
   role: string;
@@ -399,15 +412,48 @@ export async function askNovaCascade(
 
   const visionGeminiModel =
     (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
-  const textGeminiModel =
-    (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
-  const groqTextModel = env.GROQ_MODEL || GROQ_CHAT_MODELS[0];
   const groqVisionModel = env.GROQ_VISION_MODEL || DEFAULT_GROQ_VISION_MODEL;
-  const mistralTextModel = env.MISTRAL_MODEL || DEFAULT_MISTRAL_CHAT_MODEL;
   const mistralVisionModel = env.MISTRAL_VISION_MODEL || DEFAULT_MISTRAL_VISION_MODEL;
-  const cfModel = env.CLOUDFLARE_AI_MODEL || DEFAULT_CLOUDFLARE_AI_MODEL;
   const openRouterModel = env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL;
-  const cohereModel = env.COHERE_MODEL || DEFAULT_COHERE_MODEL;
+
+  const groqTextModels = Array.from(
+    new Set([
+      ...(env.GROQ_MODEL?.trim() ? [env.GROQ_MODEL.trim()] : []),
+      ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels(),
+    ])
+  );
+  const geminiTextModels = Array.from(
+    new Set([
+      ...(env.GEMINI_MODEL?.trim() ? [env.GEMINI_MODEL.trim()] : []),
+      ...GEMINI_CHAT_MODELS,
+    ])
+  );
+  const mistralTextModels = Array.from(
+    new Set([
+      ...(env.MISTRAL_MODEL?.trim() ? [env.MISTRAL_MODEL.trim()] : []),
+      ...MISTRAL_CHAT_MODELS,
+    ])
+  );
+  const openRouterModels = Array.from(
+    new Set([
+      ...(env.OPENROUTER_MODEL?.trim() ? [env.OPENROUTER_MODEL.trim()] : []),
+      ...OPENROUTER_CHAT_MODELS,
+      ...getCachedDynamicOpenRouterModels(),
+    ])
+  );
+  const cohereModels = Array.from(
+    new Set([
+      ...(env.COHERE_MODEL?.trim() ? [env.COHERE_MODEL.trim()] : []),
+      ...COHERE_CHAT_MODELS,
+    ])
+  );
+  const cfModels = Array.from(
+    new Set([
+      ...(env.CLOUDFLARE_AI_MODEL?.trim() ? [env.CLOUDFLARE_AI_MODEL.trim()] : []),
+      ...CLOUDFLARE_AI_CHAT_MODELS,
+    ])
+  );
 
   const rawPipeline: Array<{
     provider: AiProviderId;
@@ -505,117 +551,105 @@ export async function askNovaCascade(
       ]
     : [
         ...(env.GROQ_API_KEY?.trim()
-          ? [
-              {
-                provider: 'groq' as const,
-                model: groqTextModel,
-                apiKey: env.GROQ_API_KEY,
-                run: () =>
-                  callOpenAICompat({
-                    name: 'groq',
-                    url: 'https://api.groq.com/openai/v1/chat/completions',
-                    apiKey: env.GROQ_API_KEY,
-                    model: groqTextModel,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? GROQ_FAST_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? groqTextModels.map((model) => ({
+              provider: 'groq' as const,
+              model,
+              apiKey: env.GROQ_API_KEY,
+              run: () =>
+                callOpenAICompat({
+                  name: 'groq',
+                  url: 'https://api.groq.com/openai/v1/chat/completions',
+                  apiKey: env.GROQ_API_KEY,
+                  model,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  maxTokens,
+                  timeoutMs: options?.timeoutMs ?? GROQ_FAST_TIMEOUT_MS,
+                }),
+            }))
           : []),
         ...(env.GEMINI_API_KEY?.trim()
-          ? [
-              {
-                provider: 'gemini' as const,
-                model: textGeminiModel,
-                apiKey: env.GEMINI_API_KEY,
-                run: () =>
-                  callGeminiCascade({
-                    env,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    model: textGeminiModel,
-                    maxOutputTokens: maxTokens,
-                    timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? geminiTextModels.map((model) => ({
+              provider: 'gemini' as const,
+              model,
+              apiKey: env.GEMINI_API_KEY,
+              run: () =>
+                callGeminiCascade({
+                  env,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  model,
+                  maxOutputTokens: maxTokens,
+                  timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
+                }),
+            }))
           : []),
         ...(env.MISTRAL_API_KEY?.trim()
-          ? [
-              {
-                provider: 'mistral' as const,
-                model: mistralTextModel,
-                apiKey: env.MISTRAL_API_KEY,
-                run: () =>
-                  callOpenAICompat({
-                    name: 'mistral',
-                    url: 'https://api.mistral.ai/v1/chat/completions',
-                    apiKey: env.MISTRAL_API_KEY,
-                    model: mistralTextModel,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? mistralTextModels.map((model) => ({
+              provider: 'mistral' as const,
+              model,
+              apiKey: env.MISTRAL_API_KEY,
+              run: () =>
+                callOpenAICompat({
+                  name: 'mistral',
+                  url: 'https://api.mistral.ai/v1/chat/completions',
+                  apiKey: env.MISTRAL_API_KEY,
+                  model,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  maxTokens,
+                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                }),
+            }))
           : []),
         ...(env.OPENROUTER_API_KEY?.trim()
-          ? [
-              {
-                provider: 'openrouter' as const,
-                model: openRouterModel,
-                apiKey: env.OPENROUTER_API_KEY,
-                run: () =>
-                  callOpenAICompat({
-                    name: 'openrouter',
-                    url: 'https://openrouter.ai/api/v1/chat/completions',
-                    apiKey: env.OPENROUTER_API_KEY,
-                    model: openRouterModel,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? openRouterModels.map((model) => ({
+              provider: 'openrouter' as const,
+              model,
+              apiKey: env.OPENROUTER_API_KEY,
+              run: () =>
+                callOpenAICompat({
+                  name: 'openrouter',
+                  url: 'https://openrouter.ai/api/v1/chat/completions',
+                  apiKey: env.OPENROUTER_API_KEY,
+                  model,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  maxTokens,
+                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                }),
+            }))
           : []),
         ...(env.COHERE_API_KEY?.trim()
-          ? [
-              {
-                provider: 'cohere' as const,
-                model: cohereModel,
-                apiKey: env.COHERE_API_KEY,
-                run: () =>
-                  callCohereChat({
-                    apiKey: env.COHERE_API_KEY,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    model: cohereModel,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? cohereModels.map((model) => ({
+              provider: 'cohere' as const,
+              model,
+              apiKey: env.COHERE_API_KEY,
+              run: () =>
+                callCohereChat({
+                  apiKey: env.COHERE_API_KEY,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  model,
+                  maxTokens,
+                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                }),
+            }))
           : []),
         ...(env.AI && typeof env.AI.run === 'function'
-          ? [
-              {
-                provider: 'cloudflare-ai' as const,
-                model: cfModel,
-                run: () =>
-                  callCloudflareAI({
-                    ai: env.AI,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    model: cfModel,
-                    maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                  }),
-              },
-            ]
+          ? cfModels.map((model) => ({
+              provider: 'cloudflare-ai' as const,
+              model,
+              run: () =>
+                callCloudflareAI({
+                  ai: env.AI,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  model,
+                  maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
+                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                }),
+            }))
           : []),
       ];
 
@@ -629,7 +663,25 @@ export async function askNovaCascade(
     rotateVoiceProviders: options?.rotateVoiceProviders,
   });
   const errors: string[] = [];
-  for (const step of pipeline) {
+  const turnStartedAt = Date.now();
+  let currentProvider: string | null = null;
+  let sameProvider429Count = 0;
+
+  for (let i = 0; i < pipeline.length; i += 1) {
+    const step = pipeline[i];
+    if (
+      getAttemptCooldownRemainingMs({
+        provider: step.provider,
+        model: step.model,
+        apiKey: step.apiKey,
+      }) > 0
+    ) {
+      continue;
+    }
+    if (step.provider !== currentProvider) {
+      currentProvider = step.provider;
+      sameProvider429Count = 0;
+    }
     try {
       const result = await step.run();
       recordProviderSuccess({
@@ -637,17 +689,32 @@ export async function askNovaCascade(
         model: step.model,
         estimatedTokens: estimatedInputTokens + estimateTokensForText(result.text),
       });
+      recordProviderTelemetryAttempt({
+        provider: step.provider,
+        model: result.model || step.model,
+        outcome: 'ok',
+      });
+      recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
+      recordLastUsedAiModel(step.provider, result.model || step.model);
       return result;
     } catch (err) {
       const errStatus =
         err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
           ? (err as { status: number }).status
           : undefined;
+      if (errStatus === 429) {
+        sameProvider429Count += 1;
+      }
       recordProviderFailure({
         provider: step.provider,
         model: step.model,
         status: errStatus,
         estimatedTokens: estimatedInputTokens,
+      });
+      recordProviderTelemetryAttempt({
+        provider: step.provider,
+        model: step.model,
+        outcome: classifyTelemetryOutcome(err),
       });
       markAiAttemptCooldown({
         provider: step.provider,
@@ -656,8 +723,27 @@ export async function askNovaCascade(
         error: err,
       });
       errors.push(err instanceof Error ? err.message : String(err));
+
+      const next = pipeline[i + 1];
+      if (
+        next &&
+        next.provider === step.provider &&
+        shouldSkipRemainingProviderAttempts({
+          provider: step.provider,
+          currentModel: step.model,
+          nextProvider: next.provider,
+          nextModel: next.model,
+          error: err,
+          sameProvider429Count,
+        })
+      ) {
+        while (i + 1 < pipeline.length && pipeline[i + 1].provider === step.provider) {
+          i += 1;
+        }
+      }
     }
   }
 
+  recordTurnTelemetry({ latencyMs: Date.now() - turnStartedAt });
   throw new Error(`ALL_PROVIDERS_FAILED: ${errors.join(' | ')}`);
 }

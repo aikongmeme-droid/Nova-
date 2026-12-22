@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
-import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
+import {
+  HISTORY_CONTEXT_LIMIT,
+  getActiveAiCooldowns,
+  getLastUsedAiModel,
+  hasAnyAiProviderConfigured,
+  isRetryableAiFailure,
+} from './src/shared/aiFailover';
+import { getProviderTelemetrySnapshot } from './src/shared/providerTelemetry';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
@@ -307,6 +314,10 @@ async function startServer() {
         kv: false,
         ai: false,
       },
+      lastUsed: getLastUsedAiModel(),
+      activeCooldowns: getActiveAiCooldowns(),
+      telemetry: getProviderTelemetrySnapshot(),
+      testMode430: process.env.TEST_MODE_430 === 'true',
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
   });

@@ -1,4 +1,5 @@
 import { Mic, MicOff, Radio, RefreshCw, Square, Volume2 } from 'lucide-react';
+import { sliceCinemaSubtitleWindow } from '../utils/cinemaSubtitles';
 import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
 
 export type NovaVoiceStatus =
@@ -22,6 +23,7 @@ interface MicControllerProps {
   voiceInitPhase: VoiceInitPhase;
   audioLevel: number;
   subtitleText: string;
+  subtitleProgress?: number;
   userSubtitleText?: string;
   showSubtitles: boolean;
   needsTapToHear?: boolean;
@@ -43,6 +45,7 @@ export function MicController({
   voiceInitPhase,
   audioLevel,
   subtitleText,
+  subtitleProgress = 0,
   userSubtitleText = '',
   showSubtitles,
   needsTapToHear = false,
@@ -87,76 +90,63 @@ export function MicController({
     status !== 'speaking' &&
     (needsTapToHear || canReplaySubtitle);
 
+  const visibleNovaWindow = sliceCinemaSubtitleWindow(trimmedNova, subtitleProgress, 16);
+
   return (
     <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-4 sm:px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] pointer-events-none">
-      {/* Cinema-grade translucent subtitles stage — legible over video without covering NOVA's face */}
+      {/* Pure floating cinema subtitles — zero background box, border, or blur; 2–3 streamed pearl lines */}
       {showSubtitleStage && (
         <div
           data-testid="subtitle-bubble"
           aria-live="polite"
-          className="pointer-events-auto mb-5 w-full max-w-xl text-center transition-all duration-300 ease-out"
+          className="pointer-events-none mb-5 w-full max-w-xl text-center transition-opacity duration-300 ease-out"
         >
-          <div className="relative overflow-hidden rounded-[22px] bg-gradient-to-b from-black/52 to-black/74 backdrop-blur-xl border border-white/14 px-5 py-3.5 shadow-[0_14px_48px_rgba(0,0,0,0.62)]">
-            <div
-              aria-hidden="true"
-              className={`absolute inset-x-8 top-0 h-[1px] bg-gradient-to-r from-transparent ${
-                status === 'speaking'
-                  ? 'via-[#24ff82]/75'
-                  : status === 'listening'
-                    ? 'via-emerald-300/55'
-                    : isProcessing
-                      ? 'via-amber-300/65'
-                      : 'via-white/25'
-              } to-transparent`}
-            />
+          {trimmedUser && (
+            <p
+              data-testid="subtitle-user-line"
+              style={{ textShadow: '0 2px 12px rgba(0,0,0,0.45), 0 1px 3px rgba(0,0,0,0.55)' }}
+              className="mb-1 text-[13px] sm:text-[14px] font-normal italic tracking-[0.01em] text-[#FFF8F2]/75 leading-snug line-clamp-1"
+            >
+              {trimmedUser}
+            </p>
+          )}
 
-            {trimmedUser && (
-              <p
-                data-testid="subtitle-user-line"
-                className="mb-1.5 text-[12px] sm:text-[13px] font-normal italic tracking-[0.01em] text-white/68 leading-snug line-clamp-2 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]"
+          {visibleNovaWindow && (
+            <p
+              data-testid="subtitle-nova-line"
+              style={{ textShadow: '0 2px 12px rgba(0,0,0,0.45), 0 1px 3px rgba(0,0,0,0.6)' }}
+              className="text-[17px] sm:text-[20px] font-medium tracking-[0.005em] text-[#FFF8F2] leading-[1.38] text-balance line-clamp-3"
+            >
+              {visibleNovaWindow}
+            </p>
+          )}
+
+          {showReplayAction && needsTapToHear && (
+            <div className="pointer-events-auto mt-2.5 flex justify-center">
+              <button
+                type="button"
+                onClick={onReplaySubtitle}
+                data-testid="subtitle-replay-button"
+                data-tap-to-hear="true"
+                style={{ textShadow: '0 1px 8px rgba(0,0,0,0.55)' }}
+                className="min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#24ff82] hover:text-emerald-200 transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82]"
               >
-                {trimmedUser}
-              </p>
-            )}
+                <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Tap to hear</span>
+              </button>
+            </div>
+          )}
 
-            {trimmedNova && (
-              <p
-                data-testid="subtitle-nova-line"
-                className="text-[16px] sm:text-[19px] font-medium tracking-[-0.01em] text-white leading-[1.42] text-balance drop-shadow-[0_2px_10px_rgba(0,0,0,0.92)]"
-              >
-                {trimmedNova}
-              </p>
-            )}
-
-            {showReplayAction && (
-              <div className="mt-2.5 flex justify-center">
-                <button
-                  type="button"
-                  onClick={onReplaySubtitle}
-                  data-testid="subtitle-replay-button"
-                  data-tap-to-hear={String(needsTapToHear)}
-                  className={`min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide transition-all cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82] ${
-                    needsTapToHear
-                      ? 'bg-[#24ff82] hover:bg-emerald-300 text-[#03120b] shadow-[0_6px_22px_rgba(36,255,130,0.38)]'
-                      : 'bg-white/12 hover:bg-white/22 text-white border border-white/20'
-                  }`}
-                >
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{needsTapToHear ? 'Tap to hear' : 'Listen'}</span>
-                </button>
-              </div>
-            )}
-
-            {ttsError && (
-              <p
-                role="status"
-                data-testid="subtitle-tts-error"
-                className="mt-1.5 text-[11px] font-medium text-amber-300"
-              >
-                {ttsError}
-              </p>
-            )}
-          </div>
+          {ttsError && (
+            <p
+              role="status"
+              data-testid="subtitle-tts-error"
+              style={{ textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}
+              className="mt-1 text-[11px] font-medium text-amber-200/90"
+            >
+              {ttsError}
+            </p>
+          )}
         </div>
       )}
 

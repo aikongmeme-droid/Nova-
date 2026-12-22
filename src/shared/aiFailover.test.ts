@@ -22,18 +22,21 @@ import {
   extractProviderReplyText,
   filterActiveAiAttempts,
   formatFriendlyAiError,
+  getActiveAiCooldowns,
   getAttemptCooldownRemainingMs,
+  getLastUsedAiModel,
   hasAnyAiProviderConfigured,
   isRetryableAiFailure,
   markAiAttemptCooldown,
   parseAiJsonTurnPayload,
+  recordLastUsedAiModel,
   restoreFailedTurnSeconds,
   sanitizeAssistantReplyText,
   shouldSkipRemainingProviderAttempts,
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 4 single-key Groq models first and 3 single-key Gemini models second', () => {
+test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 single-key Gemini models second', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
@@ -44,24 +47,30 @@ test('buildAiChatAttempts strictly runs 4 single-key Groq models first and 3 sin
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
-    'gemini-flash-lite-latest',
     'gemini-3.1-flash-lite',
+    'gemma-4-31b-it',
+    'gemma-4-26b-a4b-it',
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
     'llama-3.1-8b-instant',
     'llama-3.3-70b-versatile',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
     'openai/gpt-oss-20b',
+    'openai/gpt-oss-120b',
     'qwen/qwen3-32b',
   ]);
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-4-hydrogen');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3000);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2500);
   assert.equal(GROQ_FAST_TIMEOUT_MS, 2500);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3000);
-  assert.equal(attempts.length, 7);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 2500);
+  assert.equal(attempts.length, 13);
 
-  // First 4 attempts: ultra-fast single-key Groq free-tier cascade
+  // First 6 attempts: ultra-fast single-key Groq free-tier cascade
   assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'single-groq-key');
@@ -70,33 +79,26 @@ test('buildAiChatAttempts strictly runs 4 single-key Groq models first and 3 sin
   assert.equal(attempts[0].timeoutMs, 2500);
 
   assert.equal(attempts[1].provider, 'groq');
-  assert.equal(attempts[1].label, 'groq_secondary');
   assert.equal(attempts[1].model, 'llama-3.3-70b-versatile');
+  assert.equal(attempts[2].model, 'meta-llama/llama-4-scout-17b-16e-instruct');
+  assert.equal(attempts[3].model, 'openai/gpt-oss-20b');
+  assert.equal(attempts[4].model, 'openai/gpt-oss-120b');
+  assert.equal(attempts[5].model, 'qwen/qwen3-32b');
 
-  assert.equal(attempts[2].provider, 'groq');
-  assert.equal(attempts[2].label, 'groq_tertiary');
-  assert.equal(attempts[2].model, 'openai/gpt-oss-20b');
-
-  assert.equal(attempts[3].provider, 'groq');
-  assert.equal(attempts[3].label, 'groq_quaternary');
-  assert.equal(attempts[3].model, 'qwen/qwen3-32b');
-
-  // Next 3 attempts: single-key Gemini free-tier cascade
-  assert.equal(attempts[4].provider, 'gemini');
-  assert.equal(attempts[4].usedKey, 'key2');
-  assert.equal(attempts[4].apiKey, 'single-gemini-key');
-  assert.equal(attempts[4].label, 'primary');
-  assert.equal(attempts[4].model, 'gemini-3.5-flash-lite');
-  assert.equal(attempts[4].timeoutMs, 3000);
-
-  assert.equal(attempts[5].provider, 'gemini');
-  assert.equal(attempts[5].usedKey, 'key2');
-  assert.equal(attempts[5].label, 'gemini_secondary');
-  assert.equal(attempts[5].model, 'gemini-flash-lite-latest');
-
+  // Next 7 attempts: single-key Gemini free-tier cascade
   assert.equal(attempts[6].provider, 'gemini');
-  assert.equal(attempts[6].label, 'gemini_tertiary');
-  assert.equal(attempts[6].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[6].usedKey, 'key2');
+  assert.equal(attempts[6].apiKey, 'single-gemini-key');
+  assert.equal(attempts[6].label, 'primary');
+  assert.equal(attempts[6].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[6].timeoutMs, 2500);
+
+  assert.equal(attempts[7].model, 'gemini-3.8-flash');
+  assert.equal(attempts[8].model, 'gemini-3.6-flash');
+  assert.equal(attempts[9].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[10].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[11].model, 'gemma-4-31b-it');
+  assert.equal(attempts[12].model, 'gemma-4-26b-a4b-it');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -104,25 +106,28 @@ test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_K
     GROQ_API_KEY: 'only-groq-key',
   });
 
-  assert.equal(attempts.length, 4);
+  assert.equal(attempts.length, 6);
   assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'only-groq-key');
   assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[3].model, 'qwen/qwen3-32b');
+  assert.equal(attempts[5].model, 'qwen/qwen3-32b');
 });
 
-test('buildAiChatAttempts adds all 3 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
+test('buildAiChatAttempts adds all 7 Gemini free-tier models on single GEMINI_API_KEY when GROQ_API_KEY is absent', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'only-primary-key',
   });
 
-  assert.equal(attempts.length, 3);
+  assert.equal(attempts.length, 7);
   assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
-  assert.equal(attempts[2].label, 'gemini_tertiary');
-  assert.equal(attempts[2].apiKey, 'only-primary-key');
-  assert.equal(attempts[2].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[3].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[6].provider, 'gemini');
+  if (attempts[6].provider === 'gemini') {
+    assert.equal(attempts[6].apiKey, 'only-primary-key');
+  }
+  assert.equal(attempts[6].model, 'gemma-4-26b-a4b-it');
 });
 
 test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {
@@ -263,12 +268,13 @@ test('hasAnyAiProviderConfigured detects single GEMINI_API_KEY or GROQ_API_KEY',
   assert.equal(hasAnyAiProviderConfigured({ GROQ_API_KEY: 'gk' }), true);
 });
 
-test('isRetryableAiFailure identifies 404, 503, 429, 504, timeouts, and unavailable upstream states', () => {
+test('isRetryableAiFailure identifies 400, 404, 503, 429, 504, timeouts, and unavailable upstream states', () => {
+  assert.equal(isRetryableAiFailure(400), true);
   assert.equal(isRetryableAiFailure(404), true);
   assert.equal(isRetryableAiFailure(503), true);
   assert.equal(isRetryableAiFailure(429), true);
   assert.equal(isRetryableAiFailure(504), true);
-  assert.equal(isRetryableAiFailure(400), false);
+  assert.equal(isRetryableAiFailure(422), false);
   assert.equal(
     isRetryableAiFailure(new Error('Gemini API error 404: model_not_found')),
     true
@@ -281,8 +287,8 @@ test('isRetryableAiFailure identifies 404, 503, 429, 504, timeouts, and unavaila
     isRetryableAiFailure(new Error('Gemini API error 429: RESOURCE_EXHAUSTED quota exceeded')),
     true
   );
-  assert.equal(isRetryableAiFailure(new Error('AI_TIMEOUT: Upstream request exceeded 14000ms')), true);
-  assert.equal(isRetryableAiFailure(new Error('Invalid JSON argument (400)')), false);
+  assert.equal(isRetryableAiFailure(new Error('AI_TIMEOUT: Upstream request exceeded 2500ms')), true);
+  assert.equal(isRetryableAiFailure(new Error('Invalid JSON argument (400)')), true);
 });
 
 test('formatFriendlyAiError strips raw JSON payloads, stack traces, and upstream URLs', () => {
@@ -431,10 +437,10 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
       MISTRAL_API_KEY: 'mis-key',
     });
 
-    // 429 on gemini-3.5-flash-lite cools down ONLY that model
+    // 429 on gemini-4-hydrogen cools down ONLY that model
     markAiAttemptCooldown({
       provider: 'gemini',
-      model: 'gemini-3.5-flash-lite',
+      model: 'gemini-4-hydrogen',
       apiKey: 'gem-key',
       error: Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 }),
       nowMs: t0,
@@ -442,13 +448,23 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
     const afterModel429 = filterActiveAiAttempts(attempts, t0 + 5000);
     assert.equal(afterModel429[0].model, 'llama-3.1-8b-instant');
     assert.equal(
-      afterModel429.some((a) => a.model === 'gemini-3.5-flash-lite'),
+      afterModel429.some((a) => a.model === 'gemini-4-hydrogen'),
       false
     );
     assert.equal(
-      afterModel429.some((a) => a.model === 'gemini-flash-lite-latest'),
+      afterModel429.some((a) => a.model === 'gemini-3.8-flash'),
       true
     );
+
+    const active = getActiveAiCooldowns(t0 + 5000);
+    assert.ok(active.some((c) => c.provider === 'gemini' && c.model === 'gemini-4-hydrogen' && c.remainingMs > 0));
+
+    recordLastUsedAiModel('gemini', 'gemini-3.5-flash-lite', t0 + 6000);
+    assert.deepEqual(getLastUsedAiModel(), {
+      provider: 'gemini',
+      model: 'gemini-3.5-flash-lite',
+      at: t0 + 6000,
+    });
 
     // 401 on groq cools down ALL groq models for that key
     markAiAttemptCooldown({

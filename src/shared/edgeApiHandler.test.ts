@@ -125,7 +125,7 @@ test('POST /api/live-token mints ephemeral token without exposing GEMINI_API_KEY
   assert.equal(fallbackData.fallbackRequired, true);
 });
 
-test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
+test('POST /api/chat runs all 6 Groq models sequentially on 429/503 without charging minutes on failure', async () => {
   const env: EdgeApiEnv = {
     NOVA_KV: createMemoryKv(),
     SESSION_SECRET: 'test-secret-123',
@@ -143,7 +143,7 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
       messages?: Array<{ role: string; content: string }>;
     };
     calledModels.push(parsed.model || '');
-    if (calledModels.length <= 3) {
+    if (calledModels.length <= 5) {
       return new Response('rate limit / overloaded', {
         status: calledModels.length === 1 ? 429 : 503,
       });
@@ -197,7 +197,9 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
       'llama-3.3-70b-versatile',
+      'meta-llama/llama-4-scout-17b-16e-instruct',
       'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
       'qwen/qwen3-32b',
     ]);
     assert.ok(seenMessagesCount <= 10);
@@ -206,7 +208,9 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     for (const k of [
       'cooldown:groq:llama-3.1-8b-instant',
       'cooldown:groq:llama-3.3-70b-versatile',
+      'cooldown:groq:meta-llama/llama-4-scout-17b-16e-instruct',
       'cooldown:groq:openai/gpt-oss-20b',
+      'cooldown:groq:openai/gpt-oss-120b',
       'cooldown:groq:qwen/qwen3-32b',
     ]) {
       await env.NOVA_KV!.delete(k);
@@ -246,7 +250,9 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
       'llama-3.3-70b-versatile',
+      'meta-llama/llama-4-scout-17b-16e-instruct',
       'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
       'qwen/qwen3-32b',
     ]);
   } finally {
@@ -332,11 +338,11 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
     };
     assert.equal(json.ok, true);
     assert.equal(json.persistenceDeferred, true);
-    // Only KV cooldown entries (for the 2 failed 503 models) may be written; user profile record is NOT written
+    // Only KV cooldown entries (for the 4 failed 503 models before gemini-3.1-flash-lite) and 1 telemetry snapshot may be written; user profile record is NOT written
     const userRaw = JSON.parse((await baseKv.get(`user:${sess.userId}`)) || '{}') as { history?: unknown[] };
     assert.equal(userRaw.history?.length ?? 0, 0);
-    assert.equal(callNum, 3);
-    assert.equal(putCount, 2);
+    assert.equal(callNum, 5);
+    assert.equal(putCount, 5);
     assert.equal(json.history.length, 0);
     const capturedPayload = tertiaryPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
@@ -345,7 +351,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, 'application/json');
     assert.equal(genCfg.thinkingConfig, undefined);
-    assert.equal(genCfg.maxOutputTokens, 160);
+    assert.equal(genCfg.maxOutputTokens, 360);
   } finally {
     globalThis.fetch = originalFetch;
   }
