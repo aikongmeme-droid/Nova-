@@ -19,8 +19,8 @@ import {
   resolveNovaMode,
 } from './billing';
 
-test('daily 430-minute free allowance resets every 24 hours while preserving paid minutes', () => {
-  assert.equal(DAILY_FREE_SECONDS, 25800);
+test('daily 20-minute free allowance resets every 24 hours while preserving paid minutes', () => {
+  assert.equal(DAILY_FREE_SECONDS, 1200);
   const t0 = 1_760_000_000_000;
   const exhausted = {
     userId: 'u1',
@@ -37,22 +37,22 @@ test('daily 430-minute free allowance resets every 24 hours while preserving pai
   assert.equal(getSecondsUntilDailyReset(before24h, t0 + 3_600_000), 23 * 3600);
   assert.equal(format24hCountdown(23 * 3600), '23:00:00');
 
-  // After 24h completes: 430 free minutes (25800s) credit again, paid minutes untouched, new 24h cycle begins
+  // After 24h completes: 20 free minutes (1200s) credit again, paid minutes untouched, new 24h cycle begins
   const after24h = refreshDailyAllowance(
     exhausted,
     '2026-11-16',
     t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000
   );
-  assert.equal(after24h.freeSecondsRemaining, 25800);
+  assert.equal(after24h.freeSecondsRemaining, 1200);
   assert.equal(after24h.paidSecondsRemaining, 1200);
   assert.equal(canActivateMicrophone(after24h), true);
   assert.equal(resolveNovaMode(after24h), 'VOICE_FREE');
   assert.equal(
     enrichBalanceState(after24h, t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000).totalSecondsRemaining,
-    27000
+    2400
   );
 
-  // If unused free minutes remained (e.g. 600s free + 1200s paid), 24h resets leftover free and grants fresh 430m (25800s), keeping paid untouched
+  // If unused free minutes remained (e.g. 600s free + 1200s paid), 24h resets leftover free and grants fresh 20m (1200s), keeping paid untouched
   const withLeftoverFree = {
     userId: 'u2',
     lastResetDate: '2026-11-15',
@@ -65,7 +65,7 @@ test('daily 430-minute free allowance resets every 24 hours while preserving pai
     '2026-11-16',
     t0 + DAILY_FREE_RESET_INTERVAL_MS + 1000
   );
-  assert.equal(resetLeftover.freeSecondsRemaining, 25800);
+  assert.equal(resetLeftover.freeSecondsRemaining, 1200);
   assert.equal(resetLeftover.paidSecondsRemaining, 1200);
 });
 
@@ -99,7 +99,7 @@ test('deductUsageSeconds consumes free seconds first, then paid seconds, and nev
   assert.equal(zeroDeduct.paidDeductedSeconds, 0);
   assert.equal(zeroDeduct.nextBalance.freeSecondsRemaining, 10);
 
-  // Legacy/KV record with lastFreeResetAt > 24h ago resets free=25800 and keeps 100m (6000s) paid intact
+  // Legacy/KV record with lastFreeResetAt > 24h ago resets free=1200 and keeps 100m (6000s) paid intact
   const oldMs = 1_760_000_000_000;
   const legacy24h = refreshDailyAllowance(
     {
@@ -112,7 +112,7 @@ test('deductUsageSeconds consumes free seconds first, then paid seconds, and nev
     '2026-11-16',
     oldMs + DAILY_FREE_RESET_INTERVAL_MS + 5000
   );
-  assert.equal(legacy24h.freeSecondsRemaining, 25800);
+  assert.equal(legacy24h.freeSecondsRemaining, 1200);
   assert.equal(legacy24h.paidSecondsRemaining, 6000);
   assert.equal(legacy24h.lastFreeResetAt, oldMs + DAILY_FREE_RESET_INTERVAL_MS + 5000);
 });
@@ -164,16 +164,16 @@ test('getLocalDateKey clamps invalid timezone offsets safely', () => {
   assert.equal(getLocalDateKey(-99999, date), '2026-11-17');
 });
 
-test('resolveDailyFreePlan & refreshDailyAllowance grant 430m Days 1-3 and switch to 5m on Day 4+ without touching paid minutes', () => {
+test('resolveDailyFreePlan & refreshDailyAllowance grant 20m Days 1-3 and switch to 5m on Day 4+ without touching paid minutes', () => {
   const firstSeen = 1_760_000_000_000;
-  assert.equal(FIRST_3_DAYS_FREE_SECONDS, 25800);
+  assert.equal(FIRST_3_DAYS_FREE_SECONDS, 1200);
   assert.equal(AFTER_3_DAYS_FREE_SECONDS, 300);
 
-  // Day 1, Day 2, Day 3 -> 430 minutes (25800s)
+  // Day 1, Day 2, Day 3 -> 20 minutes (1200s)
   assert.equal(resolveDailyFreePlan(firstSeen, firstSeen).dayNumber, 1);
-  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen).dailyFreeSeconds, 25800);
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen).dailyFreeSeconds, 1200);
   assert.equal(resolveDailyFreePlan(firstSeen, firstSeen + 2 * DAILY_FREE_RESET_INTERVAL_MS).dayNumber, 3);
-  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen + 2 * DAILY_FREE_RESET_INTERVAL_MS).dailyFreeSeconds, 25800);
+  assert.equal(resolveDailyFreePlan(firstSeen, firstSeen + 2 * DAILY_FREE_RESET_INTERVAL_MS).dailyFreeSeconds, 1200);
 
   // Day 4+ -> 5 minutes (300s)
   const day4Now = firstSeen + 3 * DAILY_FREE_RESET_INTERVAL_MS + 10_000;

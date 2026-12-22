@@ -317,6 +317,7 @@ async function startServer() {
       lastUsed: getLastUsedAiModel(),
       activeCooldowns: getActiveAiCooldowns(),
       telemetry: getProviderTelemetrySnapshot(),
+      testMode430: process.env.TEST_MODE_430 === 'true',
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
   });

@@ -141,15 +141,15 @@ test('migrations/0001_init.sql and ensureD1Schema create exact 10-column users t
   await ensureD1Schema(d1);
 });
 
-test('D1 pure rollover & deduction rules: Days 1-3 (430m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and permanent profile fields', () => {
+test('D1 pure rollover & deduction rules: Days 1-3 (20m) vs Day 4+ (5m), daily_used_seconds priority, permanent purchased_seconds, and permanent profile fields', () => {
   const day1Date = '2026-12-01';
   const day1Ms = Date.UTC(2026, 11, 1, 10, 0, 0);
   const regIso = new Date(day1Ms).toISOString();
 
-  // Days 1..3 = 25800s (430m), Day 4+ = 300s (5m)
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-01').dailyFreeSeconds, 25800);
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-02').dailyFreeSeconds, 25800);
-  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-03').dailyFreeSeconds, 25800);
+  // Days 1..3 = 1200s (20m), Day 4+ = 300s (5m)
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-01').dailyFreeSeconds, 1200);
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-02').dailyFreeSeconds, 1200);
+  assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-03').dailyFreeSeconds, 1200);
   assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-04').dailyFreeSeconds, 300);
   assert.equal(resolveD1DailyFreeAllowance(regIso, '2026-12-10').dailyFreeSeconds, 300);
 
@@ -166,12 +166,12 @@ test('D1 pure rollover & deduction rules: Days 1-3 (430m) vs Day 4+ (5m), daily_
     blocked: 0,
   };
 
-  // Spend 25900s on Day 1: 25800s from free daily limit + 100s from purchased_seconds
-  const deducted = deductD1UsageSeconds(row, 25900, day1Date, day1Ms + 1000_000);
+  // Spend 1300s on Day 1: 1200s from free daily limit + 100s from purchased_seconds
+  const deducted = deductD1UsageSeconds(row, 1300, day1Date, day1Ms + 1000_000);
   row = deducted.nextRow;
-  assert.equal(deducted.freeDeductedSeconds, 25800);
+  assert.equal(deducted.freeDeductedSeconds, 1200);
   assert.equal(deducted.paidDeductedSeconds, 100);
-  assert.equal(row.daily_used_seconds, 25800);
+  assert.equal(row.daily_used_seconds, 1200);
   assert.equal(row.purchased_seconds, 2900);
   assert.equal(deducted.freeSecondsRemaining, 0);
   assert.equal(deducted.purchasedSecondsRemaining, 2900);
@@ -303,8 +303,8 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
       history: unknown[];
     };
     assert.equal(sessionJson.d1Bound, true);
-    assert.equal(sessionJson.dailyFreeMinutes, 430);
-    assert.equal(sessionJson.freeSecondsLeft, 25800);
+    assert.equal(sessionJson.dailyFreeMinutes, 20);
+    assert.equal(sessionJson.freeSecondsLeft, 1200);
     assert.equal(sessionJson.paidSecondsLeft, 0);
     assert.equal(sessionJson.history.length, 0);
 
@@ -450,7 +450,7 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
       history: unknown[];
     };
     assert.equal(reenterJson.dailyUsedSeconds, 210);
-    assert.equal(reenterJson.freeSecondsLeft, 25590);
+    assert.equal(reenterJson.freeSecondsLeft, 990);
     assert.equal(reenterJson.nativeLanguage, 'en');
     assert.equal(reenterJson.practiceLanguage, 'uz-UZ');
     assert.equal(reenterJson.history.length, 0);
