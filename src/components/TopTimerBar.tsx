@@ -17,7 +17,6 @@ interface TopTimerBarProps {
   onDailyResetReached?: () => void;
   onOpenHistory: () => void;
   onOpenBuyModal: () => void;
-  testMode430Active?: boolean;
 }
 
 function formatCompactBalanceDuration(totalSeconds: number): string {
@@ -41,7 +40,6 @@ export function TopTimerBar({
   onDailyResetReached,
   onOpenHistory,
   onOpenBuyModal,
-  testMode430Active = false,
 }: TopTimerBarProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const triggeredResetAtRef = useRef<number | null>(null);
@@ -122,19 +120,6 @@ export function TopTimerBar({
         >
           {isLoadingBalance ? (
             <span>Loading balance...</span>
-          ) : testMode430Active ? (
-            <>
-              <span
-                data-testid="test-mode-430-badge"
-                className="whitespace-nowrap text-cyan-300 font-semibold"
-              >
-                TEST 430m
-              </span>
-              <span aria-hidden="true" className="text-white/45">
-                ·
-              </span>
-              <span className="whitespace-nowrap">Local only</span>
-            </>
           ) : (
             <>
               <span className="whitespace-nowrap">Free: {freeLabel}</span>

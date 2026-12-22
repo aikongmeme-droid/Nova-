@@ -1,7 +1,7 @@
-export const DAILY_FREE_MINUTES = 15;
-export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 900 seconds (Days 1-3)
-export const FIRST_3_DAYS_FREE_MINUTES = 15;
-export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 900 seconds
+export const DAILY_FREE_MINUTES = 430;
+export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 25800 seconds (Days 1-3)
+export const FIRST_3_DAYS_FREE_MINUTES = 430;
+export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 25800 seconds
 export const AFTER_3_DAYS_FREE_MINUTES = 5;
 export const AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60; // 300 seconds
 export const DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -42,7 +42,7 @@ export const FREE_TRIAL_MAX_DAYS = 30;
 
 /**
  * Calculates the user's current day number since first entry and their 24h free minute allowance:
- * - Days 1–3 (`dayNumber <= 3`): 15 free minutes (900s) every 24h
+ * - Days 1–3 (`dayNumber <= 3`): 430 free minutes (25800s) every 24h
  * - Days 4–30 (`dayNumber <= 30`): 5 free minutes (300s) every 24h
  * - Day 31+ (`dayNumber > 30`): 0 free minutes (free daily allowance ends; purchased minutes never expire)
  */

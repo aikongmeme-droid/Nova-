@@ -98,15 +98,6 @@ import {
   mapVoiceStateToUiStatus,
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
-import {
-  type TestMode430State,
-  createDisabledTestMode430State,
-  createTestMode430State,
-  isTestMode430Active,
-  loadTestMode430State,
-  saveTestMode430State,
-  tickTestMode430Seconds,
-} from './utils/testMode430';
 
 const ACTIVE_CALL_SYNC_INTERVAL_MS = 18_000;
 const BUFFER_SYNC_INTERVAL_MS = 240_000;
@@ -213,10 +204,6 @@ export default function App() {
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
-  const [testMode430, setTestMode430] = useState<TestMode430State | null>(() =>
-    loadTestMode430State()
-  );
-  const testMode430Ref = useRef<TestMode430State | null>(testMode430);
 
   // Web Speech API controller, single fallback MediaRecorder, & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
@@ -264,32 +251,6 @@ export default function App() {
   useEffect(() => {
     balanceRef.current = balance;
   }, [balance]);
-
-  useEffect(() => {
-    testMode430Ref.current = testMode430;
-  }, [testMode430]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetch('/api/health', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { testMode430?: boolean } | null) => {
-        if (cancelled || !data?.testMode430) return;
-        setTestMode430((prev) => {
-          if (prev && (prev.userDisabled || isTestMode430Active(prev))) {
-            return prev;
-          }
-          const created = createTestMode430State();
-          saveTestMode430State(created);
-          testMode430Ref.current = created;
-          return created;
-        });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     currentEmotionRef.current = emotionId;
@@ -417,13 +378,6 @@ export default function App() {
         !stateHydratedRef.current ||
         (!id.sessionToken && !id.tgInitData && !id.telegramUserId)
       ) {
-        return;
-      }
-
-      if (isTestMode430Active(testMode430Ref.current)) {
-        // Test Mode 430m is strictly local-only: never deduct or overwrite real DB/Stars balance
-        callElapsedSecondsRef.current = 0;
-        hasUnsyncedStateRef.current = false;
         return;
       }
 
@@ -662,11 +616,8 @@ export default function App() {
 
   const dispatchVoiceEvent = useCallback(
     (event: VoiceLoopEvent) => {
-      const effectiveRemaining = isTestMode430Active(testMode430Ref.current)
-        ? testMode430Ref.current?.remainingSeconds ?? 0
-        : balanceRef.current.totalSecondsRemaining;
       const nextState = transitionVoiceLoopState(voiceStateRef.current, event, {
-        totalSecondsRemaining: effectiveRemaining,
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
         stopRequested: !isActiveRef.current && event.type !== 'START_SESSION' && event.type !== 'REQUEST_PERMISSION',
         fallbackActive: voiceModeRef.current === 'manual_fallback',
       });
@@ -1097,16 +1048,6 @@ export default function App() {
     if (!isMicBillingActive) return;
 
     const tick = window.setInterval(() => {
-      if (isTestMode430Active(testMode430Ref.current)) {
-        setTestMode430((prev) => {
-          if (!prev || !isTestMode430Active(prev)) return prev;
-          const next = tickTestMode430Seconds(prev, 1);
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          return next;
-        });
-        return;
-      }
       if (inFlightTurnCountRef.current > 0) {
         heldTurnSecondsRef.current += 1;
       } else {
@@ -1140,19 +1081,14 @@ export default function App() {
     return () => window.clearInterval(tick);
   }, [isMicBillingActive]);
 
-  const testMode430Active = isTestMode430Active(testMode430);
-  const displayedTotalSeconds = testMode430Active
-    ? testMode430?.remainingSeconds ?? 0
-    : balance.totalSecondsRemaining;
-
   useEffect(() => {
-    if (!balanceLoaded || displayedTotalSeconds > 0) return;
+    if (!balanceLoaded || balance.totalSecondsRemaining > 0) return;
     if (!isActiveRef.current) return;
 
     stopAllAudioPipeline();
     setAutoCheckoutPackageId(null);
     setStarsModalOpen(true);
-  }, [balanceLoaded, displayedTotalSeconds, stopAllAudioPipeline]);
+  }, [balanceLoaded, balance.totalSecondsRemaining, stopAllAudioPipeline]);
 
   // Automatically disconnect microphone if user remains silent for more than 30 seconds while listening
   useEffect(() => {
@@ -1448,16 +1384,13 @@ export default function App() {
       const hintLanguage = requestLockedLang || fallbackSpeakLang;
       // Fast path: request inline server TTS on the SAME /api/chat round-trip whenever
       // server voice is locked/needed so Nova starts speaking immediately without a 2nd HTTP wait.
-      const test430Active = isTestMode430Active(testMode430Ref.current);
       const shouldGenerateServerVoice =
         Boolean(payload.fromVoiceSession) &&
-        (test430Active
-          ? (testMode430Ref.current?.remainingSeconds ?? 0) > 0
-          : balanceRef.current.totalSecondsRemaining > 0) &&
+        balanceRef.current.totalSecondsRemaining > 0 &&
         (!isSpeechSynthesisSupported() ||
           webViewTtsNeedsServerRef.current ||
           lockedVoiceEngineRef.current === 'server');
-      const trackVoiceBilling = Boolean(payload.fromVoiceSession) && !test430Active;
+      const trackVoiceBilling = Boolean(payload.fromVoiceSession);
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
       if (trackVoiceBilling) {
@@ -1980,9 +1913,6 @@ export default function App() {
   );
 
   const startServerBillingSession = useCallback(async (mySeq: number) => {
-    if (isTestMode430Active(testMode430Ref.current)) {
-      return;
-    }
     if (
       !identityRef.current.sessionToken &&
       !identityRef.current.tgInitData &&
@@ -2042,10 +1972,7 @@ export default function App() {
 
   const startVoiceConversation = useCallback(async () => {
     dismissMicToast();
-    const canStartInTest =
-      isTestMode430Active(testMode430Ref.current) &&
-      (testMode430Ref.current?.remainingSeconds ?? 0) > 0;
-    if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
+    if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2237,9 +2164,7 @@ export default function App() {
             if (
               isActiveRef.current &&
               voiceSessionSeqRef.current === mySeq &&
-              (isTestMode430Active(testMode430Ref.current)
-                ? (testMode430Ref.current?.remainingSeconds ?? 0) > 0
-                : balanceRef.current.totalSecondsRemaining > 0) &&
+              balanceRef.current.totalSecondsRemaining > 0 &&
               statusRef.current !== 'muted' &&
               statusRef.current !== 'paused' &&
               statusRef.current !== 'microphone_busy'
@@ -2528,12 +2453,9 @@ export default function App() {
 
   const handleToggleMic = useCallback(() => {
     if (!balanceLoaded || !stateHydratedRef.current) return;
-    const canStartInTest =
-      isTestMode430Active(testMode430Ref.current) &&
-      (testMode430Ref.current?.remainingSeconds ?? 0) > 0;
     if (isMicActive || isActiveRef.current) {
       stopAllAudioPipeline();
-    } else if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
+    } else if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2663,9 +2585,7 @@ export default function App() {
   ]);
 
   const mode: NovaMode = resolveNovaMode(balance);
-  const timeExhausted =
-    balanceLoaded &&
-    (testMode430Active ? displayedTotalSeconds <= 0 : mode === 'TEXT_ONLY');
+  const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
   const handleClearDeviceHistory = useCallback(() => {
     historyRef.current = [];
@@ -2736,14 +2656,13 @@ export default function App() {
 
       {/* Top-left large bright green timer + top-right Buy Minutes button */}
       <TopTimerBar
-        totalSecondsRemaining={displayedTotalSeconds}
+        totalSecondsRemaining={balance.totalSecondsRemaining}
         freeSecondsRemaining={balance.freeSecondsRemaining}
         paidSecondsRemaining={balance.paidSecondsRemaining}
         dailyFreeMinutes={balance.dailyFreeMinutes}
         nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
-        testMode430Active={testMode430Active}
         onDailyResetReached={() => void refreshHistoryFromServer()}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
@@ -2843,22 +2762,6 @@ export default function App() {
         freeSecondsRemaining={balance.freeSecondsRemaining}
         paidSecondsRemaining={balance.paidSecondsRemaining}
         purchaseHistory={purchaseHistory}
-        testMode430Enabled={testMode430Active}
-        testMode430RemainingSeconds={testMode430?.remainingSeconds ?? 0}
-        onToggleTestMode430={(enabled) => {
-          const next = enabled
-            ? createTestMode430State()
-            : createDisabledTestMode430State();
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          setTestMode430(next);
-        }}
-        onResetTestMode430={() => {
-          const next = createTestMode430State();
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          setTestMode430(next);
-        }}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);

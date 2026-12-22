@@ -246,7 +246,7 @@ test('POST /api/chat runs all 6 Groq models sequentially on 429/503 without char
     };
     assert.equal(failData.ok, false);
     assert.equal(failData.minutesDeducted, false);
-    assert.equal(failData.balance?.totalSecondsRemaining, 900);
+    assert.equal(failData.balance?.totalSecondsRemaining, 25800);
     assert.deepEqual(calledModels, [
       'llama-3.1-8b-instant',
       'llama-3.3-70b-versatile',
@@ -417,7 +417,7 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
   };
   // Device-only history: KV keeps history empty while still saving language & memories
   assert.equal(data.history.length, 0);
-  assert.equal(data.balance.totalSecondsRemaining, 895);
+  assert.equal(data.balance.totalSecondsRemaining, 25795);
   assert.equal(data.settings.lockedLanguage, 'ru-RU');
   assert.ok(data.memories.some((m) => m.fact.toLowerCase().includes('амир')));
 });

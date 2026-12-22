@@ -11,7 +11,6 @@ interface HealthTelemetryResponse {
   lastUsed?: { provider: string; model: string; at: number } | null;
   activeCooldowns?: Array<{ provider: string; model: string; remainingMs: number }>;
   telemetry?: ProviderTelemetrySnapshot;
-  testMode430?: boolean;
 }
 
 interface DeviceHistoryDrawerProps {
@@ -25,10 +24,6 @@ interface DeviceHistoryDrawerProps {
   paidSecondsRemaining: number;
   purchaseHistory: PurchaseLedgerItem[];
   onOpenBuyModal: () => void;
-  testMode430Enabled?: boolean;
-  testMode430RemainingSeconds?: number;
-  onToggleTestMode430?: (enabled: boolean) => void;
-  onResetTestMode430?: () => void;
 }
 
 type DrawerTab = 'device' | 'ledger';
@@ -71,10 +66,6 @@ export function DeviceHistoryDrawer({
   paidSecondsRemaining,
   purchaseHistory,
   onOpenBuyModal,
-  testMode430Enabled = false,
-  testMode430RemainingSeconds = 0,
-  onToggleTestMode430,
-  onResetTestMode430,
 }: DeviceHistoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>('device');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -280,7 +271,7 @@ export function DeviceHistoryDrawer({
                   <span>First seen: {formatFirstSeenDate(firstSeenTimestamp)}</span>
                 </div>
                 <p className="text-[11px] text-white/50 leading-relaxed">
-                  Days 1–3 include 15 free min/day. Days 4–30 include 5 free min/day. After Day 30, free daily allowance ends. Free minutes are always used before purchased minutes.
+                  Days 1–3 include 430 free min/day. Days 4–30 include 5 free min/day. After Day 30, free daily allowance ends. Free minutes are always used before purchased minutes.
                 </p>
               </div>
 
@@ -338,7 +329,7 @@ export function DeviceHistoryDrawer({
                 )}
               </div>
 
-              {/* Compact collapsible Test Telemetry & 430-min Soak Test section */}
+              {/* Compact collapsible Test Telemetry section */}
               <div className="rounded-xl bg-white/4 border border-white/10 overflow-hidden">
                 <button
                   type="button"
@@ -350,11 +341,6 @@ export function DeviceHistoryDrawer({
                   <span className="flex items-center gap-2">
                     <Activity className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
                     <span>Test Telemetry</span>
-                    {testMode430Enabled && (
-                      <span className="text-[10px] font-semibold text-cyan-200 uppercase tracking-wider">
-                        430m on
-                      </span>
-                    )}
                   </span>
                   <ChevronDown
                     className={`w-4 h-4 text-white/55 transition-transform ${
@@ -369,52 +355,6 @@ export function DeviceHistoryDrawer({
                     data-testid="test-telemetry-panel"
                     className="px-3.5 pb-3.5 pt-2 border-t border-white/10 space-y-3 text-xs"
                   >
-                    {/* Owner-only 430-minute local soak test toggle */}
-                    {onToggleTestMode430 && (
-                      <div className="rounded-lg bg-black/35 border border-white/10 p-2.5 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-semibold text-white/90">
-                              430-Min Test Mode
-                            </div>
-                            <div className="text-[10px] text-white/50 leading-snug">
-                              Local 24h countdown only. Never modifies DB or Stars ledger.
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={testMode430Enabled}
-                            data-testid="toggle-test-mode-430"
-                            onClick={() => onToggleTestMode430(!testMode430Enabled)}
-                            className={`min-h-[32px] px-3 rounded-lg text-[11px] font-semibold shrink-0 border transition-colors cursor-pointer ${
-                              testMode430Enabled
-                                ? 'bg-cyan-400/25 border-cyan-300/50 text-cyan-100'
-                                : 'bg-white/8 border-white/15 text-white/75 hover:text-white'
-                            }`}
-                          >
-                            {testMode430Enabled ? 'ON' : 'OFF'}
-                          </button>
-                        </div>
-                        {testMode430Enabled && (
-                          <div className="flex items-center justify-between text-[11px] text-cyan-200 tabular-nums">
-                            <span>
-                              Remaining: {formatCountdownSeconds(Math.max(0, testMode430RemainingSeconds))}
-                            </span>
-                            {onResetTestMode430 && (
-                              <button
-                                type="button"
-                                onClick={onResetTestMode430}
-                                className="text-[11px] text-white/70 hover:text-white underline cursor-pointer"
-                              >
-                                Reset 430m
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
                     {/* Summary stats */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-3 tabular-nums text-[11px] text-white/75">

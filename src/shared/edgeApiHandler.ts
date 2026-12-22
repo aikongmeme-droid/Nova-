@@ -198,7 +198,6 @@ export interface EdgeApiEnv {
   NOVA_PHOTO_FILE_ID?: string;
   NOVA_PHOTO_URL?: string;
   NOVA_MINI_APP_URL?: string;
-  TEST_MODE_430?: string;
   DAILY_INACTIVE_HOURS?: string | number;
   CRON_SECRET?: string;
   APP_URL?: string;
@@ -2968,7 +2967,6 @@ export async function handleEdgeApiRequest(
       lastUsed: getLastUsedAiModel(),
       activeCooldowns: getActiveAiCooldowns(),
       telemetry,
-      testMode430: env.TEST_MODE_430 === 'true',
     });
   }
 
