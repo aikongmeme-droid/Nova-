@@ -18,6 +18,7 @@ import {
   extractNumericTelegramUserId,
   resolveTelegramBotToken,
 } from './src/shared/telegramStars';
+import { toPurchaseLedgerItems } from './src/shared/userStateTypes';
 import {
   addUserMemoryFact,
   appendMessage,
@@ -207,12 +208,14 @@ function buildNodeUnifiedUserState(
     didDailyReset = balMeta.didDailyReset;
   }
   const settings = getUserSettings(userId);
-  const history = getRecentMessages(userId, 1500);
   const memories = getUserMemories(userId, 100);
   const payments = getAllPaymentOrdersForUser(userId, 300);
   const operations = getPaidOrdersForUser(userId, 300);
   const purchases = getPurchasesForUser(userId, 300);
   const minuteLedger = getMinuteLedger(userId, 500);
+  const purchaseHistory = toPurchaseLedgerItems(
+    operations.length > 0 ? operations : payments
+  );
   const { configured: telegramBotConfigured, botUsername: telegramBotUsername } =
     getTelegramBotConfig();
   const numericTgId = extractNumericTelegramUserId(userId);
@@ -226,6 +229,11 @@ function buildNodeUnifiedUserState(
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    first_seen_at: balance.firstSeenTimestamp,
+    daily_free_seconds_remaining: balance.freeSecondsRemaining,
+    last_daily_reset_at: balance.lastFreeResetAt,
+    paid_minutes_balance: Number((balance.paidSecondsRemaining / 60).toFixed(2)),
+    purchase_history: purchaseHistory,
     firstSeenTimestamp: balance.firstSeenTimestamp,
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
@@ -244,7 +252,8 @@ function buildNodeUnifiedUserState(
     ...(meta?.sessionToken ? { sessionToken: meta.sessionToken } : {}),
     settings,
     nativeLanguage: settings.nativeLanguage ?? null,
-    history,
+    // Device-only history rule: server never stores or returns conversation logs
+    history: [],
     memories,
     purchases,
     operations,
@@ -267,15 +276,37 @@ async function startServer() {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
+    const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+    const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const mistralConfigured = Boolean(process.env.MISTRAL_API_KEY?.trim());
+    const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+    const cohereConfigured = Boolean(process.env.COHERE_API_KEY?.trim());
+    const telegramConfigured = Boolean(resolveTelegramBotToken(process.env));
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      fallbackConfigured: Boolean(process.env.GROQ_API_KEY),
-      mistralConfigured: Boolean(process.env.MISTRAL_API_KEY),
-      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
-      cohereConfigured: Boolean(process.env.COHERE_API_KEY),
+      runtime: 'node-express',
+      geminiConfigured,
+      fallbackConfigured: groqConfigured,
+      mistralConfigured,
+      cloudflareAiConfigured: false,
+      openrouterConfigured,
+      cohereConfigured,
       aiConfigured: hasAnyAiProviderConfigured(process.env),
-      telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
+      telegramConfigured,
+      providers: {
+        groq: groqConfigured,
+        gemini: geminiConfigured,
+        mistral: mistralConfigured,
+        openrouter: openrouterConfigured,
+        cohere: cohereConfigured,
+        cloudflareAi: false,
+        telegram: telegramConfigured,
+      },
+      bindings: {
+        db: true,
+        kv: false,
+        ai: false,
+      },
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
   });
@@ -451,21 +482,12 @@ async function startServer() {
         });
       }
 
-      const incomingHistory = Array.isArray(body.history)
-        ? body.history
-        : Array.isArray(body.messages)
-          ? body.messages
-          : null;
-      if (incomingHistory) {
-        syncOfflineHistoryMessages(userId, incomingHistory);
-      }
-
+      // Device-only history rule: never persist chat transcripts on the server.
+      // Extract only durable user memories, locked language, and personality evolution.
       if (body.liveTurn && typeof body.liveTurn === 'object') {
         const lt = body.liveTurn as Record<string, unknown>;
         const rawUser = typeof lt.userText === 'string' ? lt.userText : '';
         const userCheck = sanitizeUserMessage(rawUser);
-        const assistantText =
-          typeof lt.assistantText === 'string' ? lt.assistantText.trim().slice(0, 4000) : '';
         const currentSettings = getUserSettings(userId);
         let activeLang = currentSettings.lockedLanguage;
 
@@ -490,29 +512,11 @@ async function startServer() {
             personalityTraits: nextTraits,
           });
           if (currentSettings.memoryEnabled) {
-            const recentForName = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
-            const lastAssistantMsg =
-              [...recentForName].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-            const nameFact = extractUserNameFact(userCheck.cleanText, lastAssistantMsg);
+            const nameFact = extractUserNameFact(userCheck.cleanText, null);
             if (nameFact) addUserMemoryFact(userId, nameFact);
             const explicitRemember = extractExplicitRememberFact(userCheck.cleanText);
             if (explicitRemember) addUserMemoryFact(userId, explicitRemember);
           }
-          appendMessage(
-            userId,
-            'user',
-            userCheck.cleanText,
-            activeLang,
-            inferEmotionFromText(userCheck.cleanText, 'user').id
-          );
-        }
-
-        if (assistantText) {
-          const emotionSpec =
-            typeof lt.emotionId === 'string' && lt.emotionId.trim()
-              ? getEmotionSpec(lt.emotionId.trim())
-              : inferEmotionFromText(assistantText, 'assistant');
-          appendMessage(userId, 'assistant', assistantText, activeLang, emotionSpec.id);
         }
       }
 
@@ -726,7 +730,7 @@ async function startServer() {
             reply: '',
             mode: resolveNovaMode(balance),
             balance,
-            history: getRecentMessages(userId, 50),
+            history: [],
             memories: getUserMemories(userId, 25),
           });
           return;
@@ -790,6 +794,7 @@ async function startServer() {
         clientHistory: trimmedClientHistory,
         lastTopic: typeof lastTopic === 'string' ? lastTopic : null,
         deferPersistence: isDeferred,
+        skipMessagePersistence: true,
         isFirstTurn: body.isFirstTurn === true,
         isVoiceSession: isVoiceTurn,
       });
@@ -810,40 +815,36 @@ async function startServer() {
       const deductedSource: 'free' | 'paid' | null = null;
 
       const now = Date.now();
-      const history = isDeferred
-        ? [
-            ...(Array.isArray(clientHistory) ? clientHistory : getRecentMessages(userId, 1500)),
-            ...(result.userTranscript
-              ? [
-                  {
-                    id: now,
-                    role: 'user',
-                    content: result.userTranscript,
-                    language: result.lockedLanguage,
-                    emotion: inferEmotionFromText(result.userTranscript, 'user').id,
-                    createdAt: now,
-                  },
-                ]
-              : []),
-            ...(result.reply
-              ? [
-                  {
-                    id: now + 1,
-                    role: 'assistant',
-                    content: result.reply,
-                    language: result.replyLanguage || result.lockedLanguage,
-                    emotion: result.emotionId,
-                    createdAt: now + 1,
-                  },
-                ]
-              : []),
-          ].slice(-1500)
-        : getRecentMessages(userId, 1500);
+      const ephemeralHistory = [
+        ...(Array.isArray(trimmedClientHistory) ? trimmedClientHistory : []),
+        ...(result.userTranscript
+          ? [
+              {
+                role: 'user',
+                content: result.userTranscript,
+                createdAt: now,
+              },
+            ]
+          : []),
+        ...(result.reply
+          ? [
+              {
+                role: 'assistant',
+                content: result.reply,
+                createdAt: now + 1,
+              },
+            ]
+          : []),
+      ];
       const memories = getUserMemories(userId, 100);
       const payments = getAllPaymentOrdersForUser(userId, 300);
+      const operations = getPaidOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
+      const purchaseHistory = toPurchaseLedgerItems(
+        operations.length > 0 ? operations : payments
+      );
       const nextLastTopic = extractConciseLastTopic(
-        history,
+        ephemeralHistory,
         typeof lastTopic === 'string' ? lastTopic : null
       );
 
@@ -876,7 +877,8 @@ async function startServer() {
         lastFreeResetAt: balance.lastFreeResetAt,
         lastTopic: nextLastTopic,
         persistenceDeferred: isDeferred,
-        history,
+        history: [],
+        purchase_history: purchaseHistory,
         memories,
         payments,
         minuteLedger,
@@ -1000,11 +1002,14 @@ async function startServer() {
       res.status(401).json({ error: 'Unauthorized session' });
       return;
     }
+    const operations = getPaidOrdersForUser(userId, 300);
+    const payments = getAllPaymentOrdersForUser(userId, 300);
     res.json({
-      history: getRecentMessages(userId, 1500),
+      history: [],
       memories: getUserMemories(userId, 100),
-      operations: getPaidOrdersForUser(userId, 300),
-      payments: getAllPaymentOrdersForUser(userId, 300),
+      operations,
+      payments,
+      purchase_history: toPurchaseLedgerItems(operations.length > 0 ? operations : payments),
       minuteLedger: getMinuteLedger(userId, 500),
       settings: getUserSettings(userId),
     });
@@ -1200,7 +1205,6 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    const history = getRecentMessages(order.userId, 1500);
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
     const minuteLedger = getMinuteLedger(order.userId, 500);
@@ -1210,7 +1214,8 @@ async function startServer() {
       freeSeconds: balance.freeSeconds,
       paidSeconds: balance.paidSeconds,
       lastFreeResetAt: balance.lastFreeResetAt,
-      history,
+      history: [],
+      purchase_history: toPurchaseLedgerItems(operations.length > 0 ? operations : payments),
       operations,
       payments,
       minuteLedger,
@@ -1247,10 +1252,13 @@ async function startServer() {
       const balance = result.order
         ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0)
         : null;
-      const history = result.order ? getRecentMessages(result.order.userId, 1500) : undefined;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : undefined;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : undefined;
       const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 500) : undefined;
+      const purchaseHistory =
+        operations || payments
+          ? toPurchaseLedgerItems((operations && operations.length > 0 ? operations : payments) || [])
+          : undefined;
       res.json({
         ...result,
         balance,
@@ -1261,7 +1269,8 @@ async function startServer() {
               lastFreeResetAt: balance.lastFreeResetAt,
             }
           : {}),
-        history,
+        history: [],
+        purchase_history: purchaseHistory,
         operations,
         payments,
         minuteLedger,

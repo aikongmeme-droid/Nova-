@@ -38,10 +38,13 @@ export function getStarPackage(packageId: string | null | undefined): StarPackag
   return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
 }
 
+export const FREE_TRIAL_MAX_DAYS = 30;
+
 /**
  * Calculates the user's current day number since first entry and their 24h free minute allowance:
  * - Days 1–3 (`dayNumber <= 3`): 15 free minutes (900s) every 24h
- * - Day 4+ (`dayNumber >= 4`): 5 free minutes (300s) every 24h
+ * - Days 4–30 (`dayNumber <= 30`): 5 free minutes (300s) every 24h
+ * - Day 31+ (`dayNumber > 30`): 0 free minutes (free daily allowance ends; purchased minutes never expire)
  */
 export function resolveDailyFreePlan(
   firstSeenTimestamp?: number | null,
@@ -60,12 +63,27 @@ export function resolveDailyFreePlan(
       : nowMs;
   const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
   const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
-  const isFirstThreeDays = dayNumber <= 3;
+  if (dayNumber <= 3) {
+    return {
+      firstSeenTimestamp: effectiveFirstSeen,
+      dayNumber,
+      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS,
+    };
+  }
+  if (dayNumber <= FREE_TRIAL_MAX_DAYS) {
+    return {
+      firstSeenTimestamp: effectiveFirstSeen,
+      dayNumber,
+      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS,
+    };
+  }
   return {
     firstSeenTimestamp: effectiveFirstSeen,
     dayNumber,
-    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
-    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS,
+    dailyFreeMinutes: 0,
+    dailyFreeSeconds: 0,
   };
 }
 

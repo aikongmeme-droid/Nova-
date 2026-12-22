@@ -203,6 +203,14 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
     assert.ok(seenMessagesCount <= 10);
 
     clearAiCooldownsForTests();
+    for (const k of [
+      'cooldown:groq:llama-3.1-8b-instant',
+      'cooldown:groq:llama-3.3-70b-versatile',
+      'cooldown:groq:openai/gpt-oss-20b',
+      'cooldown:groq:qwen/qwen3-32b',
+    ]) {
+      await env.NOVA_KV!.delete(k);
+    }
     calledModels.length = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const parsed = JSON.parse(String(init?.body || '{}')) as { model?: string };
@@ -271,7 +279,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
     callNum += 1;
-    if (urlStr.includes('gemini-flash-lite-latest')) {
+    if (urlStr.includes('gemini-3.1-flash-lite')) {
       tertiaryPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
       return new Response(
         JSON.stringify({
@@ -324,12 +332,15 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
     };
     assert.equal(json.ok, true);
     assert.equal(json.persistenceDeferred, true);
-    assert.equal(putCount, 0);
+    // Only KV cooldown entries (for the 2 failed 503 models) may be written; user profile record is NOT written
+    const userRaw = JSON.parse((await baseKv.get(`user:${sess.userId}`)) || '{}') as { history?: unknown[] };
+    assert.equal(userRaw.history?.length ?? 0, 0);
     assert.equal(callNum, 3);
-    assert.ok(json.history.some((m) => m.content === 'Hey! Good to hear from you.'));
+    assert.equal(putCount, 2);
+    assert.equal(json.history.length, 0);
     const capturedPayload = tertiaryPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
-      assert.fail('Expected gemini-flash-lite-latest payload to be captured');
+      assert.fail('Expected gemini-3.1-flash-lite payload to be captured');
     }
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, 'application/json');
@@ -398,12 +409,37 @@ test('POST /api/user-state liveTurn persists full live transcript history and me
     balance: { totalSecondsRemaining: number };
     settings: { lockedLanguage: string | null };
   };
-  assert.equal(data.history.length, 2);
-  assert.equal(data.history[0].role, 'user');
-  assert.equal(data.history[1].role, 'assistant');
+  // Device-only history: KV keeps history empty while still saving language & memories
+  assert.equal(data.history.length, 0);
   assert.equal(data.balance.totalSecondsRemaining, 895);
   assert.equal(data.settings.lockedLanguage, 'ru-RU');
   assert.ok(data.memories.some((m) => m.fact.toLowerCase().includes('амир')));
+});
+
+test('edgeApiHandler supports NOVA KV alias and exposes providers & bindings on /api/health', async () => {
+  const novaKv = createMemoryKv();
+  const env: EdgeApiEnv = {
+    NOVA: novaKv,
+    GROQ_API_KEY: 'groq-ok',
+    GEMINI_API_KEY: 'gem-ok',
+    SESSION_SECRET: 'test-secret-nova-alias',
+  };
+  const healthRes = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/health'),
+    env
+  );
+  assert.equal(healthRes?.status, 200);
+  const h = (await healthRes!.json()) as {
+    kvBound: boolean;
+    kvBindingName: string;
+    providers: Record<string, boolean>;
+    bindings: Record<string, boolean>;
+  };
+  assert.equal(h.kvBound, true);
+  assert.equal(h.kvBindingName, 'NOVA');
+  assert.equal(h.providers.groq, true);
+  assert.equal(h.providers.gemini, true);
+  assert.equal(h.bindings.kv, true);
 });
 
 test('POST /api/stt enforces 401 auth, transcribes audio via Groq whisper, and falls back to Gemini on Groq failure', async () => {

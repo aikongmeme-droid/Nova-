@@ -24,6 +24,7 @@ export interface Env {
   ASSETS: CfAssetFetcher;
   DB?: EdgeD1Database;
   NOVA_DB?: EdgeD1Database;
+  NOVA?: EdgeKvNamespace;
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   GEMINI_API_KEY?: string;

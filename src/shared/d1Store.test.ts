@@ -343,9 +343,12 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
         }>;
       };
       assert.equal(cJson.ok, true);
-      // Server returns only current turn's 2 messages; client merges them locally
-      assert.equal(cJson.history.length, 2);
-      clientSideHistory.push(...cJson.history);
+      // Device-only history rule: server never stores or returns conversation logs
+      assert.equal(cJson.history.length, 0);
+      clientSideHistory.push(
+        { id: i * 10, role: 'user', content: `TODAY_MSG_${i}: discussing topic ${i}`, createdAt: i * 1000 },
+        { id: i * 10 + 1, role: 'assistant', content: cJson.reply, createdAt: i * 1000 + 1 }
+      );
     }
 
     // Turn 7 system prompt caps context to last 6 client messages (TODAY_MSG_4..TODAY_MSG_6)

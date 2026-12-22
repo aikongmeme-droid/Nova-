@@ -202,5 +202,37 @@ test('resolveDailyFreePlan & refreshDailyAllowance grant 15m Days 1-3 and switch
   assert.equal(day4State.paidSecondsLeft, 6000);
   assert.equal(day4State.dailyFreeMinutes, 5);
   assert.equal(day4State.dayNumber, 4);
+
+  // Day 30 still receives 5m free (300s)
+  const day30Now = firstSeen + 29 * DAILY_FREE_RESET_INTERVAL_MS + 10_000;
+  const day30Plan = resolveDailyFreePlan(firstSeen, day30Now);
+  assert.equal(day30Plan.dayNumber, 30);
+  assert.equal(day30Plan.dailyFreeMinutes, 5);
+  assert.equal(day30Plan.dailyFreeSeconds, 300);
+
+  // Day 31+ stops free daily minutes (0m / 0s) while paid balance remains untouched forever
+  const day31Now = firstSeen + 30 * DAILY_FREE_RESET_INTERVAL_MS + 10_000;
+  const day31Plan = resolveDailyFreePlan(firstSeen, day31Now);
+  assert.equal(day31Plan.dayNumber, 31);
+  assert.equal(day31Plan.dailyFreeMinutes, 0);
+  assert.equal(day31Plan.dailyFreeSeconds, 0);
+
+  const day31State = refreshDailyAllowance(
+    {
+      userId: 'u_day31',
+      lastResetDate: '2026-12-16',
+      firstSeenTimestamp: firstSeen,
+      freeWindowStartTimestamp: day31Now - DAILY_FREE_RESET_INTERVAL_MS - 5000,
+      freeSecondsRemaining: 300,
+      paidSecondsRemaining: 3000,
+      nextFreeResetAt: day31Now - 5000,
+    },
+    '2026-12-17',
+    day31Now
+  );
+  assert.equal(day31State.freeSecondsRemaining, 0);
+  assert.equal(day31State.dailyFreeMinutes, 0);
+  assert.equal(day31State.paidSecondsRemaining, 3000);
 });
+
 

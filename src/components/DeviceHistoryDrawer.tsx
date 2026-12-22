@@ -1,0 +1,338 @@
+import { useEffect, useState } from 'react';
+import { Clock, History, Sparkles, Trash2, X } from 'lucide-react';
+import { FREE_TRIAL_MAX_DAYS, formatCountdownSeconds } from '../shared/billing';
+import type { HistoryMessage, PurchaseLedgerItem } from '../shared/userStateTypes';
+
+interface DeviceHistoryDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  history: HistoryMessage[];
+  onClearDeviceHistory: () => void;
+  dayNumber: number;
+  firstSeenTimestamp: number | null;
+  freeSecondsRemaining: number;
+  paidSecondsRemaining: number;
+  purchaseHistory: PurchaseLedgerItem[];
+  onOpenBuyModal: () => void;
+}
+
+type DrawerTab = 'device' | 'ledger';
+
+function formatShortTime(ts: number): string {
+  if (!ts || !Number.isFinite(ts)) return '';
+  try {
+    return new Date(ts).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function formatFirstSeenDate(ts: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return 'Today';
+  try {
+    return new Date(ts).toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return 'Today';
+  }
+}
+
+export function DeviceHistoryDrawer({
+  open,
+  onClose,
+  history,
+  onClearDeviceHistory,
+  dayNumber,
+  firstSeenTimestamp,
+  freeSecondsRemaining,
+  paidSecondsRemaining,
+  purchaseHistory,
+  onOpenBuyModal,
+}: DeviceHistoryDrawerProps) {
+  const [activeTab, setActiveTab] = useState<DrawerTab>('device');
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmClear(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const isTrialEnded = dayNumber > FREE_TRIAL_MAX_DAYS;
+  const freeLabel = formatCountdownSeconds(Math.max(0, freeSecondsRemaining));
+  const paidLabel = formatCountdownSeconds(Math.max(0, paidSecondsRemaining));
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="History and Balance"
+        data-testid="device-history-drawer"
+        className="w-full max-w-md h-full bg-[#070b14]/95 border-l border-white/15 backdrop-blur-2xl text-white flex flex-col shadow-[0_0_60px_rgba(0,0,0,0.75)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <History className="w-5 h-5 text-cyan-300 shrink-0" aria-hidden="true" />
+            <h2 className="text-base font-semibold tracking-tight truncate">
+              History &amp; Balance
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close history"
+            className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <X className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Tabs */}
+        <div className="grid grid-cols-2 gap-1.5 p-3 border-b border-white/10 shrink-0">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'device'}
+            data-testid="drawer-tab-device"
+            onClick={() => setActiveTab('device')}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === 'device'
+                ? 'bg-cyan-400/20 border border-cyan-300/45 text-cyan-100'
+                : 'bg-white/5 border border-white/10 text-white/70 hover:text-white'
+            }`}
+          >
+            On This Device
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'ledger'}
+            data-testid="drawer-tab-ledger"
+            onClick={() => setActiveTab('ledger')}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === 'ledger'
+                ? 'bg-amber-400/20 border border-amber-300/45 text-amber-100'
+                : 'bg-white/5 border border-white/10 text-white/70 hover:text-white'
+            }`}
+          >
+            Balance &amp; Purchases
+          </button>
+        </div>
+
+        {/* Content */}
+        <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-w-0">
+          {activeTab === 'device' ? (
+            <>
+              <div className="rounded-xl bg-white/5 border border-white/10 px-3 py-2.5 text-xs text-white/70 leading-relaxed">
+                Your conversation transcripts stay strictly on this device. Clearing them never affects your purchased minutes.
+              </div>
+
+              {history.length === 0 ? (
+                <div
+                  data-testid="device-history-empty"
+                  className="py-12 text-center text-sm text-white/50"
+                >
+                  No local conversations yet. Tap the microphone to start talking with Nova.
+                </div>
+              ) : (
+                <ul className="space-y-2.5">
+                  {history.map((msg, idx) => {
+                    const isUser = msg.role === 'user';
+                    return (
+                      <li
+                        key={`${msg.id}-${idx}`}
+                        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                      >
+                        <div
+                          className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed break-words border ${
+                            isUser
+                              ? 'bg-cyan-500/20 border-cyan-300/35 text-cyan-50'
+                              : 'bg-white/8 border-white/12 text-white/95'
+                          }`}
+                        >
+                          {msg.content}
+                        </div>
+                        <div className="mt-1 px-1 flex items-center gap-2 text-[11px] text-white/45">
+                          <span>{isUser ? 'You' : 'Nova'}</span>
+                          {msg.language && (
+                            <span className="uppercase tracking-wider text-white/55">
+                              {msg.language}
+                            </span>
+                          )}
+                          {msg.createdAt ? (
+                            <span className="tabular-nums">{formatShortTime(msg.createdAt)}</span>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="rounded-2xl bg-white/5 border border-white/12 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-white/60 uppercase tracking-wider">
+                    Account Status
+                  </span>
+                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-white/10 text-white/90 tabular-nums">
+                    Day {Math.max(1, dayNumber)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="rounded-xl bg-black/35 border border-white/10 p-3">
+                    <div className="text-[11px] text-white/55">Free Daily</div>
+                    <div className="mt-1 text-lg font-bold tabular-nums text-cyan-200">
+                      {freeLabel}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-white/45 leading-snug">
+                      {isTrialEnded
+                        ? `Free daily ended after Day ${FREE_TRIAL_MAX_DAYS}`
+                        : 'Resets every 24h'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-black/35 border border-amber-300/20 p-3">
+                    <div className="text-[11px] text-amber-200/75">Purchased</div>
+                    <div className="mt-1 text-lg font-bold tabular-nums text-amber-200">
+                      {paidLabel}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-white/45 leading-snug">
+                      Never expires
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 text-xs text-white/60 pt-1">
+                  <Clock className="w-3.5 h-3.5 text-white/45 shrink-0" aria-hidden="true" />
+                  <span>First seen: {formatFirstSeenDate(firstSeenTimestamp)}</span>
+                </div>
+                <p className="text-[11px] text-white/50 leading-relaxed">
+                  Days 1–3 include 15 free min/day. Days 4–30 include 5 free min/day. After Day 30, free daily allowance ends. Free minutes are always used before purchased minutes.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between px-1">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-white/60">
+                    Stars Purchase Ledger
+                  </h3>
+                  <span className="text-xs text-white/45 tabular-nums">
+                    {purchaseHistory.length}
+                  </span>
+                </div>
+
+                {purchaseHistory.length === 0 ? (
+                  <div className="rounded-xl bg-white/5 border border-white/10 p-5 text-center space-y-3">
+                    <p className="text-sm text-white/55">No Stars purchases yet.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenBuyModal();
+                      }}
+                      className="min-h-[44px] px-4 rounded-full bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/45 text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Buy Minutes</span>
+                    </button>
+                  </div>
+                ) : (
+                  <ul className="space-y-2">
+                    {purchaseHistory.map((item, idx) => (
+                      <li
+                        key={`${item.invoiceId}-${idx}`}
+                        className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-amber-200 tabular-nums">
+                            +{item.minutesAdded} min
+                          </div>
+                          <div className="text-[11px] text-white/50 truncate">
+                            {item.invoiceId}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="text-xs font-semibold text-white/90 tabular-nums">
+                            {item.starsPaid} ★
+                          </div>
+                          <div className="text-[11px] text-white/45 tabular-nums">
+                            {formatShortTime(item.timestamp)}
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Footer action for Device tab */}
+        {activeTab === 'device' && history.length > 0 && (
+          <div className="p-3 border-t border-white/10 shrink-0">
+            {confirmClear ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="confirm-clear-device-history"
+                  onClick={() => {
+                    onClearDeviceHistory();
+                    setConfirmClear(false);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-100 text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  Confirm Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white/80 text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="clear-device-history-btn"
+                onClick={() => setConfirmClear(true)}
+                className="w-full min-h-[44px] rounded-xl bg-white/5 hover:bg-rose-500/15 border border-white/12 hover:border-rose-400/35 text-white/75 hover:text-rose-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Clear Device History</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

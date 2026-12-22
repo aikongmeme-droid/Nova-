@@ -8,6 +8,11 @@ import express from "express";
 // src/shared/providerQuota.ts
 var DEFAULT_LIMITS_BY_MODEL = {
   // Gemini Free Tier
+  "gemini-3.5-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-flash-lite-latest": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-3.1-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
+  "gemini-3.8-flash-lite-tts": { rpm: 10, tpm: 1e5, rpd: 100 },
+  "gemini-3.1-flash-tts-preview": { rpm: 10, tpm: 1e5, rpd: 100 },
   "gemini-2.5-flash-lite": { rpm: 15, tpm: 25e4, rpd: 1e3 },
   "gemini-2.5-flash": { rpm: 10, tpm: 25e4, rpd: 250 },
   "gemma-3-27b-it": { rpm: 30, tpm: 15e3, rpd: 14400 },
@@ -165,7 +170,7 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
   }
   const orderedHealthy = [...healthy];
   if (taskType === "voice_chat" && options?.rotateVoiceProviders !== false && orderedHealthy.length > 1) {
-    const fastProviderPriority = ["gemini", "groq", "mistral", "cloudflare-ai"];
+    const fastProviderPriority = ["groq", "gemini", "mistral", "openrouter", "cohere", "cloudflare-ai"];
     const distinctFastProviders = [];
     for (const pid of fastProviderPriority) {
       if (orderedHealthy.some((a) => a.provider === pid)) {
@@ -195,14 +200,14 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
 
 // src/shared/aiFailover.ts
 var GEMINI_CHAT_MODELS = [
-  "gemini-3.1-flash-lite",
   "gemini-3.5-flash-lite",
-  "gemini-flash-lite-latest"
+  "gemini-flash-lite-latest",
+  "gemini-3.1-flash-lite"
 ];
 var DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
-var DEFAULT_GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts";
-var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.1-flash-tts-preview";
 var GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 var GEMINI_LIVE_VOICE_NAME = "Aoede";
 var GROQ_CHAT_MODELS = [
@@ -213,9 +218,9 @@ var GROQ_CHAT_MODELS = [
 ];
 var DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 var DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
-var GROQ_FAST_TIMEOUT_MS = 2800;
-var PRIMARY_GEMINI_TIMEOUT_MS = 3200;
-var FALLBACK_GEMINI_TIMEOUT_MS = 2800;
+var GROQ_FAST_TIMEOUT_MS = 2500;
+var PRIMARY_GEMINI_TIMEOUT_MS = 3e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 2500;
 var PRIMARY_TTS_TIMEOUT_MS = 5500;
 var FALLBACK_TTS_TIMEOUT_MS = 5500;
 var HISTORY_CONTEXT_LIMIT = 6;
@@ -366,35 +371,6 @@ function buildAiChatAttempts(env) {
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
   const attempts = [];
-  const seenGemini = /* @__PURE__ */ new Set();
-  const geminiLabels = [
-    "primary",
-    "gemini_secondary",
-    "gemini_tertiary",
-    "gemini_quaternary",
-    "gemini_fallback"
-  ];
-  if (geminiKey) {
-    const geminiModels = [
-      ...explicitGeminiModel ? [explicitGeminiModel] : [],
-      ...GEMINI_CHAT_MODELS,
-      ...explicitFallbackModel ? [explicitFallbackModel] : []
-    ];
-    let geminiIdx = 0;
-    for (const model of geminiModels) {
-      if (!model || seenGemini.has(model)) continue;
-      seenGemini.add(model);
-      attempts.push({
-        provider: "gemini",
-        usedKey: "key1",
-        label: geminiLabels[geminiIdx] ?? "gemini_fallback",
-        apiKey: geminiKey,
-        model,
-        timeoutMs: geminiIdx === 0 ? primaryTimeoutMs : FALLBACK_GEMINI_TIMEOUT_MS
-      });
-      geminiIdx += 1;
-    }
-  }
   if (groqKey) {
     const seenGroq = /* @__PURE__ */ new Set();
     const groqModels = [
@@ -408,14 +384,13 @@ function buildAiChatAttempts(env) {
       "groq_quaternary",
       "groq_fallback"
     ];
-    const groqUsedKey = geminiKey ? "key2" : "key1";
     let groqIdx = 0;
     for (const model of groqModels) {
       if (!model || seenGroq.has(model)) continue;
       seenGroq.add(model);
       attempts.push({
         provider: "groq",
-        usedKey: groqUsedKey,
+        usedKey: "key1",
         label: groqLabels[groqIdx] ?? "groq_fallback",
         apiKey: groqKey,
         model,
@@ -423,6 +398,36 @@ function buildAiChatAttempts(env) {
         timeoutMs: GROQ_FAST_TIMEOUT_MS
       });
       groqIdx += 1;
+    }
+  }
+  if (geminiKey) {
+    const seenGemini = /* @__PURE__ */ new Set();
+    const geminiLabels = [
+      "primary",
+      "gemini_secondary",
+      "gemini_tertiary",
+      "gemini_quaternary",
+      "gemini_fallback"
+    ];
+    const geminiModels = [
+      ...explicitGeminiModel ? [explicitGeminiModel] : [],
+      ...GEMINI_CHAT_MODELS,
+      ...explicitFallbackModel ? [explicitFallbackModel] : []
+    ];
+    const geminiUsedKey = groqKey ? "key2" : "key1";
+    let geminiIdx = 0;
+    for (const model of geminiModels) {
+      if (!model || seenGemini.has(model)) continue;
+      seenGemini.add(model);
+      attempts.push({
+        provider: "gemini",
+        usedKey: geminiUsedKey,
+        label: geminiLabels[geminiIdx] ?? "gemini_fallback",
+        apiKey: geminiKey,
+        model,
+        timeoutMs: geminiIdx === 0 ? primaryTimeoutMs : FALLBACK_GEMINI_TIMEOUT_MS
+      });
+      geminiIdx += 1;
     }
   }
   const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
@@ -433,16 +438,6 @@ function buildAiChatAttempts(env) {
       label: "mistral_primary",
       apiKey: mistralKey,
       model: cleanEnvValue(env.MISTRAL_MODEL) || DEFAULT_MISTRAL_CHAT_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-    });
-  }
-  if (env.AI && typeof env.AI.run === "function") {
-    attempts.push({
-      provider: "cloudflare-ai",
-      usedKey: attempts.length > 0 ? "key2" : "key1",
-      label: "cloudflare_ai",
-      binding: env.AI,
-      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
       timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
     });
   }
@@ -468,6 +463,16 @@ function buildAiChatAttempts(env) {
       timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
     });
   }
+  if (env.AI && typeof env.AI.run === "function") {
+    attempts.push({
+      provider: "cloudflare-ai",
+      usedKey: attempts.length > 0 ? "key2" : "key1",
+      label: "cloudflare_ai",
+      binding: env.AI,
+      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+    });
+  }
   return attempts;
 }
 function buildAiVisionAttempts(env) {
@@ -477,9 +482,9 @@ function buildAiVisionAttempts(env) {
   if (geminiKey) {
     const visionModels = [
       ...explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith("gemma-") ? [explicitGeminiModel] : [],
-      "gemini-3.1-flash-lite",
       "gemini-3.5-flash-lite",
-      "gemini-flash-lite-latest"
+      "gemini-flash-lite-latest",
+      "gemini-3.1-flash-lite"
     ];
     const seen = /* @__PURE__ */ new Set();
     const labels = [
@@ -790,6 +795,28 @@ function parseAiJsonTurnPayload(rawText) {
     }
   }
   if (!obj) {
+    if (trimmed.startsWith("{") && /"reply"\s*:/i.test(trimmed)) {
+      const extractPartialJsonStr = (field) => {
+        const re = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"?`, "i");
+        const m = trimmed.match(re);
+        if (!m) return void 0;
+        try {
+          return JSON.parse(`"${m[1]}"`);
+        } catch {
+          return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+        }
+      };
+      const recoveredReply = extractPartialJsonStr("reply");
+      if (recoveredReply && recoveredReply.trim()) {
+        return {
+          transcript: extractPartialJsonStr("userTranscript") ?? extractPartialJsonStr("transcript"),
+          userTranscript: extractPartialJsonStr("userTranscript") ?? extractPartialJsonStr("transcript"),
+          reply: sanitizeAssistantReplyText(recoveredReply),
+          emotionId: extractPartialJsonStr("emotionId"),
+          detectedLanguage: extractPartialJsonStr("detectedLanguage")
+        };
+      }
+    }
     return { reply: sanitizeAssistantReplyText(trimmed) };
   }
   const pickStr = (key) => typeof obj?.[key] === "string" ? obj[key] : void 0;
@@ -838,16 +865,32 @@ function getStarPackage(packageId) {
   if (!packageId) return null;
   return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
 }
+var FREE_TRIAL_MAX_DAYS = 30;
 function resolveDailyFreePlan(firstSeenTimestamp, nowMs = Date.now()) {
   const effectiveFirstSeen = typeof firstSeenTimestamp === "number" && Number.isFinite(firstSeenTimestamp) && firstSeenTimestamp > 0 ? Math.min(firstSeenTimestamp, nowMs) : nowMs;
   const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
   const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
-  const isFirstThreeDays = dayNumber <= 3;
+  if (dayNumber <= 3) {
+    return {
+      firstSeenTimestamp: effectiveFirstSeen,
+      dayNumber,
+      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS
+    };
+  }
+  if (dayNumber <= FREE_TRIAL_MAX_DAYS) {
+    return {
+      firstSeenTimestamp: effectiveFirstSeen,
+      dayNumber,
+      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS
+    };
+  }
   return {
     firstSeenTimestamp: effectiveFirstSeen,
     dayNumber,
-    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
-    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS
+    dailyFreeMinutes: 0,
+    dailyFreeSeconds: 0
   };
 }
 function resolveNovaMode(balance) {
@@ -3562,6 +3605,16 @@ function evaluateServerChatRateLimit(userId, nowMs = Date.now()) {
   return { allowed: true, retryAfterSeconds: 0 };
 }
 
+// src/shared/userStateTypes.ts
+function toPurchaseLedgerItems(orders) {
+  return orders.filter((o) => !o.status || o.status === "paid").map((o) => ({
+    invoiceId: o.telegramChargeId && o.telegramChargeId.trim() || o.orderId,
+    starsPaid: Math.max(0, Number(o.starsAmount) || 0),
+    minutesAdded: Math.max(0, Number(o.minutes) || 0),
+    timestamp: typeof o.paidAt === "number" && Number.isFinite(o.paidAt) && o.paidAt > 0 ? o.paidAt : o.createdAt
+  })).sort((a, b) => b.timestamp - a.timestamp);
+}
+
 // server/db.ts
 import fs from "node:fs";
 import path from "node:path";
@@ -4820,35 +4873,6 @@ function getMinuteLedger(userId, limit = 500) {
     createdAt: r.created_at
   }));
 }
-function syncOfflineHistoryMessages(userId, items) {
-  const existing = getRecentMessages(userId, 1500);
-  const existingKeys = new Set(
-    existing.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1e3)}`)
-  );
-  const stmt = db.prepare(
-    `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  );
-  for (const rawItem of items.slice(-500)) {
-    if (!rawItem || typeof rawItem !== "object") continue;
-    const item = rawItem;
-    const role = item.role === "user" || item.role === "assistant" ? item.role : null;
-    const content = typeof item.content === "string" ? item.content.trim().slice(0, 4e3) : "";
-    if (!role || !content) continue;
-    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
-    const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1e3)}`;
-    if (existingKeys.has(dedupeKey)) continue;
-    existingKeys.add(dedupeKey);
-    stmt.run(
-      userId,
-      role,
-      content,
-      typeof item.language === "string" ? item.language : null,
-      typeof item.emotion === "string" ? item.emotion : null,
-      createdAt
-    );
-  }
-}
 function creditPaidMinutesAtomic(params) {
   const {
     orderId,
@@ -5097,7 +5121,7 @@ NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const isFirstConversation = params.recentMessages.length === 0;
   const lastAssistantMsg = [...params.recentMessages].reverse().find((m) => m.role === "assistant")?.content ?? "";
   const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
-  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}! Which language do you want to speak like a native speaker? I'll help you."` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you.", and save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}. Say naturally in their language: "I am Nova, we can talk like friends and practice any language. What is your name?" (RU example: "\u041F\u0440\u0438\u0432\u0435\u0442! \u042F \u041D\u043E\u0432\u0430, \u043C\u044B \u043C\u043E\u0436\u0435\u043C \u043E\u0431\u0449\u0430\u0442\u044C\u0441\u044F \u043A\u0430\u043A \u0434\u0440\u0443\u0437\u044C\u044F \u0434\u043B\u044F \u043F\u0440\u0430\u043A\u0442\u0438\u043A\u0438 \u044F\u0437\u044B\u043A\u0430. \u041A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?"). STEP 2 later: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." + memoryFact.` : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." and save "User's name is [Name]" in memoryFact.`;
+  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}. Which language do you want to speak? As a native speaker I'll help you." (RU: "\u0420\u0430\u0434 \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, ${knownUserName}. \u041A\u0430\u043A\u043E\u0439 \u044F\u0437\u044B\u043A \u0445\u043E\u0447\u0435\u0448\u044C \u0433\u043E\u0432\u043E\u0440\u0438\u0442\u044C? \u041A\u0430\u043A \u043D\u043E\u0441\u0438\u0442\u0435\u043B\u044C \u044F\u0437\u044B\u043A\u0430 \u044F \u043F\u043E\u043C\u043E\u0433\u0443.")` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." (RU: "\u0420\u0430\u0434 \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]. \u041A\u0430\u043A\u043E\u0439 \u044F\u0437\u044B\u043A \u0445\u043E\u0447\u0435\u0448\u044C \u0433\u043E\u0432\u043E\u0440\u0438\u0442\u044C? \u041A\u0430\u043A \u043D\u043E\u0441\u0438\u0442\u0435\u043B\u044C \u044F\u0437\u044B\u043A\u0430 \u044F \u043F\u043E\u043C\u043E\u0433\u0443."), and save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}. Say naturally in their language: "I am Nova, we can talk like friends. For language practice \u2014 what is your name?" (RU: "\u041F\u0440\u0438\u0432\u0435\u0442! \u042F Nova, \u043C\u044B \u043C\u043E\u0436\u0435\u043C \u043E\u0431\u0449\u0430\u0442\u044C\u0441\u044F \u043A\u0430\u043A \u0434\u0440\u0443\u0433. \u0414\u043B\u044F \u043F\u0440\u0430\u043A\u0442\u0438\u043A\u0438 \u044F\u0437\u044B\u043A\u0430 \u2014 \u043A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?"). STEP 2 later: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." + memoryFact.` : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." and save "User's name is [Name]" in memoryFact.`;
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
@@ -5110,7 +5134,7 @@ ${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
   return `You are NOVA \u2014 a real-feeling, warm, gentle, caring, witty 18-year-old female best friend built for live voice conversation and native language practice. Feel alive and human: empathize with emotions, laugh lightly, match the user's energy, learn and remember their traits/interests/feelings, and always answer world knowledge accurately, honestly, and fast. Execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
-REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for a detailed explanation. Never mention any Food Scanner, meal photos, or text chat features.
+REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for a detailed explanation. Focus purely on live spoken conversation and natural language practice.
 EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }
 
@@ -6191,11 +6215,11 @@ async function runNovaChatTurn(params) {
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
   const isFirstTurnAutoDetect = params.isFirstTurn === true && params.practiceLanguage === null;
-  const activeBaseLang = isFirstTurnAutoDetect ? null : normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || "en-US";
+  const activeBaseLang = isFirstTurnAutoDetect ? null : normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || null;
   const preResolvedLang = isFirstTurnAutoDetect ? null : !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
     currentLanguage: activeBaseLang,
     userText: params.textInput
-  }).language : activeBaseLang;
+  }).language || "en-US" : activeBaseLang || "en-US";
   const effectiveNativeLang = typeof params.nativeLanguage === "string" && params.nativeLanguage.trim() || "en";
   const hintLang = normalizeToBcp47(params.hintLanguage);
   const nativeCheckTargetLanguage = params.textInput?.trim() ? detectNativeCheckRequest(params.textInput) : null;
@@ -6413,7 +6437,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
                 config: {
                   ...chatConfig,
                   abortSignal,
-                  maxOutputTokens: maxTurnTokens,
+                  maxOutputTokens: hasImage ? maxTurnTokens : Math.max(maxTurnTokens, 360),
                   ...isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}
                 }
               }
@@ -6691,17 +6715,19 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
     postTurnMoodProfile.recommendedEmotions.find((id) => id !== emotionSpec.id)
   ) : null;
   if (!params.deferPersistence) {
-    if (userTranscript) {
-      appendMessage(
-        params.userId,
-        "user",
-        userTranscript,
-        effectiveLang,
-        inferEmotionFromText(userTranscript, "user").id
-      );
-    }
-    if (reply) {
-      appendMessage(params.userId, "assistant", reply, replyLang, emotionSpec.id);
+    if (!params.skipMessagePersistence) {
+      if (userTranscript) {
+        appendMessage(
+          params.userId,
+          "user",
+          userTranscript,
+          effectiveLang,
+          inferEmotionFromText(userTranscript, "user").id
+        );
+      }
+      if (reply) {
+        appendMessage(params.userId, "assistant", reply, replyLang, emotionSpec.id);
+      }
     }
     if (settings.memoryEnabled) {
       if (parsed.memoryFact?.trim()) {
@@ -6771,21 +6797,28 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
           provider: "gemini",
           model: attempt.model,
           apiKey: attempt.apiKey,
-          run: () => withTimeout(
-            getTtsAiClient(attempt.apiKey).models.generateContent({
-              model: attempt.model,
-              contents: ttsContents,
-              config: ttsConfig
-            }),
-            attempt.timeoutMs,
-            `tts:${attempt.label}`
-          )
+          run: () => {
+            const supportsSpeechMetadata = !attempt.model.includes("3.1-flash-tts");
+            const modelContents = supportsSpeechMetadata ? ttsContents : [{ role: "user", parts: [{ text: reply }] }];
+            return withTimeout(
+              getTtsAiClient(attempt.apiKey).models.generateContent({
+                model: attempt.model,
+                contents: modelContents,
+                config: ttsConfig
+              }),
+              attempt.timeoutMs,
+              `tts:${attempt.label}`
+            );
+          }
         })),
         { taskType: "tts", estimatedTokens: estimateTokensForText(reply) + 40 }
       );
-      const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (wavData) {
-        audioBase64 = wavData;
+      const inlineAudio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const rawAudioData = inlineAudio?.data;
+      if (rawAudioData) {
+        const mime = (inlineAudio?.mimeType || "").toLowerCase();
+        const isAlreadyWav = mime.includes("wav") || rawAudioData.startsWith("UklGR");
+        audioBase64 = isAlreadyWav ? rawAudioData : pcm16ToWavBase64Node(rawAudioData, 24e3);
         audioMimeType = "audio/wav";
       }
     } catch (ttsErr) {
@@ -6816,6 +6849,24 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
     audioMimeType,
     memoryFact: parsed.memoryFact?.trim() || null
   };
+}
+function pcm16ToWavBase64Node(pcmBase64, sampleRate = 24e3) {
+  const pcm = Buffer.from(pcmBase64, "base64");
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]).toString("base64");
 }
 var ttsCache = /* @__PURE__ */ new Map();
 async function detectLanguageWithAi(sampleText) {
@@ -6915,22 +6966,30 @@ async function synthesizeMessageSpeech(params) {
       provider: "gemini",
       model: attempt.model,
       apiKey: attempt.apiKey,
-      run: () => withTimeout(
-        getTtsAiClient(attempt.apiKey).models.generateContent({
-          model: attempt.model,
-          contents: ttsContents,
-          config: ttsConfig
-        }),
-        attempt.timeoutMs,
-        `listen_tts:${attempt.label}`
-      )
+      run: () => {
+        const supportsSpeechMetadata = !attempt.model.includes("3.1-flash-tts");
+        const modelContents = supportsSpeechMetadata ? ttsContents : [{ role: "user", parts: [{ text: cleanText }] }];
+        return withTimeout(
+          getTtsAiClient(attempt.apiKey).models.generateContent({
+            model: attempt.model,
+            contents: modelContents,
+            config: ttsConfig
+          }),
+          attempt.timeoutMs,
+          `listen_tts:${attempt.label}`
+        );
+      }
     })),
     { taskType: "tts", estimatedTokens: estimateTokensForText(cleanText) + 40 }
   );
-  const wavData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!wavData) {
+  const inlineAudio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  const rawAudioData = inlineAudio?.data;
+  if (!rawAudioData) {
     throw new Error("Speech synthesis returned empty audio");
   }
+  const mime = (inlineAudio?.mimeType || "").toLowerCase();
+  const isAlreadyWav = mime.includes("wav") || rawAudioData.startsWith("UklGR");
+  const wavData = isAlreadyWav ? rawAudioData : pcm16ToWavBase64Node(rawAudioData, 24e3);
   const result = {
     audioBase64: wavData,
     audioMimeType: "audio/wav",
@@ -7872,12 +7931,14 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     didDailyReset = balMeta.didDailyReset;
   }
   const settings = getUserSettings(userId);
-  const history = getRecentMessages(userId, 1500);
   const memories = getUserMemories(userId, 100);
   const payments = getAllPaymentOrdersForUser(userId, 300);
   const operations = getPaidOrdersForUser(userId, 300);
   const purchases = getPurchasesForUser(userId, 300);
   const minuteLedger = getMinuteLedger(userId, 500);
+  const purchaseHistory = toPurchaseLedgerItems(
+    operations.length > 0 ? operations : payments
+  );
   const { configured: telegramBotConfigured, botUsername: telegramBotUsername } = getTelegramBotConfig();
   const numericTgId = extractNumericTelegramUserId(userId);
   return {
@@ -7889,6 +7950,11 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     kvKey: `user:${numericTgId || userId}`,
     mode: resolveNovaMode(balance),
     balance,
+    first_seen_at: balance.firstSeenTimestamp,
+    daily_free_seconds_remaining: balance.freeSecondsRemaining,
+    last_daily_reset_at: balance.lastFreeResetAt,
+    paid_minutes_balance: Number((balance.paidSecondsRemaining / 60).toFixed(2)),
+    purchase_history: purchaseHistory,
     firstSeenTimestamp: balance.firstSeenTimestamp,
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
     freeSecondsLeft: balance.freeSecondsLeft,
@@ -7907,7 +7973,8 @@ function buildNodeUnifiedUserState(userId, tzOffsetMinutes = 0, meta) {
     ...meta?.sessionToken ? { sessionToken: meta.sessionToken } : {},
     settings,
     nativeLanguage: settings.nativeLanguage ?? null,
-    history,
+    // Device-only history rule: server never stores or returns conversation logs
+    history: [],
     memories,
     purchases,
     operations,
@@ -7928,15 +7995,37 @@ async function startServer() {
   });
   app.use(express.json({ limit: "15mb" }));
   app.get("/api/health", (_req, res) => {
+    const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+    const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const mistralConfigured = Boolean(process.env.MISTRAL_API_KEY?.trim());
+    const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+    const cohereConfigured = Boolean(process.env.COHERE_API_KEY?.trim());
+    const telegramConfigured = Boolean(resolveTelegramBotToken(process.env));
     res.json({
       ok: true,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      fallbackConfigured: Boolean(process.env.GROQ_API_KEY),
-      mistralConfigured: Boolean(process.env.MISTRAL_API_KEY),
-      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
-      cohereConfigured: Boolean(process.env.COHERE_API_KEY),
+      runtime: "node-express",
+      geminiConfigured,
+      fallbackConfigured: groqConfigured,
+      mistralConfigured,
+      cloudflareAiConfigured: false,
+      openrouterConfigured,
+      cohereConfigured,
       aiConfigured: hasAnyAiProviderConfigured(process.env),
-      telegramConfigured: Boolean(resolveTelegramBotToken(process.env)),
+      telegramConfigured,
+      providers: {
+        groq: groqConfigured,
+        gemini: geminiConfigured,
+        mistral: mistralConfigured,
+        openrouter: openrouterConfigured,
+        cohere: cohereConfigured,
+        cloudflareAi: false,
+        telegram: telegramConfigured
+      },
+      bindings: {
+        db: true,
+        kv: false,
+        ai: false
+      },
       videosCount: NOVA_EMOTION_CATALOG.length
     });
   });
@@ -8082,15 +8171,10 @@ async function startServer() {
           personalityArchetype: typeof s.personalityArchetype === "string" ? normalizePersonalityArchetype(s.personalityArchetype) : void 0
         });
       }
-      const incomingHistory = Array.isArray(body.history) ? body.history : Array.isArray(body.messages) ? body.messages : null;
-      if (incomingHistory) {
-        syncOfflineHistoryMessages(userId, incomingHistory);
-      }
       if (body.liveTurn && typeof body.liveTurn === "object") {
         const lt = body.liveTurn;
         const rawUser = typeof lt.userText === "string" ? lt.userText : "";
         const userCheck = sanitizeUserMessage(rawUser);
-        const assistantText = typeof lt.assistantText === "string" ? lt.assistantText.trim().slice(0, 4e3) : "";
         const currentSettings = getUserSettings(userId);
         let activeLang = currentSettings.lockedLanguage;
         if (userCheck.valid) {
@@ -8114,24 +8198,11 @@ async function startServer() {
             personalityTraits: nextTraits
           });
           if (currentSettings.memoryEnabled) {
-            const recentForName = getRecentMessages(userId, HISTORY_CONTEXT_LIMIT);
-            const lastAssistantMsg = [...recentForName].reverse().find((m) => m.role === "assistant")?.content ?? null;
-            const nameFact = extractUserNameFact(userCheck.cleanText, lastAssistantMsg);
+            const nameFact = extractUserNameFact(userCheck.cleanText, null);
             if (nameFact) addUserMemoryFact(userId, nameFact);
             const explicitRemember = extractExplicitRememberFact(userCheck.cleanText);
             if (explicitRemember) addUserMemoryFact(userId, explicitRemember);
           }
-          appendMessage(
-            userId,
-            "user",
-            userCheck.cleanText,
-            activeLang,
-            inferEmotionFromText(userCheck.cleanText, "user").id
-          );
-        }
-        if (assistantText) {
-          const emotionSpec = typeof lt.emotionId === "string" && lt.emotionId.trim() ? getEmotionSpec(lt.emotionId.trim()) : inferEmotionFromText(assistantText, "assistant");
-          appendMessage(userId, "assistant", assistantText, activeLang, emotionSpec.id);
         }
       }
       res.json(
@@ -8312,7 +8383,7 @@ async function startServer() {
             reply: "",
             mode: resolveNovaMode(balance),
             balance,
-            history: getRecentMessages(userId, 50),
+            history: [],
             memories: getUserMemories(userId, 25)
           });
           return;
@@ -8354,6 +8425,7 @@ async function startServer() {
         clientHistory: trimmedClientHistory,
         lastTopic: typeof lastTopic === "string" ? lastTopic : null,
         deferPersistence: isDeferred,
+        skipMessagePersistence: true,
         isFirstTurn: body.isFirstTurn === true,
         isVoiceSession: isVoiceTurn
       });
@@ -8365,34 +8437,32 @@ async function startServer() {
       }
       const deductedSource = null;
       const now = Date.now();
-      const history = isDeferred ? [
-        ...Array.isArray(clientHistory) ? clientHistory : getRecentMessages(userId, 1500),
+      const ephemeralHistory = [
+        ...Array.isArray(trimmedClientHistory) ? trimmedClientHistory : [],
         ...result.userTranscript ? [
           {
-            id: now,
             role: "user",
             content: result.userTranscript,
-            language: result.lockedLanguage,
-            emotion: inferEmotionFromText(result.userTranscript, "user").id,
             createdAt: now
           }
         ] : [],
         ...result.reply ? [
           {
-            id: now + 1,
             role: "assistant",
             content: result.reply,
-            language: result.replyLanguage || result.lockedLanguage,
-            emotion: result.emotionId,
             createdAt: now + 1
           }
         ] : []
-      ].slice(-1500) : getRecentMessages(userId, 1500);
+      ];
       const memories = getUserMemories(userId, 100);
       const payments = getAllPaymentOrdersForUser(userId, 300);
+      const operations = getPaidOrdersForUser(userId, 300);
       const minuteLedger = getMinuteLedger(userId, 500);
+      const purchaseHistory = toPurchaseLedgerItems(
+        operations.length > 0 ? operations : payments
+      );
       const nextLastTopic = extractConciseLastTopic(
-        history,
+        ephemeralHistory,
         typeof lastTopic === "string" ? lastTopic : null
       );
       let savedNativeLanguage = getUserSettings(userId).nativeLanguage ?? null;
@@ -8417,7 +8487,8 @@ async function startServer() {
         lastFreeResetAt: balance.lastFreeResetAt,
         lastTopic: nextLastTopic,
         persistenceDeferred: isDeferred,
-        history,
+        history: [],
+        purchase_history: purchaseHistory,
         memories,
         payments,
         minuteLedger,
@@ -8532,11 +8603,14 @@ async function startServer() {
       res.status(401).json({ error: "Unauthorized session" });
       return;
     }
+    const operations = getPaidOrdersForUser(userId, 300);
+    const payments = getAllPaymentOrdersForUser(userId, 300);
     res.json({
-      history: getRecentMessages(userId, 1500),
+      history: [],
       memories: getUserMemories(userId, 100),
-      operations: getPaidOrdersForUser(userId, 300),
-      payments: getAllPaymentOrdersForUser(userId, 300),
+      operations,
+      payments,
+      purchase_history: toPurchaseLedgerItems(operations.length > 0 ? operations : payments),
       minuteLedger: getMinuteLedger(userId, 500),
       settings: getUserSettings(userId)
     });
@@ -8703,7 +8777,6 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    const history = getRecentMessages(order.userId, 1500);
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
     const minuteLedger = getMinuteLedger(order.userId, 500);
@@ -8713,7 +8786,8 @@ async function startServer() {
       freeSeconds: balance.freeSeconds,
       paidSeconds: balance.paidSeconds,
       lastFreeResetAt: balance.lastFreeResetAt,
-      history,
+      history: [],
+      purchase_history: toPurchaseLedgerItems(operations.length > 0 ? operations : payments),
       operations,
       payments,
       minuteLedger,
@@ -8746,10 +8820,10 @@ async function startServer() {
         Number(tzOffsetMinutes) || 0
       );
       const balance = result.order ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0) : null;
-      const history = result.order ? getRecentMessages(result.order.userId, 1500) : void 0;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : void 0;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : void 0;
       const minuteLedger = result.order ? getMinuteLedger(result.order.userId, 500) : void 0;
+      const purchaseHistory = operations || payments ? toPurchaseLedgerItems((operations && operations.length > 0 ? operations : payments) || []) : void 0;
       res.json({
         ...result,
         balance,
@@ -8758,7 +8832,8 @@ async function startServer() {
           paidSeconds: balance.paidSeconds,
           lastFreeResetAt: balance.lastFreeResetAt
         } : {},
-        history,
+        history: [],
+        purchase_history: purchaseHistory,
         operations,
         payments,
         minuteLedger,

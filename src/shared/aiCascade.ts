@@ -504,24 +504,6 @@ export async function askNovaCascade(
           : []),
       ]
     : [
-        ...(env.GEMINI_API_KEY?.trim()
-          ? [
-              {
-                provider: 'gemini' as const,
-                model: textGeminiModel,
-                apiKey: env.GEMINI_API_KEY,
-                run: () =>
-                  callGeminiCascade({
-                    env,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    model: textGeminiModel,
-                    maxOutputTokens: maxTokens,
-                    timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
-                  }),
-              },
-            ]
-          : []),
         ...(env.GROQ_API_KEY?.trim()
           ? [
               {
@@ -542,6 +524,24 @@ export async function askNovaCascade(
               },
             ]
           : []),
+        ...(env.GEMINI_API_KEY?.trim()
+          ? [
+              {
+                provider: 'gemini' as const,
+                model: textGeminiModel,
+                apiKey: env.GEMINI_API_KEY,
+                run: () =>
+                  callGeminiCascade({
+                    env,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    model: textGeminiModel,
+                    maxOutputTokens: maxTokens,
+                    timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
         ...(env.MISTRAL_API_KEY?.trim()
           ? [
               {
@@ -557,23 +557,6 @@ export async function askNovaCascade(
                     systemPrompt,
                     messages: boundedMessages,
                     maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                  }),
-              },
-            ]
-          : []),
-        ...(env.AI && typeof env.AI.run === 'function'
-          ? [
-              {
-                provider: 'cloudflare-ai' as const,
-                model: cfModel,
-                run: () =>
-                  callCloudflareAI({
-                    ai: env.AI,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    model: cfModel,
-                    maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
                     timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
                   }),
               },
@@ -612,6 +595,23 @@ export async function askNovaCascade(
                     messages: boundedMessages,
                     model: cohereModel,
                     maxTokens,
+                    timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
+                  }),
+              },
+            ]
+          : []),
+        ...(env.AI && typeof env.AI.run === 'function'
+          ? [
+              {
+                provider: 'cloudflare-ai' as const,
+                model: cfModel,
+                run: () =>
+                  callCloudflareAI({
+                    ai: env.AI,
+                    systemPrompt,
+                    messages: boundedMessages,
+                    model: cfModel,
+                    maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
                     timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
                   }),
               },

@@ -190,8 +190,9 @@ export function parseRegisteredAtMs(
 
 /**
  * Calculates 1-based day number from `registered_at` to `todayDateKey` (YYYY-MM-DD):
- * - Days 1..3: 900 seconds (15 minutes) per day
- * - Day 4+:    300 seconds (5 minutes) per day
+ * - Days 1..3:  900 seconds (15 minutes) per day
+ * - Days 4..30: 300 seconds (5 minutes) per day
+ * - Day 31+:    0 seconds (free daily allowance ends; purchased_seconds never expire)
  */
 export function resolveD1DailyFreeAllowance(
   registeredAt: string | number | null | undefined,
@@ -216,12 +217,27 @@ export function resolveD1DailyFreeAllowance(
     dayNumber = Math.max(1, Math.floor(Math.max(0, nowMs - regMs) / 86_400_000) + 1);
   }
 
-  const isFirstThreeDays = dayNumber <= 3;
+  if (dayNumber <= 3) {
+    return {
+      registeredAtMs: regMs,
+      dayNumber,
+      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS,
+    };
+  }
+  if (dayNumber <= 30) {
+    return {
+      registeredAtMs: regMs,
+      dayNumber,
+      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
+      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS,
+    };
+  }
   return {
     registeredAtMs: regMs,
     dayNumber,
-    dailyFreeMinutes: isFirstThreeDays ? FIRST_3_DAYS_FREE_MINUTES : AFTER_3_DAYS_FREE_MINUTES,
-    dailyFreeSeconds: isFirstThreeDays ? FIRST_3_DAYS_FREE_SECONDS : AFTER_3_DAYS_FREE_SECONDS,
+    dailyFreeMinutes: 0,
+    dailyFreeSeconds: 0,
   };
 }
 

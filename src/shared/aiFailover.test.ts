@@ -33,7 +33,7 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 3 single-key Gemini models first and 4 single-key Groq models second', () => {
+test('buildAiChatAttempts strictly runs 4 single-key Groq models first and 3 single-key Gemini models second', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
@@ -44,9 +44,9 @@ test('buildAiChatAttempts strictly runs 3 single-key Gemini models first and 4 s
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
-    'gemini-3.1-flash-lite',
     'gemini-3.5-flash-lite',
     'gemini-flash-lite-latest',
+    'gemini-3.1-flash-lite',
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
     'llama-3.1-8b-instant',
@@ -54,49 +54,49 @@ test('buildAiChatAttempts strictly runs 3 single-key Gemini models first and 4 s
     'openai/gpt-oss-20b',
     'qwen/qwen3-32b',
   ]);
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.1-flash-lite');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3200);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 2800);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 3000);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 2500);
   assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 3000);
   assert.equal(attempts.length, 7);
 
-  // First 3 attempts: single-key Gemini free-tier cascade
-  assert.equal(attempts[0].provider, 'gemini');
+  // First 4 attempts: ultra-fast single-key Groq free-tier cascade
+  assert.equal(attempts[0].provider, 'groq');
   assert.equal(attempts[0].usedKey, 'key1');
-  assert.equal(attempts[0].apiKey, 'single-gemini-key');
-  assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 3200);
+  assert.equal(attempts[0].apiKey, 'single-groq-key');
+  assert.equal(attempts[0].label, 'groq_primary');
+  assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[0].timeoutMs, 2500);
 
-  assert.equal(attempts[1].provider, 'gemini');
-  assert.equal(attempts[1].usedKey, 'key1');
-  assert.equal(attempts[1].label, 'gemini_secondary');
-  assert.equal(attempts[1].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[1].provider, 'groq');
+  assert.equal(attempts[1].label, 'groq_secondary');
+  assert.equal(attempts[1].model, 'llama-3.3-70b-versatile');
 
-  assert.equal(attempts[2].provider, 'gemini');
-  assert.equal(attempts[2].label, 'gemini_tertiary');
-  assert.equal(attempts[2].model, 'gemini-flash-lite-latest');
+  assert.equal(attempts[2].provider, 'groq');
+  assert.equal(attempts[2].label, 'groq_tertiary');
+  assert.equal(attempts[2].model, 'openai/gpt-oss-20b');
 
-  // Next 4 attempts: single-key Groq free-tier cascade
   assert.equal(attempts[3].provider, 'groq');
-  assert.equal(attempts[3].usedKey, 'key2');
-  assert.equal(attempts[3].apiKey, 'single-groq-key');
-  assert.equal(attempts[3].label, 'groq_primary');
-  assert.equal(attempts[3].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[3].timeoutMs, 2800);
+  assert.equal(attempts[3].label, 'groq_quaternary');
+  assert.equal(attempts[3].model, 'qwen/qwen3-32b');
 
-  assert.equal(attempts[4].provider, 'groq');
-  assert.equal(attempts[4].label, 'groq_secondary');
-  assert.equal(attempts[4].model, 'llama-3.3-70b-versatile');
+  // Next 3 attempts: single-key Gemini free-tier cascade
+  assert.equal(attempts[4].provider, 'gemini');
+  assert.equal(attempts[4].usedKey, 'key2');
+  assert.equal(attempts[4].apiKey, 'single-gemini-key');
+  assert.equal(attempts[4].label, 'primary');
+  assert.equal(attempts[4].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[4].timeoutMs, 3000);
 
-  assert.equal(attempts[5].provider, 'groq');
-  assert.equal(attempts[5].label, 'groq_tertiary');
-  assert.equal(attempts[5].model, 'openai/gpt-oss-20b');
+  assert.equal(attempts[5].provider, 'gemini');
+  assert.equal(attempts[5].usedKey, 'key2');
+  assert.equal(attempts[5].label, 'gemini_secondary');
+  assert.equal(attempts[5].model, 'gemini-flash-lite-latest');
 
-  assert.equal(attempts[6].provider, 'groq');
-  assert.equal(attempts[6].label, 'groq_quaternary');
-  assert.equal(attempts[6].model, 'qwen/qwen3-32b');
+  assert.equal(attempts[6].provider, 'gemini');
+  assert.equal(attempts[6].label, 'gemini_tertiary');
+  assert.equal(attempts[6].model, 'gemini-3.1-flash-lite');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -119,10 +119,10 @@ test('buildAiChatAttempts adds all 3 Gemini free-tier models on single GEMINI_AP
 
   assert.equal(attempts.length, 3);
   assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[2].label, 'gemini_tertiary');
   assert.equal(attempts[2].apiKey, 'only-primary-key');
-  assert.equal(attempts[2].model, 'gemini-flash-lite-latest');
+  assert.equal(attempts[2].model, 'gemini-3.1-flash-lite');
 });
 
 test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {
@@ -146,10 +146,10 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts.length, 2);
   assert.equal(attempts[0].apiKey, 'pk');
   assert.equal(attempts[0].usedKey, 'key1');
-  assert.equal(attempts[0].model, 'gemini-2.5-flash-preview-tts');
+  assert.equal(attempts[0].model, 'gemini-3.8-flash-lite-tts');
   assert.equal(attempts[0].timeoutMs, PRIMARY_TTS_TIMEOUT_MS);
   assert.equal(attempts[1].apiKey, 'pk');
-  assert.equal(attempts[1].model, 'gemini-3.8-flash-lite-tts');
+  assert.equal(attempts[1].model, 'gemini-3.1-flash-tts-preview');
 });
 
 test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
@@ -183,9 +183,19 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('MSG_10'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
   assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
+  const step2Prompt = buildNovaSystemInstruction({
+    memories: [],
+    recentMessages: [
+      {
+        role: 'assistant',
+        content: 'Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?',
+      },
+    ],
+    isLiveVoice: true,
+  });
   assert.ok(livePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
-  assert.ok(livePrompt.includes('I am Nova, we can talk like friends and practice any language. What is your name?'));
-  assert.ok(livePrompt.includes("Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you."));
+  assert.ok(livePrompt.includes('Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?'));
+  assert.ok(step2Prompt.includes('Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу.'));
   assert.ok(livePrompt.includes('switch ONLY on explicit user command'));
   assert.ok(livePrompt.includes('Execute every explicit user command strictly'));
   assert.ok(!livePrompt.toLowerCase().includes('food scanner'));
@@ -224,7 +234,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     lockedLanguage: 'uz-UZ',
     isLiveVoice: true,
   });
-  assert.ok(knownNameFollowup.includes("Nice to meet you, Timur! Which language do you want to speak like a native speaker? I'll help you."));
+  assert.ok(knownNameFollowup.includes("Nice to meet you, Timur. Which language do you want to speak? As a native speaker I'll help you."));
+  assert.ok(knownNameFollowup.includes('Рад познакомиться, Timur. Какой язык хочешь говорить? Как носитель языка я помогу.'));
   assert.ok(knownNameFollowup.includes('Ignore unrelated foreign speech without an explicit switch command'));
 
   const justAskedUnknownNamePrompt = buildNovaSystemInstruction({
@@ -241,7 +252,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     isLiveVoice: false,
   });
   assert.ok(justAskedUnknownNamePrompt.includes("STEP 2: Extract user's name [Name]"));
-  assert.ok(justAskedUnknownNamePrompt.includes("Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you."));
+  assert.ok(justAskedUnknownNamePrompt.includes("Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you."));
+  assert.ok(justAskedUnknownNamePrompt.includes('Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу.'));
   assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (first conversation'));
 });
 
@@ -419,19 +431,23 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
       MISTRAL_API_KEY: 'mis-key',
     });
 
-    // 429 on gemini-3.1-flash-lite cools down ONLY that model
+    // 429 on gemini-3.5-flash-lite cools down ONLY that model
     markAiAttemptCooldown({
       provider: 'gemini',
-      model: 'gemini-3.1-flash-lite',
+      model: 'gemini-3.5-flash-lite',
       apiKey: 'gem-key',
       error: Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 }),
       nowMs: t0,
     });
     const afterModel429 = filterActiveAiAttempts(attempts, t0 + 5000);
-    assert.equal(afterModel429[0].model, 'gemini-3.5-flash-lite');
+    assert.equal(afterModel429[0].model, 'llama-3.1-8b-instant');
     assert.equal(
-      afterModel429.some((a) => a.model === 'gemini-3.1-flash-lite'),
+      afterModel429.some((a) => a.model === 'gemini-3.5-flash-lite'),
       false
+    );
+    assert.equal(
+      afterModel429.some((a) => a.model === 'gemini-flash-lite-latest'),
+      true
     );
 
     // 401 on groq cools down ALL groq models for that key

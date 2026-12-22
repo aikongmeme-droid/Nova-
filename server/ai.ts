@@ -284,6 +284,7 @@ export async function runNovaChatTurn(params: {
   clientHistory?: Array<{ role: string; content: string }>;
   lastTopic?: string | null;
   deferPersistence?: boolean;
+  skipMessagePersistence?: boolean;
   isFirstTurn?: boolean;
   isVoiceSession?: boolean;
 }): Promise<{
@@ -333,15 +334,15 @@ export async function runNovaChatTurn(params: {
     ? null
     : normalizeToBcp47(params.practiceLanguage) ||
       settings.lockedLanguage ||
-      'en-US';
+      null;
   const preResolvedLang = isFirstTurnAutoDetect
     ? null
     : !hasImage && params.textInput?.trim()
       ? resolveNextConversationLanguage({
           currentLanguage: activeBaseLang,
           userText: params.textInput,
-        }).language
-      : activeBaseLang;
+        }).language || 'en-US'
+      : activeBaseLang || 'en-US';
   const effectiveNativeLang =
     (typeof params.nativeLanguage === 'string' && params.nativeLanguage.trim()) ||
     'en';
@@ -612,7 +613,7 @@ export async function runNovaChatTurn(params: {
                       config: {
                         ...chatConfig,
                         abortSignal,
-                        maxOutputTokens: maxTurnTokens,
+                        maxOutputTokens: hasImage ? maxTurnTokens : Math.max(maxTurnTokens, 360),
                         ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
                       },
                     }
@@ -955,18 +956,20 @@ export async function runNovaChatTurn(params: {
         : null;
 
   if (!params.deferPersistence) {
-    if (userTranscript) {
-      appendMessage(
-        params.userId,
-        'user',
-        userTranscript,
-        effectiveLang,
-        inferEmotionFromText(userTranscript, 'user').id
-      );
-    }
+    if (!params.skipMessagePersistence) {
+      if (userTranscript) {
+        appendMessage(
+          params.userId,
+          'user',
+          userTranscript,
+          effectiveLang,
+          inferEmotionFromText(userTranscript, 'user').id
+        );
+      }
 
-    if (reply) {
-      appendMessage(params.userId, 'assistant', reply, replyLang, emotionSpec.id);
+      if (reply) {
+        appendMessage(params.userId, 'assistant', reply, replyLang, emotionSpec.id);
+      }
     }
 
     if (settings.memoryEnabled) {
@@ -1049,24 +1052,32 @@ export async function runNovaChatTurn(params: {
           provider: 'gemini',
           model: attempt.model,
           apiKey: attempt.apiKey,
-          run: () =>
-            withTimeout(
+          run: () => {
+            const supportsSpeechMetadata = !attempt.model.includes('3.1-flash-tts');
+            const modelContents = supportsSpeechMetadata
+              ? ttsContents
+              : [{ role: 'user', parts: [{ text: reply }] }];
+            return withTimeout(
               getTtsAiClient(attempt.apiKey).models.generateContent({
                 model: attempt.model,
-                contents: ttsContents,
+                contents: modelContents,
                 config: ttsConfig,
               }),
               attempt.timeoutMs,
               `tts:${attempt.label}`
-            ),
+            );
+          },
         })),
         { taskType: 'tts', estimatedTokens: estimateTokensForText(reply) + 40 }
       );
 
-      const wavData =
-        ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (wavData) {
-        audioBase64 = wavData;
+      const inlineAudio =
+        ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const rawAudioData = inlineAudio?.data;
+      if (rawAudioData) {
+        const mime = (inlineAudio?.mimeType || '').toLowerCase();
+        const isAlreadyWav = mime.includes('wav') || rawAudioData.startsWith('UklGR');
+        audioBase64 = isAlreadyWav ? rawAudioData : pcm16ToWavBase64Node(rawAudioData, 24000);
         audioMimeType = 'audio/wav';
       }
     } catch (ttsErr) {
@@ -1098,6 +1109,25 @@ export async function runNovaChatTurn(params: {
     audioMimeType,
     memoryFact: parsed.memoryFact?.trim() || null,
   };
+}
+
+function pcm16ToWavBase64Node(pcmBase64: string, sampleRate = 24000): string {
+  const pcm = Buffer.from(pcmBase64, 'base64');
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]).toString('base64');
 }
 
 const ttsCache = new Map<
@@ -1230,25 +1260,34 @@ export async function synthesizeMessageSpeech(params: {
       provider: 'gemini',
       model: attempt.model,
       apiKey: attempt.apiKey,
-      run: () =>
-        withTimeout(
+      run: () => {
+        const supportsSpeechMetadata = !attempt.model.includes('3.1-flash-tts');
+        const modelContents = supportsSpeechMetadata
+          ? ttsContents
+          : [{ role: 'user', parts: [{ text: cleanText }] }];
+        return withTimeout(
           getTtsAiClient(attempt.apiKey).models.generateContent({
             model: attempt.model,
-            contents: ttsContents,
+            contents: modelContents,
             config: ttsConfig,
           }),
           attempt.timeoutMs,
           `listen_tts:${attempt.label}`
-        ),
+        );
+      },
     })),
     { taskType: 'tts', estimatedTokens: estimateTokensForText(cleanText) + 40 }
   );
 
-  const wavData =
-    ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!wavData) {
+  const inlineAudio =
+    ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  const rawAudioData = inlineAudio?.data;
+  if (!rawAudioData) {
     throw new Error('Speech synthesis returned empty audio');
   }
+  const mime = (inlineAudio?.mimeType || '').toLowerCase();
+  const isAlreadyWav = mime.includes('wav') || rawAudioData.startsWith('UklGR');
+  const wavData = isAlreadyWav ? rawAudioData : pcm16ToWavBase64Node(rawAudioData, 24000);
 
   const result = {
     audioBase64: wavData,

@@ -89,7 +89,11 @@ import {
   transcribeWithGroqWhisper,
   type EdgeChatTurnOutput,
 } from './groqFallback';
-import type { MinuteLedgerItem, PaymentHistoryItem } from './userStateTypes';
+import {
+  type MinuteLedgerItem,
+  type PaymentHistoryItem,
+  toPurchaseLedgerItems,
+} from './userStateTypes';
 import { buildEmotionTimeline, resolveVoiceProsody } from './voiceProsody';
 import {
   type AiProviderId,
@@ -140,7 +144,7 @@ import {
 
 export interface EdgeKvNamespace {
   get(key: string): Promise<string | null>;
-  put(key: string, value: string): Promise<void>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
   delete(key: string): Promise<void>;
   list?: (options?: {
     prefix?: string;
@@ -188,6 +192,7 @@ export interface EdgeApiEnv {
   WEBAPP_URL?: string;
   DB?: EdgeD1Database;
   NOVA_DB?: EdgeD1Database;
+  NOVA?: EdgeKvNamespace;
   NOVA_KV?: EdgeKvNamespace;
   KV?: EdgeKvNamespace;
   runtimeName?: string;
@@ -207,10 +212,11 @@ const fallbackMemoryKv = new Map<string, string>();
 
 interface KvStore {
   isCloudflareKv: boolean;
+  kvBindingName: 'NOVA' | 'NOVA_KV' | 'KV' | 'memory-fallback';
   isD1: boolean;
   d1: EdgeD1Database | null;
   getJson<T>(key: string): Promise<T | null>;
-  putJson(key: string, value: unknown): Promise<void>;
+  putJson(key: string, value: unknown, options?: { expirationTtl?: number }): Promise<void>;
   delete(key: string): Promise<void>;
   listKeys(prefix: string): Promise<string[]>;
 }
@@ -227,19 +233,26 @@ function resolveD1Binding(env: EdgeApiEnv): EdgeD1Database | null {
 
 function createKvStore(env: EdgeApiEnv): KvStore {
   const d1 = resolveD1Binding(env);
-  const binding =
+  let binding: EdgeKvNamespace | null = null;
+  let kvBindingName: 'NOVA' | 'NOVA_KV' | 'KV' | 'memory-fallback' = 'memory-fallback';
+  if (env.NOVA && typeof env.NOVA.get === 'function' && typeof env.NOVA.put === 'function') {
+    binding = env.NOVA;
+    kvBindingName = 'NOVA';
+  } else if (
     env.NOVA_KV &&
     typeof env.NOVA_KV.get === 'function' &&
     typeof env.NOVA_KV.put === 'function'
-      ? env.NOVA_KV
-      : env.KV &&
-          typeof env.KV.get === 'function' &&
-          typeof env.KV.put === 'function'
-        ? env.KV
-        : null;
+  ) {
+    binding = env.NOVA_KV;
+    kvBindingName = 'NOVA_KV';
+  } else if (env.KV && typeof env.KV.get === 'function' && typeof env.KV.put === 'function') {
+    binding = env.KV;
+    kvBindingName = 'KV';
+  }
 
   return {
     isCloudflareKv: Boolean(binding),
+    kvBindingName,
     isD1: Boolean(d1),
     d1,
     async getJson<T>(key: string): Promise<T | null> {
@@ -257,10 +270,22 @@ function createKvStore(env: EdgeApiEnv): KvStore {
         }
       }
     },
-    async putJson(key: string, value: unknown): Promise<void> {
+    async putJson(
+      key: string,
+      value: unknown,
+      options?: { expirationTtl?: number }
+    ): Promise<void> {
       const serialized = JSON.stringify(value);
       fallbackMemoryKv.set(key, serialized);
       if (binding) {
+        if (options?.expirationTtl && options.expirationTtl > 0) {
+          try {
+            await binding.put(key, serialized, { expirationTtl: options.expirationTtl });
+            return;
+          } catch {
+            // Fall back to put without options if custom KV stub rejects third arg
+          }
+        }
         await binding.put(key, serialized);
       }
     },
@@ -1421,6 +1446,9 @@ function buildUnifiedStateResponse(
   }
 ) {
   const balance = formatRecordBalance(record);
+  const purchaseHistory = toPurchaseLedgerItems(
+    (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+  );
   return {
     ok: true,
     userId: record.userId,
@@ -1430,10 +1458,16 @@ function buildUnifiedStateResponse(
     practiceLanguage: record.settings?.lockedLanguage ?? record.practice_language ?? null,
     d1Bound: kv.isD1,
     kvBound: kv.isCloudflareKv,
+    kvBindingName: kv.kvBindingName,
     liveWsSupported: false,
     kvKey: userKvKey(record.userId),
     mode: resolveNovaMode(balance),
     balance,
+    first_seen_at: balance.firstSeenTimestamp,
+    daily_free_seconds_remaining: balance.freeSecondsRemaining,
+    last_daily_reset_at: balance.lastFreeResetAt,
+    paid_minutes_balance: Number((balance.paidSecondsRemaining / 60).toFixed(2)),
+    purchase_history: purchaseHistory,
     firstSeenTimestamp: balance.firstSeenTimestamp,
     registeredAt: record.registeredAt || new Date(balance.firstSeenTimestamp).toISOString(),
     freeWindowStartTimestamp: balance.freeWindowStartTimestamp,
@@ -1458,7 +1492,8 @@ function buildUnifiedStateResponse(
     isNewUser: Boolean(meta?.isNewUser),
     didDailyReset: Boolean(meta?.didDailyReset),
     ...(meta?.sessionToken ? { sessionToken: meta.sessionToken } : {}),
-    history: record.history,
+    // Device-only history rule: server never stores or returns conversation logs
+    history: [],
     memories: record.memories,
     purchases: record.purchases ?? [],
     operations: record.operations,
@@ -2009,18 +2044,7 @@ async function creditEdgeOrderAtomic(params: {
   }
   userRecord.balanceHistory = userRecord.minuteLedger;
 
-  const historyEntry: EdgeHistoryEntry = {
-    id: now + Math.floor(Math.random() * 1000),
-    role: 'assistant',
-    content: formatStarsPurchaseHistoryText(order.minutes, paidStarsAmount, orderId),
-    language: userRecord.settings.lockedLanguage || 'en-US',
-    emotion: 'joy',
-    createdAt: now,
-  };
-  userRecord.history.push(historyEntry);
-  if (userRecord.history.length > MAX_HISTORY_ITEMS) {
-    userRecord.history = userRecord.history.slice(-MAX_HISTORY_ITEMS);
-  }
+  userRecord.history = [];
   userRecord.updatedAt = now;
 
   order.status = 'paid';
@@ -2112,33 +2136,37 @@ async function callGeminiTtsEdge(params: {
     ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with clean, pure, accent-free pronunciation and natural speech rhythm.`
     : `Speak natively in ${params.language} with natural pronunciation and cadence.`;
 
-  const requestBody = JSON.stringify({
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text: params.text,
-            speechMetadata: {
-              style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
-            },
-          },
-        ],
-      },
-    ],
-    generationConfig: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
-        },
-      },
-    },
-  });
-
   let res: Response | null = null;
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i];
+    const supportsSpeechMetadata = !attempt.model.includes('3.1-flash-tts');
+    const requestBody = JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            supportsSpeechMetadata
+              ? {
+                  text: params.text,
+                  speechMetadata: {
+                    style: `${params.styleDirective}. ${nativeHint} Gentle, warm, realistic 18-year-old young woman voice with human pauses and emotional continuity.`,
+                  },
+                }
+              : {
+                  text: params.text,
+                },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
+          },
+        },
+      },
+    });
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       attempt.model
     )}:generateContent?key=${encodeURIComponent(attempt.apiKey)}`;
@@ -2360,8 +2388,51 @@ function buildStructuredCascadeTurnOutput(
   };
 }
 
+async function isEdgeProviderCoolingDown(
+  kv: KvStore | undefined,
+  provider: string,
+  model?: string
+): Promise<boolean> {
+  if (!kv || !kv.isCloudflareKv) return false;
+  const key = `cooldown:${provider}:${model || '*'}`;
+  const entry = await kv.getJson<{ until: number }>(key);
+  return Boolean(entry && typeof entry.until === 'number' && entry.until > Date.now());
+}
+
+async function markEdgeProviderCooldown(
+  kv: KvStore | undefined,
+  provider: string,
+  model: string | undefined,
+  error: unknown
+): Promise<void> {
+  if (!kv || !kv.isCloudflareKv) return;
+  const status =
+    error && typeof error === 'object' && 'status' in error && typeof (error as { status?: unknown }).status === 'number'
+      ? (error as { status: number }).status
+      : undefined;
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const is404 = status === 404 || /\b404\b|not found/i.test(msg);
+  const ttlSeconds = is404 ? 300 : 60;
+  const isCooldownWorthy =
+    is404 ||
+    status === 429 ||
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    (typeof status === 'number' && status >= 500) ||
+    /\b(429|401|402|403|500|502|503|504)\b|AI_TIMEOUT|timeout|aborted/i.test(msg);
+  if (!isCooldownWorthy) return;
+  const key = `cooldown:${provider}:${model || '*'}`;
+  await kv.putJson(
+    key,
+    { until: Date.now() + ttlSeconds * 1000, status: status ?? null },
+    { expirationTtl: ttlSeconds }
+  );
+}
+
 async function callAiChatWithFallbackEdge(params: {
   env: EdgeApiEnv;
+  kv?: KvStore;
   textInput?: string;
   audioBase64?: string;
   audioMimeType?: string;
@@ -2467,7 +2538,16 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         : 'AI keys are not configured on the server.'
     );
   }
-  const activeAttempts = filterActiveAiAttempts(rawAttempts);
+  let activeAttempts = filterActiveAiAttempts(rawAttempts);
+  if (params.kv) {
+    const cooledFlags = await Promise.all(
+      activeAttempts.map((a) => isEdgeProviderCoolingDown(params.kv, a.provider, a.model))
+    );
+    const nonCooled = activeAttempts.filter((_a, idx) => !cooledFlags[idx]);
+    if (nonCooled.length > 0) {
+      activeAttempts = nonCooled;
+    }
+  }
   const resolvedTaskType: AiTaskKind =
     params.taskType ?? (hasImage ? 'food_vision' : 'text_chat');
   const estimatedInputTokens =
@@ -2754,6 +2834,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         apiKey: 'apiKey' in attempt ? attempt.apiKey : undefined,
         error: err,
       });
+      await markEdgeProviderCooldown(params.kv, attempt.provider, attempt.model, err).catch(
+        () => {}
+      );
       const errStatus =
         err && typeof err === 'object' && 'status' in err
           ? (err as { status?: unknown }).status
@@ -2808,21 +2891,42 @@ export async function handleEdgeApiRequest(
   const botUsername = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || null;
 
   if (pathname === '/api/health') {
+    const groqConfigured = Boolean(env.GROQ_API_KEY?.trim());
+    const geminiConfigured = Boolean(env.GEMINI_API_KEY?.trim());
+    const mistralConfigured = Boolean(env.MISTRAL_API_KEY?.trim());
+    const openrouterConfigured = Boolean(env.OPENROUTER_API_KEY?.trim());
+    const cohereConfigured = Boolean(env.COHERE_API_KEY?.trim());
+    const cloudflareAiConfigured = Boolean(env.AI && typeof env.AI.run === 'function');
+    const telegramConfigured = Boolean(botToken);
     return edgeJsonResponse({
       ok: true,
       runtime: env.runtimeName || 'edge-worker',
-      geminiConfigured: Boolean(env.GEMINI_API_KEY),
-      fallbackConfigured: Boolean(env.GROQ_API_KEY),
-      mistralConfigured: Boolean(env.MISTRAL_API_KEY),
-      cloudflareAiConfigured: Boolean(env.AI && typeof env.AI.run === 'function'),
-      openrouterConfigured: Boolean(env.OPENROUTER_API_KEY),
-      cohereConfigured: Boolean(env.COHERE_API_KEY),
+      geminiConfigured,
+      fallbackConfigured: groqConfigured,
+      mistralConfigured,
+      cloudflareAiConfigured,
+      openrouterConfigured,
+      cohereConfigured,
       aiConfigured: hasAnyAiProviderConfigured(env),
-      telegramConfigured: Boolean(botToken),
+      telegramConfigured,
+      providers: {
+        groq: groqConfigured,
+        gemini: geminiConfigured,
+        mistral: mistralConfigured,
+        openrouter: openrouterConfigured,
+        cohere: cohereConfigured,
+        cloudflareAi: cloudflareAiConfigured,
+        telegram: telegramConfigured,
+      },
+      bindings: {
+        db: kv.isD1,
+        kv: kv.isCloudflareKv,
+        ai: cloudflareAiConfigured,
+      },
       d1Bound: kv.isD1,
-      d1BindingName: 'DB',
+      d1BindingName: env.DB ? 'DB' : env.NOVA_DB ? 'NOVA_DB' : 'none',
       kvBound: kv.isCloudflareKv,
-      kvBindingName: 'NOVA_KV',
+      kvBindingName: kv.kvBindingName,
     });
   }
 
@@ -3120,33 +3224,23 @@ export async function handleEdgeApiRequest(
         }
       }
 
+      // Device-only history rule: never persist chat transcripts in Cloudflare KV/D1.
+      // We may still extract durable user memories and locked language hints from incoming turns.
       const incomingHistory = Array.isArray(body.history)
         ? body.history
         : Array.isArray(body.messages)
           ? body.messages
           : null;
       if (incomingHistory) {
-        const existingKeys = new Set(
-          record.history.map((m) => `${m.role}:${m.content}:${Math.floor(m.createdAt / 1000)}`)
-        );
-        for (const rawItem of incomingHistory.slice(-500)) {
+        for (const rawItem of incomingHistory.slice(-20)) {
           if (!rawItem || typeof rawItem !== 'object') continue;
           const item = rawItem as Record<string, unknown>;
           const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
           const content = typeof item.content === 'string' ? item.content.trim().slice(0, 4000) : '';
           if (!role || !content) continue;
-          const createdAt =
-            typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
-              ? item.createdAt
-              : Date.now();
-          const dedupeKey = `${role}:${content}:${Math.floor(createdAt / 1000)}`;
-          if (existingKeys.has(dedupeKey)) continue;
-          existingKeys.add(dedupeKey);
           const itemLang = typeof item.language === 'string' ? item.language : null;
           if (role === 'user' && record.settings.memoryEnabled) {
-            const lastAssistantMsg =
-              [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-            await persistMemoryFactEdge(kv, record, extractUserNameFact(content, lastAssistantMsg));
+            await persistMemoryFactEdge(kv, record, extractUserNameFact(content, null));
             await persistMemoryFactEdge(kv, record, extractExplicitRememberFact(content));
           }
           if (role === 'user' && !record.settings.lockedLanguage) {
@@ -3157,21 +3251,6 @@ export async function handleEdgeApiRequest(
               record.settings.lockedLanguage = itemLang;
             }
           }
-          record.history.push({
-            id:
-              typeof item.id === 'number' && Number.isFinite(item.id)
-                ? item.id
-                : createdAt + Math.floor(Math.random() * 1000),
-            role,
-            content,
-            language: itemLang,
-            emotion: typeof item.emotion === 'string' ? item.emotion : null,
-            createdAt,
-          });
-        }
-        record.history.sort((a, b) => a.createdAt - b.createdAt);
-        if (record.history.length > MAX_HISTORY_ITEMS) {
-          record.history = record.history.slice(-MAX_HISTORY_ITEMS);
         }
       }
 
@@ -3179,9 +3258,6 @@ export async function handleEdgeApiRequest(
         const lt = body.liveTurn as Record<string, unknown>;
         const rawUser = typeof lt.userText === 'string' ? lt.userText : '';
         const userCheck = sanitizeUserMessage(rawUser);
-        const assistantText =
-          typeof lt.assistantText === 'string' ? lt.assistantText.trim().slice(0, 4000) : '';
-        const nowTurn = Date.now();
         let activeLang = record.settings.lockedLanguage;
 
         if (userCheck.valid) {
@@ -3202,12 +3278,10 @@ export async function handleEdgeApiRequest(
             userCheck.cleanText
           );
           if (record.settings.memoryEnabled) {
-            const lastAssistantMsg =
-              [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
             await persistMemoryFactEdge(
               kv,
               record,
-              extractUserNameFact(userCheck.cleanText, lastAssistantMsg)
+              extractUserNameFact(userCheck.cleanText, null)
             );
             await persistMemoryFactEdge(
               kv,
@@ -3215,35 +3289,9 @@ export async function handleEdgeApiRequest(
               extractExplicitRememberFact(userCheck.cleanText)
             );
           }
-          record.history.push({
-            id: nowTurn,
-            role: 'user',
-            content: userCheck.cleanText,
-            language: activeLang,
-            emotion: inferEmotionFromText(userCheck.cleanText, 'user').id,
-            createdAt: nowTurn,
-          });
-        }
-
-        if (assistantText) {
-          const emotionId =
-            typeof lt.emotionId === 'string' && lt.emotionId.trim()
-              ? getEmotionSpec(lt.emotionId.trim()).id
-              : inferEmotionFromText(assistantText, 'assistant').id;
-          record.history.push({
-            id: nowTurn + 1,
-            role: 'assistant',
-            content: assistantText,
-            language: activeLang,
-            emotion: emotionId,
-            createdAt: nowTurn + 1,
-          });
-        }
-
-        if (record.history.length > MAX_HISTORY_ITEMS) {
-          record.history = record.history.slice(-MAX_HISTORY_ITEMS);
         }
       }
+      record.history = [];
 
       const incomingLastTopic =
         typeof body.lastTopic === 'string'
@@ -3492,10 +3540,13 @@ export async function handleEdgeApiRequest(
     }
 
     return edgeJsonResponse({
-      history: record.history,
+      history: [],
       memories: record.memories,
       operations: record.operations,
       payments: record.payments,
+      purchase_history: toPurchaseLedgerItems(
+        (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+      ),
       minuteLedger: record.minuteLedger,
       settings: record.settings,
       d1Bound: kv.isD1,
@@ -3764,7 +3815,10 @@ export async function handleEdgeApiRequest(
       freeSeconds: bal.freeSeconds,
       paidSeconds: bal.paidSeconds,
       lastFreeResetAt: bal.lastFreeResetAt,
-      history: record.history,
+      history: [],
+      purchase_history: toPurchaseLedgerItems(
+        (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+      ),
       operations: record.operations,
       payments: record.payments,
       minuteLedger: record.minuteLedger,
@@ -3804,7 +3858,10 @@ export async function handleEdgeApiRequest(
         freeSeconds: bal.freeSeconds,
         paidSeconds: bal.paidSeconds,
         lastFreeResetAt: bal.lastFreeResetAt,
-        history: record.history,
+        history: [],
+        purchase_history: toPurchaseLedgerItems(
+          (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+        ),
         operations: record.operations,
         payments: record.payments,
         minuteLedger: record.minuteLedger,
@@ -3862,7 +3919,10 @@ export async function handleEdgeApiRequest(
           freeSeconds: bal.freeSeconds,
           paidSeconds: bal.paidSeconds,
           lastFreeResetAt: bal.lastFreeResetAt,
-          history: record.history,
+          history: [],
+          purchase_history: toPurchaseLedgerItems(
+            (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+          ),
           operations: record.operations,
           purchases: record.purchases ?? [],
           payments: record.payments,
@@ -4424,7 +4484,7 @@ export async function handleEdgeApiRequest(
           reply: '',
           mode: resolveNovaMode(balanceNow),
           balance: balanceNow,
-          history: record.history,
+          history: [],
           memories: record.memories,
         });
       }
@@ -4510,6 +4570,7 @@ export async function handleEdgeApiRequest(
 
       const chatTurnResult = await callAiChatWithFallbackEdge({
         env,
+        kv,
         textInput: cleanText || undefined,
         audioBase64: body.audioBase64,
         audioMimeType: body.audioMimeType,
@@ -4542,7 +4603,7 @@ export async function handleEdgeApiRequest(
           mode: resolveNovaMode(record.balance),
           balance: formatRecordBalance(record),
           lockedLanguage: record.settings.lockedLanguage,
-          history: record.history,
+          history: [],
           memories: record.memories,
           payments: record.payments,
           minuteLedger: record.minuteLedger,
@@ -4580,7 +4641,7 @@ export async function handleEdgeApiRequest(
           mode: resolveNovaMode(record.balance),
           balance: formatRecordBalance(record),
           lockedLanguage: record.settings.lockedLanguage,
-          history: record.history,
+          history: [],
           memories: record.memories,
           payments: record.payments,
           minuteLedger: record.minuteLedger,
@@ -4703,30 +4764,44 @@ export async function handleEdgeApiRequest(
         }
       }
 
-      if (userMsgText) {
-        record.history.push({
-          id: now,
-          role: 'user',
-          content: userMsgText,
+      // Device-only history rule: keep record.history empty on Cloudflare KV/D1.
+      // Use in-memory priorHistory + current turn only to compute lastTopic.
+      const ephemeralTurnMessages: EdgeHistoryEntry[] = [
+        ...priorHistory.map((m, idx) => ({
+          id: now - (priorHistory.length - idx),
+          role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+          content: m.content,
           language: effectiveLang,
-          emotion: inferEmotionFromText(userMsgText, 'user').id,
-          createdAt: now,
-        });
-      }
-      if (ai.reply) {
-        record.history.push({
-          id: now + 1,
-          role: 'assistant',
-          content: ai.reply,
-          language: replyLang,
-          emotion: chosenEmotion,
-          createdAt: now + 1,
-        });
-      }
-      if (record.history.length > MAX_HISTORY_ITEMS) {
-        record.history = record.history.slice(-MAX_HISTORY_ITEMS);
-      }
-      const nextLastTopic = extractConciseLastTopic(record.history, incomingLastTopic);
+          emotion: null,
+          createdAt: now - (priorHistory.length - idx),
+        })),
+        ...(userMsgText
+          ? [
+              {
+                id: now,
+                role: 'user' as const,
+                content: userMsgText,
+                language: effectiveLang,
+                emotion: inferEmotionFromText(userMsgText, 'user').id,
+                createdAt: now,
+              },
+            ]
+          : []),
+        ...(ai.reply
+          ? [
+              {
+                id: now + 1,
+                role: 'assistant' as const,
+                content: ai.reply,
+                language: replyLang,
+                emotion: chosenEmotion,
+                createdAt: now + 1,
+              },
+            ]
+          : []),
+      ];
+      record.history = [];
+      const nextLastTopic = extractConciseLastTopic(ephemeralTurnMessages, incomingLastTopic);
       record.last_topic = nextLastTopic;
       record.lastTopic = nextLastTopic;
       record.updatedAt = now;
@@ -4772,7 +4847,10 @@ export async function handleEdgeApiRequest(
           lastFreeResetAt: nextBal.lastFreeResetAt,
           lastTopic: nextLastTopic,
           persistenceDeferred: deferPersistence,
-          history: record.history,
+          history: [],
+          purchase_history: toPurchaseLedgerItems(
+            (record.operations && record.operations.length > 0 ? record.operations : record.payments) || []
+          ),
           memories: record.memories,
           payments: record.payments,
           minuteLedger: record.minuteLedger,

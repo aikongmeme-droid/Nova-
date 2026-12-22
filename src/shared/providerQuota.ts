@@ -38,6 +38,11 @@ export interface ProviderModelStats {
 
 const DEFAULT_LIMITS_BY_MODEL: Record<string, ProviderQuotaLimits> = {
   // Gemini Free Tier
+  'gemini-3.5-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemini-flash-lite-latest': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemini-3.1-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
+  'gemini-3.8-flash-lite-tts': { rpm: 10, tpm: 100_000, rpd: 100 },
+  'gemini-3.1-flash-tts-preview': { rpm: 10, tpm: 100_000, rpd: 100 },
   'gemini-2.5-flash-lite': { rpm: 15, tpm: 250_000, rpd: 1_000 },
   'gemini-2.5-flash': { rpm: 10, tpm: 250_000, rpd: 250 },
   'gemma-3-27b-it': { rpm: 30, tpm: 15_000, rpd: 14_400 },
@@ -257,7 +262,7 @@ export function routeAttemptsByQuotaAndTask<
 
   const orderedHealthy = [...healthy];
   if (taskType === 'voice_chat' && options?.rotateVoiceProviders !== false && orderedHealthy.length > 1) {
-    const fastProviderPriority: AiProviderId[] = ['gemini', 'groq', 'mistral', 'cloudflare-ai'];
+    const fastProviderPriority: AiProviderId[] = ['groq', 'gemini', 'mistral', 'openrouter', 'cohere', 'cloudflare-ai'];
     const distinctFastProviders: AiProviderId[] = [];
     for (const pid of fastProviderPriority) {
       if (orderedHealthy.some((a) => a.provider === pid)) {

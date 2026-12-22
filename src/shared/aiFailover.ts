@@ -1,14 +1,14 @@
 import { clearProviderQuotaForTests } from './providerQuota';
 
 export const GEMINI_CHAT_MODELS = [
-  'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
-export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
-export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.1-flash-tts-preview';
 export const GEMINI_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
@@ -20,9 +20,9 @@ export const GROQ_CHAT_MODELS = [
 export const DEFAULT_GROQ_CHAT_MODEL = GROQ_CHAT_MODELS[0];
 export const DEFAULT_GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
-export const GROQ_FAST_TIMEOUT_MS = 2800;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 3200;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 2800;
+export const GROQ_FAST_TIMEOUT_MS = 2500;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 3000;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 2500;
 export const PRIMARY_TTS_TIMEOUT_MS = 5500;
 export const FALLBACK_TTS_TIMEOUT_MS = 5500;
 export const HISTORY_CONTEXT_LIMIT = 6;
@@ -432,11 +432,15 @@ export function filterActiveAiAttempts<
 }
 
 /**
- * Builds the strict sequential single-key failover chain (never parallel, no multi-account key pools):
- * 1. Gemini cascade FIRST using strictly ONE `GEMINI_API_KEY`:
- *    `gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest`
- * 2. Groq cascade SECOND using strictly ONE `GROQ_API_KEY`:
+ * Builds the strict sequential failover chain ordered for ultra-low real-time voice latency:
+ * 1. Groq cascade FIRST using `GROQ_API_KEY` (target < 0.8s):
  *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `qwen/qwen3-32b`
+ * 2. Gemini cascade SECOND using `GEMINI_API_KEY`:
+ *    `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest` -> `gemini-3.1-flash-lite`
+ * 3. Mistral (`mistral-small-latest`)
+ * 4. OpenRouter (`openrouter/free`)
+ * 5. Cohere (`command-a-03-2025`)
+ * 6. Cloudflare Workers AI binding (`env.AI`)
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -449,39 +453,8 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
 
   const attempts: ChatAttemptTarget[] = [];
-  const seenGemini = new Set<string>();
-  const geminiLabels: Array<GeminiAttemptTarget['label']> = [
-    'primary',
-    'gemini_secondary',
-    'gemini_tertiary',
-    'gemini_quaternary',
-    'gemini_fallback',
-  ];
 
-  // Step 1: Strictly single-key Gemini free-tier model cascade FIRST
-  if (geminiKey) {
-    const geminiModels = [
-      ...(explicitGeminiModel ? [explicitGeminiModel] : []),
-      ...GEMINI_CHAT_MODELS,
-      ...(explicitFallbackModel ? [explicitFallbackModel] : []),
-    ];
-    let geminiIdx = 0;
-    for (const model of geminiModels) {
-      if (!model || seenGemini.has(model)) continue;
-      seenGemini.add(model);
-      attempts.push({
-        provider: 'gemini',
-        usedKey: 'key1',
-        label: geminiLabels[geminiIdx] ?? 'gemini_fallback',
-        apiKey: geminiKey,
-        model,
-        timeoutMs: geminiIdx === 0 ? primaryTimeoutMs : FALLBACK_GEMINI_TIMEOUT_MS,
-      });
-      geminiIdx += 1;
-    }
-  }
-
-  // Step 2: Strictly single-key Groq free-tier model cascade SECOND
+  // Step 1: Groq ultra-fast free-tier cascade FIRST (<0.8s voice target)
   if (groqKey) {
     const seenGroq = new Set<string>();
     const groqModels = [
@@ -495,14 +468,13 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
       'groq_quaternary',
       'groq_fallback',
     ];
-    const groqUsedKey: 'key1' | 'key2' = geminiKey ? 'key2' : 'key1';
     let groqIdx = 0;
     for (const model of groqModels) {
       if (!model || seenGroq.has(model)) continue;
       seenGroq.add(model);
       attempts.push({
         provider: 'groq',
-        usedKey: groqUsedKey,
+        usedKey: 'key1',
         label: groqLabels[groqIdx] ?? 'groq_fallback',
         apiKey: groqKey,
         model,
@@ -510,6 +482,38 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
         timeoutMs: GROQ_FAST_TIMEOUT_MS,
       });
       groqIdx += 1;
+    }
+  }
+
+  // Step 2: Gemini free-tier model cascade SECOND
+  if (geminiKey) {
+    const seenGemini = new Set<string>();
+    const geminiLabels: Array<GeminiAttemptTarget['label']> = [
+      'primary',
+      'gemini_secondary',
+      'gemini_tertiary',
+      'gemini_quaternary',
+      'gemini_fallback',
+    ];
+    const geminiModels = [
+      ...(explicitGeminiModel ? [explicitGeminiModel] : []),
+      ...GEMINI_CHAT_MODELS,
+      ...(explicitFallbackModel ? [explicitFallbackModel] : []),
+    ];
+    const geminiUsedKey: 'key1' | 'key2' = groqKey ? 'key2' : 'key1';
+    let geminiIdx = 0;
+    for (const model of geminiModels) {
+      if (!model || seenGemini.has(model)) continue;
+      seenGemini.add(model);
+      attempts.push({
+        provider: 'gemini',
+        usedKey: geminiUsedKey,
+        label: geminiLabels[geminiIdx] ?? 'gemini_fallback',
+        apiKey: geminiKey,
+        model,
+        timeoutMs: geminiIdx === 0 ? primaryTimeoutMs : FALLBACK_GEMINI_TIMEOUT_MS,
+      });
+      geminiIdx += 1;
     }
   }
 
@@ -526,19 +530,7 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   }
 
-  // Step 4: Cloudflare Workers AI binding (`env.AI`)
-  if (env.AI && typeof env.AI.run === 'function') {
-    attempts.push({
-      provider: 'cloudflare-ai',
-      usedKey: attempts.length > 0 ? 'key2' : 'key1',
-      label: 'cloudflare_ai',
-      binding: env.AI,
-      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
-      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-    });
-  }
-
-  // Step 5: OpenRouter free router (`openrouter/free`)
+  // Step 4: OpenRouter free router (`openrouter/free`)
   const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
   if (openRouterKey) {
     attempts.push({
@@ -551,7 +543,7 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     });
   }
 
-  // Step 6: Cohere v2 Chat API (`command-a-03-2025`)
+  // Step 5: Cohere v2 Chat API (`command-a-03-2025`)
   const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
   if (cohereKey) {
     attempts.push({
@@ -560,6 +552,18 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
       label: 'cohere_primary',
       apiKey: cohereKey,
       model: cleanEnvValue(env.COHERE_MODEL) || DEFAULT_COHERE_MODEL,
+      timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+    });
+  }
+
+  // Step 6: Cloudflare Workers AI binding (`env.AI`)
+  if (env.AI && typeof env.AI.run === 'function') {
+    attempts.push({
+      provider: 'cloudflare-ai',
+      usedKey: attempts.length > 0 ? 'key2' : 'key1',
+      label: 'cloudflare_ai',
+      binding: env.AI,
+      model: cleanEnvValue(env.CLOUDFLARE_AI_MODEL) || DEFAULT_CLOUDFLARE_AI_MODEL,
       timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
     });
   }
@@ -588,9 +592,9 @@ export function buildAiVisionAttempts(
       ...(explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith('gemma-')
         ? [explicitGeminiModel]
         : []),
-      'gemini-3.1-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-flash-lite-latest',
+      'gemini-3.1-flash-lite',
     ];
     const seen = new Set<string>();
     const labels: Array<GeminiAttemptTarget['label']> = [
@@ -658,8 +662,8 @@ export function buildAiVisionAttempts(
 
 /**
  * Builds the fast ordered failover chain for Gemini TTS synthesis using single `GEMINI_API_KEY`:
- * 1. Primary TTS model (`gemini-2.5-flash-preview-tts`).
- * 2. Fallback TTS model (`gemini-3.8-flash-lite-tts`) on the same key if distinct.
+ * 1. Primary TTS model (`gemini-3.8-flash-lite-tts`).
+ * 2. Fallback TTS model (`gemini-3.1-flash-tts-preview`) on the same key if distinct.
  */
 export function buildAiTtsAttempts(
   env: AiFailoverEnvConfig,
@@ -1134,6 +1138,28 @@ export function parseAiJsonTurnPayload(rawText: string): NormalizedAiTurnJson {
   }
 
   if (!obj) {
+    if (trimmed.startsWith('{') && /"reply"\s*:/i.test(trimmed)) {
+      const extractPartialJsonStr = (field: string): string | undefined => {
+        const re = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"?`, 'i');
+        const m = trimmed.match(re);
+        if (!m) return undefined;
+        try {
+          return JSON.parse(`"${m[1]}"`) as string;
+        } catch {
+          return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+        }
+      };
+      const recoveredReply = extractPartialJsonStr('reply');
+      if (recoveredReply && recoveredReply.trim()) {
+        return {
+          transcript: extractPartialJsonStr('userTranscript') ?? extractPartialJsonStr('transcript'),
+          userTranscript: extractPartialJsonStr('userTranscript') ?? extractPartialJsonStr('transcript'),
+          reply: sanitizeAssistantReplyText(recoveredReply),
+          emotionId: extractPartialJsonStr('emotionId'),
+          detectedLanguage: extractPartialJsonStr('detectedLanguage'),
+        };
+      }
+    }
     return { reply: sanitizeAssistantReplyText(trimmed) };
   }
 

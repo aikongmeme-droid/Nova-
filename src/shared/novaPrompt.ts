@@ -93,16 +93,16 @@ export function buildNovaSystemInstruction(params: {
   const onboardingLine = knownUserName
     ? `User name=${knownUserName}.${
         justAskedForName
-          ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}! Which language do you want to speak like a native speaker? I'll help you."`
+          ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}. Which language do you want to speak? As a native speaker I'll help you." (RU: "Рад познакомиться, ${knownUserName}. Какой язык хочешь говорить? Как носитель языка я помогу.")`
           : ''
       }`
     : justAskedForName
-      ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you.", and save "User's name is [Name]" in memoryFact.`
+      ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." (RU: "Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу."), and save "User's name is [Name]" in memoryFact.`
       : isFirstConversation
         ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${
             langSpec ? ` (${langSpec.greetingStyleHint})` : ''
-          }. Say naturally in their language: "I am Nova, we can talk like friends and practice any language. What is your name?" (RU example: "Привет! Я Нова, мы можем общаться как друзья для практики языка. Как тебя зовут?"). STEP 2 later: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." + memoryFact.`
-        : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." and save "User's name is [Name]" in memoryFact.`;
+          }. Say naturally in their language: "I am Nova, we can talk like friends. For language practice — what is your name?" (RU: "Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?"). STEP 2 later: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." + memoryFact.`
+        : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." and save "User's name is [Name]" in memoryFact.`;
 
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || '';
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';

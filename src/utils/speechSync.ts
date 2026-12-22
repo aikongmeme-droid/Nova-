@@ -163,7 +163,10 @@ export interface SpeechSpeakResult {
   errorMessage?: string;
 }
 
-export const DEFAULT_TTS_START_TIMEOUT_MS = 1500;
+export const DEFAULT_TTS_START_TIMEOUT_MS = 800;
+export const DEFAULT_VOICES_WAIT_TIMEOUT_MS = 300;
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 export function sanitizeSpeechText(raw: string): string {
   return String(raw || '')
@@ -176,6 +179,7 @@ export function sanitizeSpeechText(raw: string): string {
 }
 
 let sharedAudioContext: AudioContext | null = null;
+let sharedFallbackAudio: HTMLAudioElement | null = null;
 
 function unlockWebAudioContextOnTap(): void {
   if (typeof window === 'undefined') return;
@@ -204,13 +208,100 @@ function unlockWebAudioContextOnTap(): void {
   }
 }
 
+export function getSharedAudioContext(): AudioContext | null {
+  return sharedAudioContext && sharedAudioContext.state !== 'closed' ? sharedAudioContext : null;
+}
+
+export function getSharedFallbackAudioElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!sharedFallbackAudio) {
+    const el = new Audio();
+    el.preload = 'auto';
+    el.setAttribute('playsinline', 'true');
+    el.setAttribute('webkit-playsinline', 'true');
+    sharedFallbackAudio = el;
+  }
+  return sharedFallbackAudio;
+}
+
+function unlockSharedFallbackAudioOnTap(): void {
+  try {
+    const el = getSharedFallbackAudioElement();
+    if (!el) return;
+    el.muted = true;
+    el.volume = 0;
+    el.src = SILENT_WAV_DATA_URI;
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise
+        .then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.muted = false;
+          el.volume = 1;
+        })
+        .catch(() => {
+          el.muted = false;
+          el.volume = 1;
+        });
+    } else {
+      el.muted = false;
+      el.volume = 1;
+    }
+  } catch {
+    // ignore HTMLAudioElement unlock failures on restricted WebViews
+  }
+}
+
 /**
- * Unlocks mobile WebView / iOS / Android Telegram speechSynthesis + AudioContext
- * inside a synchronous user click handler by resuming audio, cancelling stale
- * queues, speaking a silent empty utterance, and preloading voices.
+ * Waits briefly for speechSynthesis voices to populate (Android Telegram WebView
+ * frequently returns an empty array until `voiceschanged` fires).
+ */
+export function waitForVoicesReady(
+  timeoutMs = DEFAULT_VOICES_WAIT_TIMEOUT_MS
+): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return Promise.resolve([]);
+  }
+  try {
+    const initial = window.speechSynthesis.getVoices();
+    if (Array.isArray(initial) && initial.length > 0) {
+      return Promise.resolve(initial);
+    }
+  } catch {
+    return Promise.resolve([]);
+  }
+
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      window.speechSynthesis.removeEventListener?.('voiceschanged', finish);
+      try {
+        const list = window.speechSynthesis.getVoices();
+        resolve(Array.isArray(list) ? list : []);
+      } catch {
+        resolve([]);
+      }
+    };
+    const timer = window.setTimeout(finish, Math.max(50, Math.min(1000, timeoutMs)));
+    try {
+      window.speechSynthesis.addEventListener?.('voiceschanged', finish, { once: true });
+    } catch {
+      // timeout handles resolution cleanly
+    }
+  });
+}
+
+/**
+ * Unlocks mobile WebView / iOS / Android Telegram AudioContext + shared HTMLAudioElement
+ * + speechSynthesis synchronously inside a user tap gesture.
  */
 export function unlockMobileSpeechSynthesis(): void {
   unlockWebAudioContextOnTap();
+  unlockSharedFallbackAudioOnTap();
   if (
     typeof window === 'undefined' ||
     !('speechSynthesis' in window) ||
@@ -1146,7 +1237,7 @@ export class SpeechSyncController {
       });
     }
 
-    const availableVoices = this.getAvailableVoices();
+    let availableVoices = this.getAvailableVoices();
     const targetLang = langOverride || this.currentLang || 'en-US';
     this.isSpeakingNow = true;
     if (this.recognitionActive) {
@@ -1155,7 +1246,8 @@ export class SpeechSyncController {
       this.loopState = 'SPEAKING';
     }
 
-    // Settle any previous pending speak promise without issuing a redundant double cancel()
+    // Cancel any active previous reply cleanly (only when starting a brand-new reply)
+    const hadPreviousUtterance = Boolean(this.activeSynthCleanup);
     const prevCleanup = this.activeSynthCleanup;
     this.activeSynthCleanup = null;
     prevCleanup?.(true);
@@ -1232,33 +1324,8 @@ export class SpeechSyncController {
         finish(fromCancel, fromCancel ? 'cancelled' : 'ended');
       };
 
-      const effectiveStartTimeoutMs =
-        availableVoices.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
-
       this.activeSynthCleanup = cleanupProxy;
       safetyTimer = window.setTimeout(() => finish(false, 'ended'), estimatedMs);
-      startWatchdogTimer = window.setTimeout(() => {
-        if (settled || didStart) return;
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // ignore cancel errors
-        }
-        let liveCount = 0;
-        try {
-          const live = window.speechSynthesis.getVoices();
-          liveCount = Array.isArray(live) ? live.length : 0;
-        } catch {
-          liveCount = this.getAvailableVoices().length;
-        }
-        const noVoice = liveCount === 0;
-        const timeoutErrorCode = noVoice ? 'no-voice' : 'start-timeout';
-        const timeoutMessage = noVoice
-          ? 'No device voice installed'
-          : 'TTS unavailable: audio engine did not start';
-        options?.onStartTimeout?.(timeoutMessage);
-        finish(false, 'start-timeout', timeoutErrorCode, timeoutMessage);
-      }, effectiveStartTimeoutMs);
 
       if (options?.onProgress) {
         utterance.onboundary = (ev) => {
@@ -1302,26 +1369,67 @@ export class SpeechSyncController {
         finish(false, 'error', errorCode, errorMessage);
       };
 
-      try {
+      const startSpeakingWithVoices = (voicesList: SpeechSynthesisVoice[]) => {
+        if (settled) return;
         try {
-          const voice = selectNativeFemaleVoice(targetLang, availableVoices);
-          if (voice) {
-            utterance.voice = voice;
-            utterance.lang = voice.lang || targetLang;
+          try {
+            const voice = selectNativeFemaleVoice(targetLang, voicesList);
+            if (voice) {
+              utterance.voice = voice;
+              utterance.lang = voice.lang || targetLang;
+            }
+          } catch {
+            // fall back to utterance.lang default voice
           }
-        } catch {
-          // fall back to utterance.lang default voice
+          if (hadPreviousUtterance || window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
+          if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
+            window.speechSynthesis.resume();
+          }
+          const effectiveStartTimeoutMs =
+            voicesList.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
+          startWatchdogTimer = window.setTimeout(() => {
+            if (settled || didStart) return;
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // ignore cancel errors
+            }
+            let liveCount = 0;
+            try {
+              const live = window.speechSynthesis.getVoices();
+              liveCount = Array.isArray(live) ? live.length : 0;
+            } catch {
+              liveCount = this.getAvailableVoices().length;
+            }
+            const noVoice = liveCount === 0;
+            const timeoutErrorCode = noVoice ? 'no-voice' : 'start-timeout';
+            const timeoutMessage = noVoice
+              ? 'No device voice installed'
+              : 'TTS unavailable: audio engine did not start';
+            options?.onStartTimeout?.(timeoutMessage);
+            finish(false, 'start-timeout', timeoutErrorCode, timeoutMessage);
+          }, effectiveStartTimeoutMs);
+          window.speechSynthesis.speak(utterance);
+        } catch (err) {
+          const msg = err instanceof Error && err.message ? err.message : 'playback failed';
+          const errorMessage = `TTS unavailable: ${msg}`;
+          options?.onError?.(errorMessage, 'throw');
+          finish(false, 'error', 'throw', errorMessage);
         }
-        window.speechSynthesis.cancel();
-        if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
-          window.speechSynthesis.resume();
-        }
-        window.speechSynthesis.speak(utterance);
-      } catch (err) {
-        const msg = err instanceof Error && err.message ? err.message : 'playback failed';
-        const errorMessage = `TTS unavailable: ${msg}`;
-        options?.onError?.(errorMessage, 'throw');
-        finish(false, 'error', 'throw', errorMessage);
+      };
+
+      if (availableVoices.length > 0) {
+        startSpeakingWithVoices(availableVoices);
+      } else {
+        void waitForVoicesReady(DEFAULT_VOICES_WAIT_TIMEOUT_MS).then((loaded) => {
+          if (loaded.length > 0) {
+            this.cachedVoices = loaded;
+            availableVoices = loaded;
+          }
+          startSpeakingWithVoices(loaded);
+        });
       }
     });
   }

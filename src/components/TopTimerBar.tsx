@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Sparkles } from 'lucide-react';
+import { History, Sparkles } from 'lucide-react';
 import {
   format24hCountdown,
   formatCountdownSeconds,
@@ -15,6 +15,7 @@ interface TopTimerBarProps {
   isMicActive: boolean;
   isLoadingBalance?: boolean;
   onDailyResetReached?: () => void;
+  onOpenHistory: () => void;
   onOpenBuyModal: () => void;
 }
 
@@ -37,6 +38,7 @@ export function TopTimerBar({
   isMicActive,
   isLoadingBalance = false,
   onDailyResetReached,
+  onOpenHistory,
   onOpenBuyModal,
 }: TopTimerBarProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -134,14 +136,23 @@ export function TopTimerBar({
         </div>
       </div>
 
-      {/* Top-Right Corner: Buy Minutes button */}
-      <div className="pointer-events-auto flex items-center shrink-0">
+      {/* Top-Right Corner: History + Buy Minutes */}
+      <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          aria-label="History"
+          data-testid="top-right-history-button"
+          className="min-h-[44px] min-w-[44px] rounded-full bg-black/55 hover:bg-white/15 active:scale-[0.97] backdrop-blur-xl border border-white/25 text-white/90 flex items-center justify-center shrink-0 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 shadow-[0_4px_20px_rgba(0,0,0,0.45)]"
+        >
+          <History className="w-4 h-4 shrink-0" aria-hidden="true" />
+        </button>
         <button
           type="button"
           onClick={onOpenBuyModal}
           aria-label="Buy Minutes"
           data-testid="top-right-buy-button"
-          className="min-h-[44px] px-3.5 py-2 rounded-full bg-black/55 hover:bg-amber-400/20 active:scale-[0.97] backdrop-blur-xl border border-amber-300/45 text-amber-200 text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 shadow-[0_4px_20px_rgba(0,0,0,0.45)]"
+          className="min-h-[44px] px-3 sm:px-3.5 py-2 rounded-full bg-black/55 hover:bg-amber-400/20 active:scale-[0.97] backdrop-blur-xl border border-amber-300/45 text-amber-200 text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 shadow-[0_4px_20px_rgba(0,0,0,0.45)]"
         >
           <Sparkles className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
           <span>Buy Minutes</span>

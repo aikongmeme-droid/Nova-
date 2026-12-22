@@ -37,6 +37,7 @@ import {
   type EmotionTimelineCue,
   type VoiceProsodyProfile,
 } from './shared/voiceProsody';
+import { DeviceHistoryDrawer } from './components/DeviceHistoryDrawer';
 import { MicController, NovaVoiceStatus } from './components/MicController';
 import { NovaVideoStage } from './components/NovaVideoStage';
 import { TapRippleOverlay } from './components/TapRippleOverlay';
@@ -52,6 +53,8 @@ import {
 import {
   type MicPermissionState,
   SpeechSyncController,
+  getSharedAudioContext,
+  getSharedFallbackAudioElement,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
   queryMicPermissionState,
@@ -66,11 +69,13 @@ import {
   isMediaRecorderFallbackSupported,
 } from './utils/voiceFallbackRecorder';
 import type { VoiceInitPhase } from './utils/voicePipeline';
-import type {
-  HistoryMessage,
-  MemoryFact,
-  MinuteLedgerItem,
-  PaymentHistoryItem,
+import {
+  type HistoryMessage,
+  type MemoryFact,
+  type MinuteLedgerItem,
+  type PaymentHistoryItem,
+  type PurchaseLedgerItem,
+  toPurchaseLedgerItems,
 } from './shared/userStateTypes';
 import {
   loadLocalUserState,
@@ -143,6 +148,10 @@ export default function App() {
   const paymentsRef = useRef<PaymentHistoryItem[]>([]);
   const [minuteLedger, setMinuteLedger] = useState<MinuteLedgerItem[]>([]);
   const minuteLedgerRef = useRef<MinuteLedgerItem[]>([]);
+  const [purchaseHistory, setPurchaseHistory] = useState<PurchaseLedgerItem[]>([]);
+  const purchaseHistoryRef = useRef<PurchaseLedgerItem[]>([]);
+  const [firstSeenTimestamp, setFirstSeenTimestamp] = useState<number | null>(null);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(false);
   const kvBoundRef = useRef<boolean>(false);
   const liveWsSupportedRef = useRef<boolean>(false);
   const stateHydratedRef = useRef<boolean>(false);
@@ -197,6 +206,8 @@ export default function App() {
   );
   const voiceModeRef = useRef<'speech_recognition' | 'manual_fallback'>('speech_recognition');
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const webViewTtsNeedsServerRef = useRef<boolean>(false);
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
   const lastAiReplyRef = useRef<{
@@ -422,13 +433,10 @@ export default function App() {
           minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
           setMinuteLedger(data.minuteLedger as MinuteLedgerItem[]);
         }
-        if (Array.isArray(data?.history) && data.history.length > 0) {
-          const merged = mergeChatHistoryLocally(
-            historyRef.current,
-            data.history as HistoryMessage[]
-          );
-          historyRef.current = merged;
-          setHistory(merged);
+        if (Array.isArray(data?.purchase_history)) {
+          const ph = data.purchase_history as PurchaseLedgerItem[];
+          purchaseHistoryRef.current = ph;
+          setPurchaseHistory(ph);
         }
         if (Array.isArray(data?.memories) && data.memories.length > 0) {
           memoriesRef.current = data.memories as MemoryFact[];
@@ -452,6 +460,16 @@ export default function App() {
   const stopFallbackAudio = useCallback(() => {
     const audio = fallbackAudioRef.current;
     fallbackAudioRef.current = null;
+    if (fallbackAudioBufferSourceRef.current) {
+      try {
+        fallbackAudioBufferSourceRef.current.onended = null;
+        fallbackAudioBufferSourceRef.current.stop();
+        fallbackAudioBufferSourceRef.current.disconnect();
+      } catch {
+        // ignore audio buffer stop errors
+      }
+      fallbackAudioBufferSourceRef.current = null;
+    }
     if (!audio) return;
     try {
       audio.onended = null;
@@ -657,12 +675,10 @@ export default function App() {
       const resolvedUid = identityRef.current.userId;
       const localSnap = loadLocalUserState(resolvedUid) ?? cachedLocal;
 
-      const serverHistory = Array.isArray(data.history)
-        ? (data.history as HistoryMessage[])
-        : [];
-      const mergedHistory = mergeChatHistoryLocally(localSnap?.history ?? [], serverHistory);
-      historyRef.current = mergedHistory;
-      setHistory(mergedHistory);
+      // Device-only history rule: load transcripts strictly from this device's localStorage.
+      const localHistory = localSnap?.history ?? [];
+      historyRef.current = localHistory;
+      setHistory(localHistory);
 
       const serverMemories = Array.isArray(data.memories) ? (data.memories as MemoryFact[]) : [];
       const nextMemories = serverMemories.length > 0 ? serverMemories : (localSnap?.memories ?? []);
@@ -676,6 +692,22 @@ export default function App() {
         serverPayments.length > 0 ? serverPayments : (localSnap?.payments ?? []);
       paymentsRef.current = nextPayments;
       setPayments(nextPayments);
+
+      const rawPurchaseLedger = Array.isArray(data.purchase_history)
+        ? (data.purchase_history as PurchaseLedgerItem[])
+        : toPurchaseLedgerItems(nextPayments);
+      purchaseHistoryRef.current = rawPurchaseLedger;
+      setPurchaseHistory(rawPurchaseLedger);
+
+      const rawFirstSeen =
+        typeof data.first_seen_at === 'number' && Number.isFinite(data.first_seen_at)
+          ? data.first_seen_at
+          : typeof data.firstSeenTimestamp === 'number' && Number.isFinite(data.firstSeenTimestamp)
+            ? data.firstSeenTimestamp
+            : null;
+      if (rawFirstSeen) {
+        setFirstSeenTimestamp(rawFirstSeen);
+      }
 
       const rawLedger = Array.isArray(data.minuteLedger)
         ? (data.minuteLedger as MinuteLedgerItem[])
@@ -718,7 +750,7 @@ export default function App() {
           nativeLanguageRef.current = serverNativeLang;
           setNativeLanguage(serverNativeLang);
         }
-        const hasPriorHistory = mergedHistory.length > 0;
+        const hasPriorHistory = localHistory.length > 0;
         const rawServerLocked =
           serverLockedLang === 'en-US' && !hasPriorHistory && !localSnap?.settings?.lockedLanguage
             ? null
@@ -732,7 +764,7 @@ export default function App() {
             lockedLanguage: effectiveLocked,
             nativeLanguage: nativeLanguageRef.current,
             browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-            historyCount: mergedHistory.length,
+            historyCount: localHistory.length,
           })
         );
         const rawArchetype =
@@ -761,7 +793,7 @@ export default function App() {
         setMemoryEnabled(Boolean(localSnap.settings.memoryEnabled));
         setSubtitlesEnabled(Boolean(localSnap.settings.subtitlesEnabled));
         const localLocked =
-          mergedHistory.length > 0 ? (localSnap.settings.lockedLanguage ?? null) : localSnap.settings.lockedLanguage ?? null;
+          localHistory.length > 0 ? (localSnap.settings.lockedLanguage ?? null) : localSnap.settings.lockedLanguage ?? null;
         lockedLanguageRef.current = localLocked;
         setLockedLanguage(localLocked);
         speechSyncRef.current.setLanguage(
@@ -769,7 +801,7 @@ export default function App() {
             lockedLanguage: localLocked,
             nativeLanguage: nativeLanguageRef.current,
             browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-            historyCount: mergedHistory.length,
+            historyCount: localHistory.length,
           })
         );
       }
@@ -1095,21 +1127,24 @@ export default function App() {
           return next;
         });
       }
-      if (Array.isArray(data.history) && data.history.length > 0) {
-        const merged = mergeChatHistoryLocally(
-          historyRef.current,
-          data.history as HistoryMessage[]
-        );
-        historyRef.current = merged;
-        setHistory(merged);
-      }
       if (Array.isArray(data.memories) && data.memories.length > 0) {
         memoriesRef.current = data.memories as MemoryFact[];
         setMemories(data.memories as MemoryFact[]);
       }
       if (Array.isArray(data.payments) && data.payments.length > 0) {
-        paymentsRef.current = data.payments as PaymentHistoryItem[];
-        setPayments(data.payments as PaymentHistoryItem[]);
+        const nextPayments = data.payments as PaymentHistoryItem[];
+        paymentsRef.current = nextPayments;
+        setPayments(nextPayments);
+        if (!Array.isArray(data.purchase_history)) {
+          const derived = toPurchaseLedgerItems(nextPayments);
+          purchaseHistoryRef.current = derived;
+          setPurchaseHistory(derived);
+        }
+      }
+      if (Array.isArray(data.purchase_history)) {
+        const ph = data.purchase_history as PurchaseLedgerItem[];
+        purchaseHistoryRef.current = ph;
+        setPurchaseHistory(ph);
       }
       if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
         minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
@@ -1135,28 +1170,79 @@ export default function App() {
       try {
         stopFallbackAudio();
         speechSyncRef.current.setExternalSpeaking(true);
-        const audio = new Audio(
-          `data:${mimeType || 'audio/wav'};base64,${audioBase64}`
-        );
-        fallbackAudioRef.current = audio;
-        await new Promise<void>((resolve, reject) => {
+        const dataUrl = `data:${mimeType || 'audio/wav'};base64,${audioBase64}`;
+        const sharedEl = getSharedFallbackAudioElement();
+        if (sharedEl) {
+          fallbackAudioRef.current = sharedEl;
+          try {
+            sharedEl.muted = false;
+            sharedEl.volume = 1;
+            sharedEl.src = dataUrl;
+            await new Promise<void>((resolve, reject) => {
+              let settled = false;
+              const safetyTimer = window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              }, 22000);
+              const done = (err?: unknown) => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(safetyTimer);
+                if (err) reject(err);
+                else resolve();
+              };
+              sharedEl.onended = () => done();
+              sharedEl.onerror = () => done(new Error('Audio element playback failed'));
+              const playPromise = sharedEl.play();
+              if (playPromise && typeof playPromise.then === 'function') {
+                playPromise.catch(done);
+              }
+            });
+            return true;
+          } catch {
+            // Fall through to AudioContext buffer decoding below (WebView fallback)
+          }
+        }
+
+        // Secondary fallback: decode WAV/audio bytes through the tap-unlocked AudioContext
+        const ctx = getSharedAudioContext();
+        if (!ctx || (shouldContinue && !shouldContinue())) {
+          return false;
+        }
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+        const binary = window.atob(audioBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+        if (shouldContinue && !shouldContinue()) {
+          return false;
+        }
+        await new Promise<void>((resolve) => {
           let settled = false;
           const safetyTimer = window.setTimeout(() => {
             if (!settled) {
               settled = true;
               resolve();
             }
-          }, 22000);
-          const done = (err?: unknown) => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(safetyTimer);
-            if (err) reject(err);
-            else resolve();
+          }, Math.min(25000, Math.ceil(audioBuffer.duration * 1000) + 1500));
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(ctx.destination);
+          fallbackAudioBufferSourceRef.current = source;
+          source.onended = () => {
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(safetyTimer);
+              resolve();
+            }
           };
-          audio.onended = () => done();
-          audio.onerror = () => done(new Error('Audio playback failed'));
-          void audio.play().catch(done);
+          source.start(0);
         });
         return true;
       } catch {
@@ -1258,8 +1344,12 @@ export default function App() {
           historyCount: historyRef.current.length,
         });
       const hintLanguage = requestLockedLang || fallbackSpeakLang;
+      // Fast path: request inline server TTS only when device speechSynthesis is missing
+      // or previously failed the 800ms onstart watchdog in WebView.
       const shouldGenerateServerVoice =
-        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
+        Boolean(payload.fromVoiceSession) &&
+        balanceRef.current.totalSecondsRemaining > 0 &&
+        (!isSpeechSynthesisSupported() || webViewTtsNeedsServerRef.current);
       const trackVoiceBilling = Boolean(payload.fromVoiceSession);
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
@@ -1441,19 +1531,58 @@ export default function App() {
       if (typeof data.lastTopic === 'string' && data.lastTopic) {
         lastTopicRef.current = data.lastTopic;
       }
-      if (!payload.isRegenerate && Array.isArray(data.history) && data.history.length > 0) {
-        const incoming = data.history as HistoryMessage[];
-        const merged = mergeChatHistoryLocally(historyRef.current, incoming);
-        historyRef.current = merged;
-        setHistory(merged);
+      // Device-only history rule: append completed turn strictly to local device history
+      if (!payload.isRegenerate) {
+        const turnTs = Date.now();
+        const userLine = (payload.textInput || data.userTranscript || '').trim();
+        const assistantLine = (typeof data.reply === 'string' ? data.reply : '').trim();
+        const turnLang =
+          data.lockedLanguage || lockedLanguageRef.current || data.detectedLanguage || 'en-US';
+        const turnAdditions: HistoryMessage[] = [];
+        if (userLine) {
+          turnAdditions.push({
+            id: turnTs,
+            role: 'user',
+            content: userLine,
+            language: turnLang,
+            emotion: inferEmotionFromText(userLine, 'user').id,
+            createdAt: turnTs,
+          });
+        }
+        if (assistantLine) {
+          turnAdditions.push({
+            id: turnTs + 1,
+            role: 'assistant',
+            content: assistantLine,
+            language: data.replyLanguage || turnLang,
+            emotion: data.emotionId || inferEmotionFromText(assistantLine, 'assistant').id,
+            createdAt: turnTs + 1,
+          });
+        }
+        if (turnAdditions.length > 0) {
+          const merged = mergeChatHistoryLocally(historyRef.current, turnAdditions);
+          historyRef.current = merged;
+          setHistory(merged);
+        }
       }
       if (Array.isArray(data.memories) && data.memories.length > 0) {
         memoriesRef.current = data.memories as MemoryFact[];
         setMemories(data.memories as MemoryFact[]);
       }
       if (Array.isArray(data.payments) && data.payments.length > 0) {
-        paymentsRef.current = data.payments as PaymentHistoryItem[];
-        setPayments(data.payments as PaymentHistoryItem[]);
+        const nextPayments = data.payments as PaymentHistoryItem[];
+        paymentsRef.current = nextPayments;
+        setPayments(nextPayments);
+        if (!Array.isArray(data.purchase_history)) {
+          const derived = toPurchaseLedgerItems(nextPayments);
+          purchaseHistoryRef.current = derived;
+          setPurchaseHistory(derived);
+        }
+      }
+      if (Array.isArray(data.purchase_history)) {
+        const ph = data.purchase_history as PurchaseLedgerItem[];
+        purchaseHistoryRef.current = ph;
+        setPurchaseHistory(ph);
       }
       if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
         minuteLedgerRef.current = data.minuteLedger as MinuteLedgerItem[];
@@ -1577,7 +1706,7 @@ export default function App() {
           const canKeepPlaying = () =>
             isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq;
 
-          // 1) Prefer crisp server-generated voice included directly in /api/chat (eliminates WebView 0-voice silence)
+          // 1) If /api/chat returned inline audio (WebView fallback already active), play via unlocked shared <audio> / AudioContext
           if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
             const playedDirect = await playServerAudioBase64(
               data.audioBase64,
@@ -1591,19 +1720,20 @@ export default function App() {
             }
           }
 
-          // 2) Device Web Speech synthesis
+          // 2) Device Web Speech synthesis with fast 800ms onstart watchdog
           const speakResult = isSpeechSynthesisSupported()
             ? await speechSyncRef.current.speakWithSynthesis(data.reply, replyLang, {
                 rate: turnProsody.speakingRate,
                 pitch: turnProsody.pitchShift,
                 maxDurationMs: 25000,
-                startTimeoutMs: 1200,
+                startTimeoutMs: 800,
                 onStart: () => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleTtsError(null);
                   }
                 },
                 onStartTimeout: (errMsg) => {
+                  webViewTtsNeedsServerRef.current = true;
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleTtsError(errMsg);
                   }
@@ -1622,13 +1752,14 @@ export default function App() {
                 errorMessage: 'No device voice installed',
               };
 
-          // 3) Dedicated /api/tts rescue only if /api/chat had no inline audio AND device synth failed
+          // 3) Instant /api/tts rescue via pre-unlocked shared <audio> if Web Speech failed/timed out
           if (
             !speakResult.completed &&
             speakResult.reason !== 'cancelled' &&
             !data.audioBase64 &&
             canKeepPlaying()
           ) {
+            webViewTtsNeedsServerRef.current = true;
             const playedFallback = await tryPlayServerTtsFallback(
               data.reply,
               replyLang,
@@ -1790,7 +1921,7 @@ export default function App() {
         dispatchVoiceEvent({ type: 'RECOGNITION_UNSUPPORTED' });
         applyEmotionState('warmwelcome');
         showMicPermissionToast(
-          'Hands-free speech unavailable here — use Tap to Speak below or open Chat.'
+          'Hands-free speech unavailable here — use Tap to Speak below.'
         );
         void startServerBillingSession(mySeq);
         return;
@@ -1798,7 +1929,7 @@ export default function App() {
       stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
       showMicPermissionToast(
-        'Voice recognition is not supported in this browser — type in Chat below.'
+        'Voice recognition is not supported in this browser.'
       );
       return;
     }
@@ -1980,7 +2111,7 @@ export default function App() {
           }
           stopAllAudioPipeline({ skipServerStop: true });
           showMicPermissionToast(
-            'Voice recognition is not supported in this browser — type in Chat below.'
+            'Voice recognition is not supported in this browser.'
           );
           return;
         }
@@ -1998,12 +2129,12 @@ export default function App() {
         }
         showMicPermissionToast(
           code === 'telegram-recording'
-            ? 'Microphone busy in Telegram — tap Retry, Push-to-Talk, or Chat.'
+            ? 'Microphone busy in Telegram — tap Retry or Push-to-Talk.'
             : code === 'not-allowed'
-              ? 'Microphone access needed — tap Retry after allowing mic or use Chat.'
+              ? 'Microphone access needed — allow mic access and tap Retry.'
               : code === 'network'
-                ? 'Voice network interrupted — tap Retry or use Chat.'
-                : 'Microphone paused — tap Retry, Push-to-Talk, or Chat.'
+                ? 'Voice network interrupted — tap Retry to continue.'
+                : 'Microphone paused — tap Retry or Push-to-Talk.'
         );
       },
     });
@@ -2163,8 +2294,8 @@ export default function App() {
         setFallbackRecording(false);
         showMicPermissionToast(
           errCode === 'not-allowed'
-            ? 'Microphone permission denied — allow mic access or use Chat.'
-            : 'Microphone busy — try again in a second or use Chat.'
+            ? 'Microphone permission denied — allow mic access and tap Retry.'
+            : 'Microphone busy — tap again in a second.'
         );
       },
     });
@@ -2301,7 +2432,7 @@ export default function App() {
           rate,
           pitch,
           maxDurationMs: 25000,
-          startTimeoutMs: 1500,
+          startTimeoutMs: 800,
         })
       : {
           completed: false,
@@ -2359,23 +2490,28 @@ export default function App() {
   const mode: NovaMode = resolveNovaMode(balance);
   const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
+  const handleClearDeviceHistory = useCallback(() => {
+    historyRef.current = [];
+    setHistory([]);
+    lastTopicRef.current = null;
+    persistLocalSnapshot();
+  }, [persistLocalSnapshot]);
+
   const handlePaymentConfirmed = useCallback(
     (
       nextBalance: BalanceState,
-      nextHistory?: HistoryMessage[],
+      _nextHistory?: HistoryMessage[],
       nextPayments?: PaymentHistoryItem[],
       nextMinuteLedger?: MinuteLedgerItem[]
     ) => {
       balanceRef.current = nextBalance;
       setBalance(nextBalance);
-      if (Array.isArray(nextHistory) && nextHistory.length > 0) {
-        const merged = mergeChatHistoryLocally(historyRef.current, nextHistory);
-        historyRef.current = merged;
-        setHistory(merged);
-      }
       if (Array.isArray(nextPayments) && nextPayments.length > 0) {
         paymentsRef.current = nextPayments;
         setPayments(nextPayments);
+        const derived = toPurchaseLedgerItems(nextPayments);
+        purchaseHistoryRef.current = derived;
+        setPurchaseHistory(derived);
       }
       if (Array.isArray(nextMinuteLedger) && nextMinuteLedger.length > 0) {
         minuteLedgerRef.current = nextMinuteLedger;
@@ -2431,6 +2567,7 @@ export default function App() {
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
         onDailyResetReached={() => void refreshHistoryFromServer()}
+        onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);
@@ -2514,6 +2651,23 @@ export default function App() {
           setAutoCheckoutPackageId(null);
         }}
         onPaymentConfirmed={handlePaymentConfirmed}
+      />
+
+      {/* Device-only conversation history & permanent Stars purchase ledger drawer */}
+      <DeviceHistoryDrawer
+        open={historyDrawerOpen}
+        onClose={() => setHistoryDrawerOpen(false)}
+        history={history}
+        onClearDeviceHistory={handleClearDeviceHistory}
+        dayNumber={balance.dayNumber ?? 1}
+        firstSeenTimestamp={firstSeenTimestamp}
+        freeSecondsRemaining={balance.freeSecondsRemaining}
+        paidSecondsRemaining={balance.paidSecondsRemaining}
+        purchaseHistory={purchaseHistory}
+        onOpenBuyModal={() => {
+          setAutoCheckoutPackageId(null);
+          setStarsModalOpen(true);
+        }}
       />
 
       {/* Global tactile ripple animation on tap */}

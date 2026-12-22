@@ -91,18 +91,21 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
       `Expected fast 2500-3500ms timeout for ${attempt.provider}, got ${attempt.timeoutMs}`
     );
   }
+  assert.equal(chatAttempts[0].provider, 'groq');
+  assert.equal(chatAttempts[4].provider, 'gemini');
+  assert.equal(chatAttempts[4].model, 'gemini-3.5-flash-lite');
   assert.equal(chatAttempts[7].provider, 'mistral');
   assert.equal(chatAttempts[7].model, 'mistral-small-latest');
-  assert.equal(chatAttempts[8].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[8].model, '@cf/meta/llama-3.1-8b-instruct-fast');
-  assert.equal(chatAttempts[9].provider, 'openrouter');
-  assert.equal(chatAttempts[9].model, 'openrouter/free');
-  assert.equal(chatAttempts[10].provider, 'cohere');
-  assert.equal(chatAttempts[10].model, 'command-a-03-2025');
+  assert.equal(chatAttempts[8].provider, 'openrouter');
+  assert.equal(chatAttempts[8].model, 'openrouter/free');
+  assert.equal(chatAttempts[9].provider, 'cohere');
+  assert.equal(chatAttempts[9].model, 'command-a-03-2025');
+  assert.equal(chatAttempts[10].provider, 'cloudflare-ai');
+  assert.equal(chatAttempts[10].model, '@cf/meta/llama-3.1-8b-instruct-fast');
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
-  assert.ok(providers.includes('gemini:gemini-3.1-flash-lite'));
+  assert.ok(providers.includes('gemini:gemini-3.5-flash-lite'));
   assert.ok(providers.includes('mistral:pixtral-12b-latest'));
   assert.ok(providers.includes('openrouter:openrouter/free'));
   assert.equal(providers[providers.length - 2], 'mistral:pixtral-12b-latest');
@@ -179,14 +182,13 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
     assert.equal(res.provider, 'cohere');
     assert.equal(res.text, 'Привет! Всё получилось через Cohere.');
     assert.deepEqual(called, [
-      'gemini',
       'groq',
+      'gemini',
       'mistral',
-      'cloudflare-ai:@cf/meta/llama-3.1-8b-instruct-fast',
       'openrouter',
       'cohere',
     ]);
-    assert.equal(cfSeenMaxTokens, 180);
+    assert.equal(cfSeenMaxTokens, 0);
     assert.equal(cohereMessagesCount, 7);
   } finally {
     globalThis.fetch = originalFetch;
@@ -363,7 +365,8 @@ test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge
     assert.equal(json.replyLanguage, 'ru-RU');
     // Practice language MUST stay en-US even though food breakdown is in Russian
     assert.equal(json.lockedLanguage, 'en-US');
-    assert.equal(json.history[json.history.length - 1].language, 'ru-RU');
+    // Server history is strictly device-only (always empty from backend)
+    assert.equal(json.history.length, 0);
     assert.ok(visionCalls.includes('gemini'));
     assert.equal(visionCalls[visionCalls.length - 1], 'mistral');
   } finally {

@@ -197,7 +197,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(postStateJson.balance.paidSecondsRemaining, 0);
     assert.equal(postStateJson.payments.length, 0);
     assert.equal(postStateJson.settings.subtitlesEnabled, false);
-    assert.ok(postStateJson.history.some((m) => m.content === 'Offline cached hello'));
+    assert.equal(postStateJson.history.length, 0);
     assert.equal(postStateJson.minuteLedger[0].type, 'voice_usage');
     assert.equal(postStateJson.minuteLedger[0].deltaSeconds, -10);
 
@@ -611,7 +611,7 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
     minuteLedger: Array<{ type: string; deltaSeconds: number }>;
   };
   assert.equal(saveJson.remainingSeconds, 855);
-  assert.equal(saveJson.history.length, 280);
+  assert.equal(saveJson.history.length, 0);
   assert.ok(saveJson.minuteLedger.some((e) => e.type === 'voice_usage' && e.deltaSeconds === -45));
 
   // 3. Simulate Telegram webhook successful_payment (+50m / 50 XTR)
@@ -1105,7 +1105,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
       const key = decodeURIComponent(match[2]);
       seenKeyModelPairs.push(`${key}::${model}`);
 
-      if (model === 'gemini-3.1-flash-lite') {
+      if (model === 'gemini-3.5-flash-lite') {
         return new Response(
           JSON.stringify({
             error: { code: 503, message: 'This model is currently experiencing high demand', status: 'UNAVAILABLE' },
@@ -1114,7 +1114,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
         );
       }
 
-      if (model === 'gemini-3.5-flash-lite') {
+      if (model === 'gemini-flash-lite-latest') {
         return new Response(
           JSON.stringify({
             candidates: [
@@ -1167,10 +1167,10 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
     };
     assert.equal(json.reply, 'Привет! Всё отлично, я рядом.');
     assert.equal(json.usedKey, 'key1');
-    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-3.1-flash-lite');
-    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.5-flash-lite');
+    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-3.5-flash-lite');
+    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-flash-lite-latest');
     assert.equal(json.freeSeconds, 895);
-    assert.equal(json.history.length, 2);
+    assert.equal(json.history.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1278,18 +1278,18 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
       history: Array<{ role: string; content: string }>;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.usedKey, 'key1');
+    assert.equal(json.usedKey, 'key2');
     assert.equal(json.provider, 'gemini');
     assert.ok(json.reply.includes("I'm doing great"));
-    // Key #1 Gemini succeeded on first model, so reserve Groq MUST NOT be called
-    assert.deepEqual(callSequence, ['gemini']);
+    // Groq is attempted first (fastest); when Groq fails, Gemini reserve succeeds seamlessly
+    assert.deepEqual(callSequence, ['groq', 'groq', 'groq', 'groq', 'gemini']);
     // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
     assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
     assert.ok(geminiPayloadSerialized.includes('HIST_07'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
-    // Current turn messages returned in response while KV holds zero raw chat history
-    assert.equal(json.history.length, 2);
+    // Device-only history rule: server returns empty history and KV holds zero chat history
+    assert.equal(json.history.length, 0);
     const kvRaw = JSON.parse((await kv.get(`user:${tgUserId}`)) || '{}') as { history?: unknown[] };
     assert.equal(kvRaw.history?.length ?? 0, 0);
   } finally {
@@ -1438,9 +1438,9 @@ test('edgeApiHandler /api/chat returns HTTP 200 { ok: false, minutesDeducted: fa
       balance: { totalSecondsRemaining: number };
     };
 
-    // Gemini attempted first, then Groq reserve attempts cleanly
-    assert.equal(sequence[0], 'gemini');
-    assert.ok(sequence.includes('groq'));
+    // Groq attempted first (fastest), then Gemini reserve attempts cleanly
+    assert.equal(sequence[0], 'groq');
+    assert.ok(sequence.includes('gemini'));
     assert.equal(errJson.ok, false);
     assert.equal(errJson.minutesDeducted, false);
     assert.equal(errJson.freeSeconds, 900);
@@ -1557,14 +1557,11 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 5 G
       provider: string;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.usedKey, 'key2');
+    assert.equal(json.usedKey, 'key1');
     assert.equal(json.provider, 'groq');
     assert.equal(json.reply, 'Привет! Я здесь, давай поболтаем!');
     assert.equal(maxConcurrentCalls, 1);
     assert.deepEqual(seenEvents, [
-      'key1:gemini:gemini-3.1-flash-lite',
-      'key1:gemini:gemini-3.5-flash-lite',
-      'key1:gemini:gemini-flash-lite-latest',
       'key2:groq:llama-3.1-8b-instant',
     ]);
   } finally {
@@ -1924,7 +1921,7 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
     assert.equal(stopJson.freeSecondsLeft, 600);
     assert.equal(stopJson.remainingSeconds, 600);
     assert.equal(stopJson.activeSessionStartTimestamp, null);
-    assert.equal(stopJson.history.length, 2);
+    assert.equal(stopJson.history.length, 0);
     assert.ok(stopJson.memories.some((m) => m.fact.includes('Тимур')));
 
     // Duplicate stop (e.g. STOP followed by pagehide) is strictly idempotent: deducts 0 additional seconds

@@ -172,7 +172,7 @@ test('SpeechSyncController preloads voices via voiceschanged, cancels before spe
     assert.equal(res.completed, true);
     assert.equal(res.didStart, true);
     assert.equal(res.reason, 'ended');
-    assert.equal(env.events[0], 'cancel');
+    assert.equal(env.events[0], 'speak:Hey there!');
     assert.equal(env.spoken[0].voice?.lang, 'en-US');
   } finally {
     env.restore();
