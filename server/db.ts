@@ -11,16 +11,7 @@ import {
   refreshDailyAllowance,
   resolveDailyFreePlan,
 } from '../src/shared/billing';
-import {
-  FOOD_DAILY_FREE_LIMIT,
-  type FoodScanBalanceState,
-  type FoodScanDeductSource,
-  initOrRefreshFoodScanState,
-} from '../src/shared/foodScanBilling';
-import {
-  formatFoodScansPurchaseHistoryText,
-  formatStarsPurchaseHistoryText,
-} from '../src/shared/telegramStars';
+import { formatStarsPurchaseHistoryText } from '../src/shared/telegramStars';
 import type { MinuteLedgerItem, PaymentHistoryItem } from '../src/shared/userStateTypes';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -127,6 +118,13 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_minute_ledger_user_created
     ON minute_ledger(user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS ai_free_limits (
+    user_id TEXT PRIMARY KEY,
+    last_reset_at TEXT NOT NULL,
+    used_free_requests INTEGER NOT NULL DEFAULT 0,
+    next_reset_at TEXT NOT NULL
+  );
 `);
 
 const balanceColumns = db
@@ -144,22 +142,6 @@ if (!balanceColumns.some((c) => c.name === 'first_seen_timestamp')) {
 if (!balanceColumns.some((c) => c.name === 'active_session_start_timestamp')) {
   db.exec(`ALTER TABLE user_balances ADD COLUMN active_session_start_timestamp INTEGER`);
 }
-if (!balanceColumns.some((c) => c.name === 'food_trial_started_at')) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN food_trial_started_at TEXT NOT NULL DEFAULT ''`);
-}
-if (!balanceColumns.some((c) => c.name === 'food_trial_ends_at')) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN food_trial_ends_at TEXT NOT NULL DEFAULT ''`);
-}
-if (!balanceColumns.some((c) => c.name === 'food_last_reset_at')) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN food_last_reset_at TEXT NOT NULL DEFAULT ''`);
-}
-if (!balanceColumns.some((c) => c.name === 'food_free_remaining')) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN food_free_remaining INTEGER NOT NULL DEFAULT 3`);
-}
-if (!balanceColumns.some((c) => c.name === 'food_purchased_scans')) {
-  db.exec(`ALTER TABLE user_balances ADD COLUMN food_purchased_scans INTEGER NOT NULL DEFAULT 0`);
-}
-
 const paymentColumns = db
   .prepare(`PRAGMA table_info(payment_orders)`)
   .all() as Array<{ name: string }>;
@@ -168,9 +150,6 @@ if (!paymentColumns.some((c) => c.name === 'invoice_payload')) {
 }
 if (!paymentColumns.some((c) => c.name === 'item_type')) {
   db.exec(`ALTER TABLE payment_orders ADD COLUMN item_type TEXT NOT NULL DEFAULT 'minutes'`);
-}
-if (!paymentColumns.some((c) => c.name === 'scans')) {
-  db.exec(`ALTER TABLE payment_orders ADD COLUMN scans INTEGER NOT NULL DEFAULT 0`);
 }
 
 const ledgerColumns = db
@@ -237,8 +216,7 @@ export interface PaymentOrder {
   minutes: number;
   seconds: number;
   starsAmount: number;
-  itemType?: 'minutes' | 'food_scans';
-  scans?: number;
+  itemType?: 'minutes';
   status: 'pending' | 'paid' | 'failed';
   invoicePayload?: string | null;
   invoiceUrl: string | null;
@@ -858,12 +836,37 @@ export function getUserMemories(userId: string, limit = 25): StoredMemory[] {
 }
 
 export function addUserMemoryFact(userId: string, fact: string): void {
-  const trimmed = fact.trim();
+  const trimmed = fact.trim().slice(0, 280);
   if (!trimmed) return;
   db.prepare(
     `INSERT OR IGNORE INTO memories (user_id, fact, created_at)
      VALUES (?, ?, ?)`
   ).run(userId, trimmed, Date.now());
+}
+
+export function updateUserMemoryFact(
+  userId: string,
+  memoryId: number,
+  fact: string
+): StoredMemory[] {
+  const trimmed = fact.trim().slice(0, 280);
+  if (trimmed) {
+    db.prepare(`UPDATE memories SET fact = ? WHERE user_id = ? AND id = ?`).run(
+      trimmed,
+      userId,
+      memoryId
+    );
+  }
+  return getUserMemories(userId, 100);
+}
+
+export function deleteUserMemoryFact(userId: string, memoryId: number): StoredMemory[] {
+  db.prepare(`DELETE FROM memories WHERE user_id = ? AND id = ?`).run(userId, memoryId);
+  return getUserMemories(userId, 100);
+}
+
+export function clearUserMemoriesOnly(userId: string): void {
+  db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId);
 }
 
 export function clearUserHistoryAndMemory(userId: string): void {
@@ -884,19 +887,17 @@ export function createPaymentOrder(order: {
   minutes: number;
   seconds: number;
   starsAmount: number;
-  itemType?: 'minutes' | 'food_scans';
-  scans?: number;
+  itemType?: 'minutes';
   invoicePayload?: string | null;
   invoiceUrl: string | null;
 }): PaymentOrder {
   const now = Date.now();
   const itemType = order.itemType ?? 'minutes';
-  const scans = Math.max(0, Math.floor(order.scans ?? 0));
   db.prepare(
     `INSERT INTO payment_orders (
        order_id, user_id, usd_amount, minutes, seconds, stars_amount,
-       star_usd_rate, item_type, scans, status, invoice_payload, invoice_url, created_at
-     ) VALUES (?, ?, 0, ?, ?, ?, 0, ?, ?, 'pending', ?, ?, ?)`
+       star_usd_rate, item_type, status, invoice_payload, invoice_url, created_at
+     ) VALUES (?, ?, 0, ?, ?, ?, 0, ?, 'pending', ?, ?, ?)`
   ).run(
     order.orderId,
     order.userId,
@@ -904,7 +905,6 @@ export function createPaymentOrder(order: {
     order.seconds,
     order.starsAmount,
     itemType,
-    scans,
     order.invoicePayload ?? null,
     order.invoiceUrl,
     now
@@ -913,7 +913,6 @@ export function createPaymentOrder(order: {
   return {
     ...order,
     itemType,
-    scans,
     status: 'pending',
     telegramChargeId: null,
     createdAt: now,
@@ -936,6 +935,7 @@ type SqlPaymentRow = {
   stars_amount: number;
   item_type?: string | null;
   scans?: number | null;
+  requests_count?: number | null;
   status: 'pending' | 'paid' | 'failed';
   invoice_payload: string | null;
   invoice_url: string | null;
@@ -951,8 +951,7 @@ function mapSqlPaymentOrder(row: SqlPaymentRow): PaymentOrder {
     minutes: row.minutes,
     seconds: row.seconds,
     starsAmount: row.stars_amount,
-    itemType: row.item_type === 'food_scans' ? 'food_scans' : 'minutes',
-    scans: Math.max(0, Math.floor(row.scans ?? 0)),
+    itemType: 'minutes',
     status: row.status,
     invoicePayload: row.invoice_payload ?? null,
     invoiceUrl: row.invoice_url,
@@ -1286,254 +1285,6 @@ export function creditPaidMinutesAtomic(params: {
       credited: true,
       alreadyProcessed: false,
       order: getPaymentOrder(orderId) ?? undefined,
-    };
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-export function getOrRefreshFoodScanBalance(
-  userId: string,
-  nowMs = Date.now(),
-  options?: { startTrial?: boolean }
-): FoodScanBalanceState {
-  getOrRefreshUserBalance(userId, 0);
-  const row = db
-    .prepare(
-      `SELECT food_trial_started_at, food_trial_ends_at, food_last_reset_at, food_free_remaining, food_purchased_scans
-       FROM user_balances WHERE user_id = ?`
-    )
-    .get(userId) as
-    | {
-        food_trial_started_at: string | null;
-        food_trial_ends_at: string | null;
-        food_last_reset_at: string | null;
-        food_free_remaining: number | null;
-        food_purchased_scans: number | null;
-      }
-    | undefined;
-
-  const next = initOrRefreshFoodScanState(
-    {
-      trialStartedAt: row?.food_trial_started_at,
-      trialEndsAt: row?.food_trial_ends_at,
-      lastResetAt: row?.food_last_reset_at,
-      freeRemaining: row?.food_free_remaining ?? FOOD_DAILY_FREE_LIMIT,
-      purchasedScans: row?.food_purchased_scans ?? 0,
-    },
-    nowMs,
-    { startTrial: options?.startTrial }
-  );
-
-  if (
-    next.trialStartedAt !== (row?.food_trial_started_at ?? '') ||
-    next.trialEndsAt !== (row?.food_trial_ends_at ?? '') ||
-    next.lastResetAt !== (row?.food_last_reset_at ?? '') ||
-    next.freeRemaining !== (row?.food_free_remaining ?? FOOD_DAILY_FREE_LIMIT)
-  ) {
-    db.prepare(
-      `UPDATE user_balances
-       SET food_trial_started_at = ?,
-           food_trial_ends_at = ?,
-           food_last_reset_at = ?,
-           food_free_remaining = ?,
-           updated_at = ?
-       WHERE user_id = ?`
-    ).run(
-      next.trialStartedAt,
-      next.trialEndsAt,
-      next.lastResetAt,
-      next.freeRemaining,
-      nowMs,
-      userId
-    );
-  }
-
-  return next;
-}
-
-export function consumeFoodScanAtomic(
-  userId: string,
-  nowMs = Date.now()
-): {
-  ok: boolean;
-  source: FoodScanDeductSource | null;
-  scanBalance: FoodScanBalanceState;
-} {
-  const current = getOrRefreshFoodScanBalance(userId, nowMs, { startTrial: true });
-
-  if (current.trialActive && current.freeRemaining > 0) {
-    const info = db
-      .prepare(
-        `UPDATE user_balances
-         SET food_free_remaining = food_free_remaining - 1,
-             updated_at = ?
-         WHERE user_id = ? AND food_free_remaining > 0`
-      )
-      .run(nowMs, userId);
-    if (Number(info.changes ?? 0) >= 1) {
-      return {
-        ok: true,
-        source: 'free',
-        scanBalance: getOrRefreshFoodScanBalance(userId, nowMs, { startTrial: true }),
-      };
-    }
-  }
-
-  if (current.purchasedScans > 0) {
-    const info = db
-      .prepare(
-        `UPDATE user_balances
-         SET food_purchased_scans = food_purchased_scans - 1,
-             updated_at = ?
-         WHERE user_id = ? AND food_purchased_scans > 0`
-      )
-      .run(nowMs, userId);
-    if (Number(info.changes ?? 0) >= 1) {
-      return {
-        ok: true,
-        source: 'paid',
-        scanBalance: getOrRefreshFoodScanBalance(userId, nowMs, { startTrial: true }),
-      };
-    }
-  }
-
-  return { ok: false, source: null, scanBalance: current };
-}
-
-export function creditPaidFoodScansAtomic(params: {
-  orderId: string;
-  telegramChargeId: string;
-  paidStarsAmount: number;
-  fallbackOrder?: {
-    userId: string;
-    scans: number;
-    starsAmount: number;
-  };
-}): {
-  credited: boolean;
-  alreadyProcessed: boolean;
-  reason?: string;
-  order?: PaymentOrder;
-  scanBalance?: FoodScanBalanceState;
-} {
-  const { orderId, telegramChargeId, paidStarsAmount, fallbackOrder } = params;
-  const orderPre = getPaymentOrder(orderId);
-  const targetUserId = orderPre?.userId || fallbackOrder?.userId;
-  if (!targetUserId) {
-    return { credited: false, alreadyProcessed: false, reason: 'ORDER_NOT_FOUND' };
-  }
-  getOrRefreshFoodScanBalance(targetUserId, Date.now(), { startTrial: false });
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const existingCharge = db
-      .prepare(`SELECT order_id FROM processed_charges WHERE telegram_charge_id = ?`)
-      .get(telegramChargeId) as { order_id: string } | undefined;
-
-    if (existingCharge) {
-      db.exec('ROLLBACK');
-      return {
-        credited: false,
-        alreadyProcessed: true,
-        order: getPaymentOrder(orderId) ?? undefined,
-        scanBalance: getOrRefreshFoodScanBalance(targetUserId, Date.now(), { startTrial: false }),
-      };
-    }
-
-    let order = db
-      .prepare(`SELECT * FROM payment_orders WHERE order_id = ?`)
-      .get(orderId) as SqlPaymentRow | undefined;
-
-    const now = Date.now();
-    if (!order && fallbackOrder) {
-      db.prepare(
-        `INSERT INTO payment_orders (
-           order_id, user_id, usd_amount, minutes, seconds, stars_amount,
-           star_usd_rate, item_type, scans, status, invoice_url, created_at
-         ) VALUES (?, ?, 0, 0, 0, ?, 0, 'food_scans', ?, 'pending', NULL, ?)`
-      ).run(orderId, fallbackOrder.userId, fallbackOrder.starsAmount, fallbackOrder.scans, now);
-      order = {
-        order_id: orderId,
-        user_id: fallbackOrder.userId,
-        minutes: 0,
-        seconds: 0,
-        stars_amount: fallbackOrder.starsAmount,
-        item_type: 'food_scans',
-        scans: fallbackOrder.scans,
-        status: 'pending',
-        invoice_payload: null,
-        invoice_url: null,
-        telegram_charge_id: null,
-        created_at: now,
-        paid_at: null,
-      };
-    }
-
-    if (!order) {
-      db.exec('ROLLBACK');
-      return { credited: false, alreadyProcessed: false, reason: 'ORDER_NOT_FOUND' };
-    }
-
-    if (order.status === 'paid') {
-      db.exec('ROLLBACK');
-      return {
-        credited: false,
-        alreadyProcessed: true,
-        order: getPaymentOrder(orderId) ?? undefined,
-        scanBalance: getOrRefreshFoodScanBalance(order.user_id, Date.now(), { startTrial: false }),
-      };
-    }
-
-    if (paidStarsAmount < order.stars_amount) {
-      db.exec('ROLLBACK');
-      return { credited: false, alreadyProcessed: false, reason: 'INSUFFICIENT_STARS_AMOUNT' };
-    }
-
-    const addScans = Math.max(0, Math.floor(order.scans ?? 0));
-
-    db.prepare(
-      `INSERT INTO processed_charges (telegram_charge_id, order_id, user_id, processed_at)
-       VALUES (?, ?, ?, ?)`
-    ).run(telegramChargeId, orderId, order.user_id, now);
-
-    db.prepare(
-      `UPDATE payment_orders
-       SET status = 'paid', telegram_charge_id = ?, paid_at = ?
-       WHERE order_id = ?`
-    ).run(telegramChargeId, now, orderId);
-
-    if (addScans > 0) {
-      db.prepare(
-        `UPDATE user_balances
-         SET food_purchased_scans = COALESCE(food_purchased_scans, 0) + ?, updated_at = ?
-         WHERE user_id = ?`
-      ).run(addScans, now, order.user_id);
-    }
-
-    const historyText = formatFoodScansPurchaseHistoryText(addScans, paidStarsAmount, orderId);
-    const settingsRow = db
-      .prepare(`SELECT locked_language, native_language FROM user_settings WHERE user_id = ?`)
-      .get(order.user_id) as { locked_language: string | null; native_language: string | null } | undefined;
-
-    db.prepare(
-      `INSERT INTO messages (user_id, role, content, language, emotion, created_at)
-       VALUES (?, 'assistant', ?, ?, 'joy', ?)`
-    ).run(
-      order.user_id,
-      historyText,
-      settingsRow?.native_language || settingsRow?.locked_language || 'en-US',
-      now
-    );
-
-    db.exec('COMMIT');
-
-    return {
-      credited: true,
-      alreadyProcessed: false,
-      order: getPaymentOrder(orderId) ?? undefined,
-      scanBalance: getOrRefreshFoodScanBalance(order.user_id, Date.now(), { startTrial: false }),
     };
   } catch (err) {
     db.exec('ROLLBACK');

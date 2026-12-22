@@ -63,6 +63,7 @@ import {
   AI_MAX_OUTPUT_TOKENS,
   CLOUDFLARE_AI_MAX_TOKENS,
   DEFAULT_GEMINI_CHAT_MODEL,
+  DEFAULT_GEMINI_FALLBACK_TTS_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
@@ -378,8 +379,8 @@ export async function runNovaChatTurn(params: {
 
   const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
   const foodUserPrompt = params.textInput?.trim()
-    ? `${params.textInput.trim()}\n\nAnalyze the food in this image: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${effectiveNativeLang}), and note briefly that estimates are approximate.`
-    : `Analyze the food in this photo: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${effectiveNativeLang}), and note briefly that photo estimates are approximate unless exact weight is provided.`;
+    ? params.textInput.trim()
+    : `Briefly and warmly respond to what is in this image in my saved language (${effectiveNativeLang}).`;
 
   if (hasImage) {
     parts.push({
@@ -1040,7 +1041,7 @@ export async function runNovaChatTurn(params: {
 
       const ttsAttempts = buildAiTtsAttempts(process.env, {
         defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
-        defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL,
+        defaultFallbackModel: DEFAULT_GEMINI_FALLBACK_TTS_MODEL,
       });
       const ttsResponse = await executeOrderedAttempts(
         ttsAttempts.map((attempt) => ({
@@ -1119,7 +1120,9 @@ async function detectLanguageWithAi(sampleText: string): Promise<string | null> 
           sampleText.slice(0, 320)
         )}`,
         config: {
-          thinkingConfig: { thinkingBudget: 0 },
+          ...(DEFAULT_GEMINI_CHAT_MODEL.startsWith('gemini-2.5-')
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1219,7 +1222,7 @@ export async function synthesizeMessageSpeech(params: {
 
   const ttsAttempts = buildAiTtsAttempts(process.env, {
     defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
-    defaultFallbackModel: DEFAULT_GEMINI_TTS_MODEL,
+    defaultFallbackModel: DEFAULT_GEMINI_FALLBACK_TTS_MODEL,
   });
   const ttsResponse = await executeOrderedAttempts(
     ttsAttempts.map((attempt) => ({
@@ -1356,7 +1359,9 @@ async function extractMemoryInBackground(userId: string, userText: string, assis
       model: DEFAULT_GEMINI_CHAT_MODEL,
       contents: `Extract at most ONE concise factual personal detail or preference about the user worth remembering for future friend conversations (e.g. "User's name is Alex", "Learning Spanish for a trip", "Works as a designer", "Prefers Russian"). Return empty string if nothing durable.\n\nUser: ${userText}\nNOVA: ${assistantText}`,
       config: {
-        thinkingConfig: { thinkingBudget: 0 },
+        ...(DEFAULT_GEMINI_CHAT_MODEL.startsWith('gemini-2.5-')
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : {}),
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

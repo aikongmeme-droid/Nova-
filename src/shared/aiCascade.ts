@@ -80,7 +80,7 @@ export async function callGeminiCascade(params: {
   const model =
     params.model ||
     (typeof params.env.GEMINI_MODEL === 'string' && params.env.GEMINI_MODEL.trim()) ||
-    (params.imageBase64 ? 'gemini-2.5-flash' : GEMINI_CHAT_MODELS[0]);
+    GEMINI_CHAT_MODELS[0];
   const mimeType = params.mimeType || 'image/jpeg';
   const maxOutputTokens =
     params.maxOutputTokens ?? (params.imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
@@ -95,9 +95,7 @@ export async function callGeminiCascade(params: {
       role: 'user',
       parts: [
         {
-          text: params.imageBase64
-            ? 'Identify all food/drinks in this photo and estimate grams, calories (kcal), and protein/fat/carbs.'
-            : 'Hello',
+          text: params.imageBase64 ? 'Describe what you see briefly and warmly.' : 'Hello',
         },
       ],
     });
@@ -400,7 +398,7 @@ export async function askNovaCascade(
     options?.maxTokens ?? (imageBase64 ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS);
 
   const visionGeminiModel =
-    (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || 'gemini-2.5-flash';
+    (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
   const textGeminiModel =
     (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
   const groqTextModel = env.GROQ_MODEL || GROQ_CHAT_MODELS[0];

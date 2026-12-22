@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageCircle, UtensilsCrossed, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import {
   type NovaMode,
   STAR_PACKAGES,
@@ -17,9 +17,8 @@ import {
   selectEditorialThinkingEmotion,
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
-import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './shared/inputFilter';
+import { sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
-import { evaluateClientChatCooldown } from './shared/chatRateLimit';
 import {
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
@@ -38,39 +37,12 @@ import {
   type EmotionTimelineCue,
   type VoiceProsodyProfile,
 } from './shared/voiceProsody';
-import {
-  STAR_SCAN_PACKAGES,
-  type FoodScanBalanceState,
-  type StarScanPackageSpec,
-} from './shared/foodScanBilling';
-import { getFoodUiCopy, resolveFoodUiLanguage } from './shared/foodUiI18n';
-import {
-  type ActiveFoodScanView,
-  FoodScannerSheet,
-} from './components/FoodScannerSheet';
-import {
-  HistoryDrawer,
-  HistoryMessage,
-  MemoryFact,
-} from './components/HistoryDrawer';
 import { MicController, NovaVoiceStatus } from './components/MicController';
 import { NovaVideoStage } from './components/NovaVideoStage';
-import { ScanStarsModal } from './components/ScanStarsModal';
 import { TapRippleOverlay } from './components/TapRippleOverlay';
 import { TelegramStarsModal } from './components/TelegramStarsModal';
 import { TextFallbackDock } from './components/TextFallbackDock';
 import { TopTimerBar } from './components/TopTimerBar';
-import type { FoodNutritionAnalysis } from './shared/foodVision';
-import type { PreparedFoodPhoto } from './utils/imageResize';
-import {
-  type FoodScanEntry,
-  clearFoodDiary,
-  persistNativeLanguage,
-  removeFoodDiaryEntry,
-  saveFoodDiaryEntry,
-  syncFoodDiaryFromStorage,
-  syncNativeLanguageFromStorage,
-} from './utils/foodDiaryStorage';
 import {
   getClientIdentity,
   getTelegramWebApp,
@@ -89,18 +61,17 @@ import {
   releaseMicStreamSingleton,
 } from './utils/micStreamSingleton';
 import {
+  type RecordedFallbackAudio,
   VoiceFallbackRecorderController,
   isMediaRecorderFallbackSupported,
 } from './utils/voiceFallbackRecorder';
 import type { VoiceInitPhase } from './utils/voicePipeline';
-import type { MinuteLedgerItem, PaymentHistoryItem } from './shared/userStateTypes';
-import {
-  isChatSoundsEnabled,
-  playIncomingChatSound,
-  playOutgoingChatSound,
-  setChatSoundsEnabled as persistChatSoundsEnabled,
-  unlockChatSoundAudio,
-} from './utils/chatSounds';
+import type {
+  HistoryMessage,
+  MemoryFact,
+  MinuteLedgerItem,
+  PaymentHistoryItem,
+} from './shared/userStateTypes';
 import {
   loadLocalUserState,
   mergeChatHistoryLocally,
@@ -163,12 +134,6 @@ export default function App() {
   }));
   const balanceRef = useRef<BalanceState>(balance);
   const [starPackages, setStarPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
-  const [starScanPackages, setStarScanPackages] = useState<readonly StarScanPackageSpec[]>(() =>
-    Object.values(STAR_SCAN_PACKAGES)
-  );
-  const [scanBalance, setScanBalance] = useState<FoodScanBalanceState | null>(null);
-  const scanBalanceRef = useRef<FoodScanBalanceState | null>(null);
-  const [scanStarsModalOpen, setScanStarsModalOpen] = useState<boolean>(false);
   const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryMessage[]>([]);
   const historyRef = useRef<HistoryMessage[]>([]);
@@ -212,29 +177,15 @@ export default function App() {
   const [adaptedStyle, setAdaptedStyle] = useState<string>('Natural Blend');
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [subtitleText, setSubtitleText] = useState<string>('');
+  const [userSubtitleText, setUserSubtitleText] = useState<string>('');
   const [subtitleNeedsTapToHear, setSubtitleNeedsTapToHear] = useState<boolean>(false);
   const [canReplaySubtitle, setCanReplaySubtitle] = useState<boolean>(false);
   const [subtitleTtsError, setSubtitleTtsError] = useState<string | null>(null);
 
   const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
   const [autoCheckoutPackageId, setAutoCheckoutPackageId] = useState<StarPackageId | null>(null);
-  const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(false);
-  const [chatInitialSettingsOpen, setChatInitialSettingsOpen] = useState<boolean>(false);
-  const [foodScannerOpen, setFoodScannerOpen] = useState<boolean>(false);
-  const [foodEntries, setFoodEntries] = useState<FoodScanEntry[]>([]);
-  const foodEntriesRef = useRef<FoodScanEntry[]>([]);
-  const [activeFoodScan, setActiveFoodScan] = useState<ActiveFoodScanView | null>(null);
-  const [scanningFood, setScanningFood] = useState<boolean>(false);
-  const [foodScanError, setFoodScanError] = useState<string | null>(null);
   const [nativeLanguage, setNativeLanguage] = useState<string | null>(null);
   const nativeLanguageRef = useRef<string | null>(null);
-  const [sendingText, setSendingText] = useState<boolean>(false);
-  const [chatSoundsEnabled, setChatSoundsEnabled] = useState<boolean>(() => isChatSoundsEnabled());
-  const [chatNotice, setChatNotice] = useState<string | null>(null);
-  const lastTextChatSentAtRef = useRef<number>(0);
-  const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
-  const [listenErrors, setListenErrors] = useState<Record<number, string>>({});
-  const speakingMessageIdRef = useRef<number | null>(null);
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
@@ -325,7 +276,7 @@ export default function App() {
       userId: identityRef.current.userId,
       telegram_user_id: identityRef.current.telegramUserId ?? null,
       balance: balanceRef.current,
-      history: historyRef.current.map(({ imagePreviewUrl: _omit, ...rest }) => rest),
+      history: historyRef.current,
       memories: memoriesRef.current,
       payments: paymentsRef.current,
       minuteLedger: minuteLedgerRef.current,
@@ -554,14 +505,12 @@ export default function App() {
       speechSyncRef.current.cancelSynthesis();
       stopFallbackAudio();
       releaseActiveMicStream();
-      speakingMessageIdRef.current = null;
       inFlightVoiceTurnRef.current = false;
       inFlightTurnCountRef.current = 0;
       heldTurnSecondsRef.current = 0;
 
       if (!isUnloading) {
         setFallbackRecording(false);
-        setSpeakingMessageId(null);
         setAudioLevel(0);
         setVoiceState('IDLE');
         setStatus('idle');
@@ -668,17 +617,6 @@ export default function App() {
     }
     identityRef.current = getClientIdentity();
 
-    void syncFoodDiaryFromStorage(identityRef.current.userId).then((entries) => {
-      foodEntriesRef.current = entries;
-      setFoodEntries(entries);
-    });
-    void syncNativeLanguageFromStorage(identityRef.current.userId).then((savedNative) => {
-      if (savedNative && !nativeLanguageRef.current) {
-        nativeLanguageRef.current = savedNative;
-        setNativeLanguage(savedNative);
-      }
-    });
-
     const applyServerStatePayload = (data: Record<string, unknown>) => {
       if (typeof data.kvBound === 'boolean') {
         kvBoundRef.current = data.kvBound;
@@ -712,14 +650,6 @@ export default function App() {
       }
       if (Array.isArray(data.starPackages) && data.starPackages.length > 0) {
         setStarPackages(data.starPackages as readonly StarPackage[]);
-      }
-      if (Array.isArray(data.starScanPackages) && data.starScanPackages.length > 0) {
-        setStarScanPackages(data.starScanPackages as readonly StarScanPackageSpec[]);
-      }
-      if (data.scanBalance && typeof data.scanBalance === 'object') {
-        const srvScanBal = data.scanBalance as FoodScanBalanceState;
-        scanBalanceRef.current = srvScanBal;
-        setScanBalance(srvScanBal);
       }
       if (typeof data.telegramBotUsername === 'string' && data.telegramBotUsername) {
         setTelegramBotUsername(data.telegramBotUsername);
@@ -787,7 +717,6 @@ export default function App() {
         if (serverNativeLang && !nativeLanguageRef.current) {
           nativeLanguageRef.current = serverNativeLang;
           setNativeLanguage(serverNativeLang);
-          void persistNativeLanguage(resolvedUid, serverNativeLang);
         }
         const hasPriorHistory = mergedHistory.length > 0;
         const rawServerLocked =
@@ -1287,13 +1216,18 @@ export default function App() {
   const runTurnRequest = useCallback(
     async (payload: {
       textInput?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
       imageBase64?: string;
       imageMimeType?: string;
       imagePreviewUrl?: string;
       elapsedSeconds?: number;
       fromVoiceSession?: boolean;
+      isChatVoiceNote?: boolean;
+      isRegenerate?: boolean;
+      customClientHistory?: HistoryMessage[];
       awaitPlayback?: boolean;
-    }) => {
+    }): Promise<Record<string, any> | null> => {
       if (secondaryEmotionTimerRef.current !== null) {
         window.clearTimeout(secondaryEmotionTimerRef.current);
         secondaryEmotionTimerRef.current = null;
@@ -1301,8 +1235,6 @@ export default function App() {
 
       speechSyncRef.current.cancelSynthesis();
       stopFallbackAudio();
-      speakingMessageIdRef.current = null;
-      setSpeakingMessageId(null);
 
       const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
         identityRef.current;
@@ -1369,15 +1301,23 @@ export default function App() {
               practiceLanguage: requestLockedLang,
               isFirstTurn,
               isVoiceSession: Boolean(payload.fromVoiceSession),
+              isChatVoiceNote: Boolean(payload.isChatVoiceNote),
+              isRegenerate: Boolean(payload.isRegenerate),
               personalityArchetype: personalityArchetypeRef.current,
               personalityTraits: personalityTraitsRef.current,
-              clientHistory: historyRef.current
-                .slice(-HISTORY_CONTEXT_LIMIT)
-                .map(({ imagePreviewUrl: _omit, ...rest }) => rest),
+              clientHistory: (payload.customClientHistory ?? historyRef.current).slice(
+                -HISTORY_CONTEXT_LIMIT
+              ),
               lastTopic: lastTopicRef.current,
-              deferPersistence: true,
+              deferPersistence: Boolean(payload.fromVoiceSession),
               generateVoice: shouldGenerateServerVoice,
               textInput: payload.textInput,
+              ...(payload.audioBase64
+                ? {
+                    audioBase64: payload.audioBase64,
+                    audioMimeType: payload.audioMimeType || 'audio/webm',
+                  }
+                : {}),
               ...(payload.imageBase64
                 ? {
                     imageBase64: payload.imageBase64,
@@ -1416,7 +1356,7 @@ export default function App() {
             dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
-          return;
+          return null;
         }
 
         const rawResponseText = await res.text().catch(() => '');
@@ -1431,14 +1371,11 @@ export default function App() {
           if (data.balance) setBalance(data.balance as BalanceState);
           dispatchVoiceEvent({ type: 'TIME_EXHAUSTED' });
           stopAllAudioPipeline();
-          return;
+          return null;
         }
 
         if (!res.ok || data.ok === false || (typeof data.reply === 'string' && !data.reply.trim() && !data.ignored)) {
           refundFailedHeldTurnSeconds();
-          if (!payload.fromVoiceSession && typeof data.error === 'string' && data.error.trim()) {
-            setChatNotice(data.error.trim());
-          }
           const baseLang = (fallbackSpeakLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
             typeof data.error === 'string' && data.error.trim()
@@ -1468,7 +1405,7 @@ export default function App() {
             dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
-          return;
+          return null;
         }
 
         if (data.ignored) {
@@ -1480,7 +1417,7 @@ export default function App() {
             dispatchVoiceEvent({ type: 'STOP_SESSION' });
             applyEmotionState('friendlysmile');
           }
-          return;
+          return null;
         }
 
         if (trackVoiceBilling && heldTurnSecondsRef.current > 0) {
@@ -1504,21 +1441,9 @@ export default function App() {
       if (typeof data.lastTopic === 'string' && data.lastTopic) {
         lastTopicRef.current = data.lastTopic;
       }
-      if (Array.isArray(data.history) && data.history.length > 0) {
+      if (!payload.isRegenerate && Array.isArray(data.history) && data.history.length > 0) {
         const incoming = data.history as HistoryMessage[];
-        const withPreview = payload.imagePreviewUrl
-          ? (() => {
-              const next = [...incoming];
-              for (let idx = next.length - 1; idx >= 0; idx -= 1) {
-                if (next[idx]?.role === 'user') {
-                  next[idx] = { ...next[idx], imagePreviewUrl: payload.imagePreviewUrl };
-                  break;
-                }
-              }
-              return next;
-            })()
-          : incoming;
-        const merged = mergeChatHistoryLocally(historyRef.current, withPreview);
+        const merged = mergeChatHistoryLocally(historyRef.current, incoming);
         historyRef.current = merged;
         setHistory(merged);
       }
@@ -1545,7 +1470,6 @@ export default function App() {
           if (initialNative) {
             nativeLanguageRef.current = initialNative;
             setNativeLanguage(initialNative);
-            void persistNativeLanguage(identityRef.current.userId, initialNative);
             const id = identityRef.current;
             void fetch('/api/settings', {
               method: 'POST',
@@ -1748,9 +1672,6 @@ export default function App() {
           await playbackPromise;
         }
       } else {
-        if (!payload.fromVoiceSession && data.reply && !data.ignored) {
-          playIncomingChatSound();
-        }
         if (!isActiveRef.current) {
           dispatchVoiceEvent({ type: 'STOP_SESSION' });
         } else if (payload.fromVoiceSession) {
@@ -1764,6 +1685,7 @@ export default function App() {
           }, 2200);
         }
       }
+      return data;
     },
     [
       applyEmotionState,
@@ -1959,7 +1881,7 @@ export default function App() {
           setSubtitleNeedsTapToHear(false);
           setSubtitleTtsError(null);
           setCanReplaySubtitle(false);
-          setSubtitleText(interim);
+          setUserSubtitleText(interim);
         }
       },
       onFinalTranscript: (rawTranscript) => {
@@ -1999,6 +1921,7 @@ export default function App() {
           }
         }
 
+        setUserSubtitleText(cleanText);
         speechSyncRef.current.pauseRecognition('THINKING');
         inFlightVoiceTurnRef.current = true;
         setAudioLevel(0);
@@ -2322,13 +2245,8 @@ export default function App() {
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
       setStarsModalOpen(true);
-    } else if (
-      speakingMessageIdRef.current !== null ||
-      statusRef.current === 'speaking'
-    ) {
+    } else if (statusRef.current === 'speaking') {
       speechSyncRef.current.cancelSynthesis();
-      speakingMessageIdRef.current = null;
-      setSpeakingMessageId(null);
       setAudioLevel(0);
       syncStatus('idle');
       applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
@@ -2438,686 +2356,6 @@ export default function App() {
     tryPlayServerTtsFallback,
   ]);
 
-  const handleToggleMemory = async (enabled: boolean) => {
-    const previous = memoryEnabled;
-    setMemoryEnabled(enabled);
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          memoryEnabled: enabled,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to save setting');
-    } catch {
-      setMemoryEnabled(previous);
-    }
-  };
-
-  const handleToggleSubtitles = async (enabled: boolean) => {
-    const previous = subtitlesEnabled;
-    setSubtitlesEnabled(enabled);
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          subtitlesEnabled: enabled,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to save setting');
-    } catch {
-      setSubtitlesEnabled(previous);
-    }
-  };
-
-  const handleSelectArchetype = async (archetypeId: PersonalityArchetypeId) => {
-    const previous = personalityArchetype;
-    const spec = getPersonalityArchetypeSpec(archetypeId);
-    personalityArchetypeRef.current = archetypeId;
-    setPersonalityArchetype(archetypeId);
-    setAdaptedStyle(spec.label);
-    if (statusRef.current === 'idle' || statusRef.current === 'paused') {
-      applyEmotionState(spec.idleEmotion);
-    }
-
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          personalityArchetype: archetypeId,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to save personality style');
-      const data = await res.json();
-      if (data.settings?.personalityArchetype) {
-        const normalized = normalizePersonalityArchetype(data.settings.personalityArchetype);
-        personalityArchetypeRef.current = normalized;
-        setPersonalityArchetype(normalized);
-      }
-      if (data.settings?.personalityTraits) {
-        setPersonalityTraits(data.settings.personalityTraits);
-      }
-    } catch {
-      personalityArchetypeRef.current = previous;
-      setPersonalityArchetype(previous);
-    }
-  };
-
-  const handleResetPersonality = async () => {
-    const previousTraits = personalityTraits;
-    setPersonalityTraits({ ...DEFAULT_PERSONALITY_TRAITS });
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          resetPersonalityTraits: true,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to reset personality traits');
-      const data = await res.json();
-      if (data.settings?.personalityTraits) {
-        setPersonalityTraits(data.settings.personalityTraits);
-      }
-    } catch {
-      setPersonalityTraits(previousTraits);
-    }
-  };
-
-  const handleChangePracticeLanguage = async (nextLang: string | null) => {
-    const previous = lockedLanguageRef.current;
-    practiceLanguageVersionRef.current += 1;
-    const changeVersion = practiceLanguageVersionRef.current;
-    const normalizedLang = nextLang || 'en-US';
-    lockedLanguageRef.current = normalizedLang;
-    setLockedLanguage(normalizedLang);
-    speechSyncRef.current.setLanguage(normalizedLang);
-    if (
-      isActiveRef.current &&
-      statusRef.current !== 'muted' &&
-      statusRef.current !== 'paused' &&
-      statusRef.current !== 'speaking'
-    ) {
-      speechSyncRef.current.pauseRecognition();
-      speechSyncRef.current.resumeRecognition(normalizedLang);
-    }
-    persistLocalSnapshot();
-
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({
-          userId,
-          telegram_user_id: telegramUserId,
-          tgInitData,
-          lockedLanguage: normalizedLang,
-          practice_language: normalizedLang,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to save practice language');
-    } catch {
-      if (practiceLanguageVersionRef.current === changeVersion) {
-        lockedLanguageRef.current = previous;
-        setLockedLanguage(previous);
-        speechSyncRef.current.setLanguage(previous || 'en-US');
-      }
-    }
-  };
-
-  const handleDeleteHistory = async () => {
-    const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-    try {
-      const res = await fetch('/api/history', {
-        method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
-        },
-        body: JSON.stringify({ userId, telegram_user_id: telegramUserId, tgInitData }),
-      });
-      if (!res.ok) {
-        throw new Error('Unable to delete history');
-      }
-      const data = (await res.json().catch(() => ({}))) as {
-        payments?: PaymentHistoryItem[];
-        minuteLedger?: MinuteLedgerItem[];
-      };
-      hasGreetedRef.current = false;
-      hasUnsyncedStateRef.current = false;
-      lastTopicRef.current = null;
-      speechSyncRef.current.cancelSynthesis();
-      speakingMessageIdRef.current = null;
-      setSpeakingMessageId(null);
-      historyRef.current = [];
-      setHistory([]);
-      memoriesRef.current = [];
-      setMemories([]);
-      if (Array.isArray(data.payments) && data.payments.length > 0) {
-        paymentsRef.current = data.payments;
-        setPayments(data.payments);
-      }
-      if (Array.isArray(data.minuteLedger) && data.minuteLedger.length > 0) {
-        minuteLedgerRef.current = data.minuteLedger;
-        setMinuteLedger(data.minuteLedger);
-      }
-      lastAiReplyRef.current = null;
-      setSubtitleNeedsTapToHear(false);
-      setCanReplaySubtitle(false);
-      setSubtitleText('');
-      lockedLanguageRef.current = null;
-      setLockedLanguage(null);
-      setUserMood('neutral');
-      setAdaptedStyle(getPersonalityArchetypeSpec(personalityArchetypeRef.current).label);
-      speechSyncRef.current.setLanguage(
-        resolveInitialSpeechHintLang({
-          nativeLanguage: nativeLanguageRef.current,
-          browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-          historyCount: 0,
-        })
-      );
-      persistLocalSnapshot();
-    } catch {
-      // ignore delete failure silently
-    }
-  };
-
-  const handleToggleChatSounds = useCallback((enabled: boolean) => {
-    setChatSoundsEnabled(enabled);
-    persistChatSoundsEnabled(enabled);
-    if (enabled) {
-      unlockChatSoundAudio();
-    }
-  }, []);
-
-  const handleClearChatNotice = useCallback(() => {
-    setChatNotice(null);
-  }, []);
-
-  const handleSendTextMessage = async (
-    text: string,
-    image?: { base64: string; mimeType: string; previewUrl?: string },
-    onAccepted?: () => void
-  ) => {
-    let acceptedText = '';
-    if (text.trim()) {
-      const sanitized = sanitizeUserMessage(text);
-      if (sanitized.tooLong) {
-        setChatNotice(`Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters).`);
-        return;
-      }
-      if (!sanitized.valid && !image?.base64) return;
-      acceptedText = sanitized.valid ? sanitized.cleanText : '';
-    } else if (!image?.base64) {
-      return;
-    }
-
-    if (!image?.base64) {
-      const cooldown = evaluateClientChatCooldown(lastTextChatSentAtRef.current);
-      if (!cooldown.allowed) {
-        setChatNotice('Please wait a moment before sending another message.');
-        return;
-      }
-    }
-
-    setChatNotice(null);
-    lastTextChatSentAtRef.current = Date.now();
-    unlockChatSoundAudio();
-    playOutgoingChatSound();
-    onAccepted?.();
-    setSendingText(true);
-    try {
-      await runTurnRequest({
-        textInput: acceptedText || undefined,
-        imageBase64: image?.base64,
-        imageMimeType: image?.mimeType,
-        imagePreviewUrl: image?.previewUrl,
-        elapsedSeconds: 0,
-        awaitPlayback: false,
-      });
-    } catch {
-      // silent standby recovery without UI error banners
-    } finally {
-      setSendingText(false);
-    }
-  };
-
-  const fetchFoodScanStatus = useCallback(async (startTrial = false) => {
-    try {
-      if (
-        !identityRef.current.sessionToken &&
-        !identityRef.current.tgInitData &&
-        sessionReadyPromiseRef.current
-      ) {
-        await sessionReadyPromiseRef.current.catch(() => {});
-      }
-      const id = identityRef.current;
-      const params = new URLSearchParams({
-        userId: id.userId,
-        telegram_user_id: id.telegramUserId || '',
-        tgInitData: id.tgInitData || '',
-        ...(startTrial ? { startTrial: '1' } : {}),
-      });
-      const res = await fetch(`/api/food-scans/status?${params.toString()}`, {
-        headers: id.sessionToken ? { 'x-nova-session': id.sessionToken } : undefined,
-      });
-      if (!res.ok) return;
-      const data = (await res.json().catch(() => ({}))) as {
-        scanBalance?: FoodScanBalanceState;
-        starScanPackages?: StarScanPackageSpec[];
-      };
-      if (data.scanBalance && typeof data.scanBalance === 'object') {
-        scanBalanceRef.current = data.scanBalance;
-        setScanBalance(data.scanBalance);
-      }
-      if (Array.isArray(data.starScanPackages) && data.starScanPackages.length > 0) {
-        setStarScanPackages(data.starScanPackages);
-      }
-    } catch {
-      // ignore transient network check
-    }
-  }, []);
-
-  const handleOpenFoodScanner = useCallback(() => {
-    setFoodScanError(null);
-    setFoodScannerOpen(true);
-    void fetchFoodScanStatus(true);
-  }, [fetchFoodScanStatus]);
-
-  const handleScanFoodPhoto = useCallback(
-    async (
-      photo: PreparedFoodPhoto,
-      caption: string,
-      _options?: { forceFresh?: boolean }
-    ) => {
-      setFoodScanError(null);
-      setScanningFood(true);
-      try {
-        if (
-          !identityRef.current.sessionToken &&
-          !identityRef.current.tgInitData &&
-          sessionReadyPromiseRef.current
-        ) {
-          await sessionReadyPromiseRef.current.catch(() => {});
-        }
-
-        const id = identityRef.current;
-        const targetNative = nativeLanguageRef.current || lockedLanguageRef.current || undefined;
-        const res = await fetch('/api/analyze-food', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(id.sessionToken ? { 'x-nova-session': id.sessionToken } : {}),
-          },
-          body: JSON.stringify({
-            userId: id.userId,
-            telegram_user_id: id.telegramUserId,
-            tgInitData: id.tgInitData,
-            sessionToken: id.sessionToken,
-            tzOffsetMinutes: id.tzOffsetMinutes,
-            imageBase64: photo.base64,
-            imageMimeType: photo.mimeType,
-            caption: caption || undefined,
-            nativeLanguage: targetNative,
-            lockedLanguage: lockedLanguageRef.current || undefined,
-          }),
-        });
-
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-          provider?: string;
-          emotionId?: string;
-          scanBalance?: FoodScanBalanceState;
-          analysis?: FoodNutritionAnalysis;
-        };
-
-        if (data.scanBalance && typeof data.scanBalance === 'object') {
-          scanBalanceRef.current = data.scanBalance;
-          setScanBalance(data.scanBalance);
-        }
-
-        if (res.status === 402 || data.code === 'NO_SCANS_LEFT') {
-          setScanStarsModalOpen(true);
-          return;
-        }
-
-        if (!res.ok || data.ok === false || !data.analysis) {
-          const uiCopy = getFoodUiCopy(
-            resolveFoodUiLanguage(nativeLanguageRef.current || lockedLanguageRef.current)
-          );
-          setFoodScanError(data.error?.trim() || uiCopy.errorTitle);
-          return;
-        }
-
-        if (!nativeLanguageRef.current && data.analysis.language) {
-          nativeLanguageRef.current = data.analysis.language;
-          setNativeLanguage(data.analysis.language);
-          void persistNativeLanguage(id.userId, data.analysis.language);
-        }
-
-        const savedEntry: FoodScanEntry = {
-          id: `food_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          dishName: data.analysis.dishName,
-          ingredients: data.analysis.ingredients,
-          totalGrams: data.analysis.totalGrams,
-          calories: data.analysis.calories,
-          protein: data.analysis.protein,
-          fat: data.analysis.fat,
-          carbs: data.analysis.carbs,
-          tip: data.analysis.tip,
-          summaryText: data.analysis.summaryText,
-          language: data.analysis.language,
-          imageHash: photo.imageHash,
-          previewUrl: photo.previewUrl,
-          provider: data.provider,
-          createdAt: Date.now(),
-        };
-        const nextEntries = await saveFoodDiaryEntry(id.userId, savedEntry);
-        foodEntriesRef.current = nextEntries;
-        setFoodEntries(nextEntries);
-        setActiveFoodScan({
-          entry: savedEntry,
-          previewUrl: photo.previewUrl,
-          fromCache: false,
-          provider: data.provider,
-        });
-
-        if (data.emotionId) {
-          applyEmotionState(data.emotionId);
-        }
-
-        // Mirror food analysis into local chat history without touching practice_language
-        const now = Date.now();
-        const userLabel = caption
-          ? `[Food photo] ${caption}`
-          : `[Food photo] ${data.analysis.dishName}`;
-        const foodMessages: HistoryMessage[] = [
-          {
-            id: now,
-            role: 'user',
-            content: userLabel,
-            language: data.analysis.language,
-            emotion: 'genuinecuriosity',
-            createdAt: now,
-            imagePreviewUrl: photo.previewUrl,
-          },
-          {
-            id: now + 1,
-            role: 'assistant',
-            content: data.analysis.summaryText,
-            language: data.analysis.language,
-            emotion: data.emotionId || 'warmwelcome',
-            createdAt: now + 1,
-          },
-        ];
-        const merged = mergeChatHistoryLocally(historyRef.current, foodMessages);
-        historyRef.current = merged;
-        setHistory(merged);
-        playIncomingChatSound();
-      } catch {
-        const uiCopy = getFoodUiCopy(
-          resolveFoodUiLanguage(nativeLanguageRef.current || lockedLanguageRef.current)
-        );
-        setFoodScanError(uiCopy.errorTitle);
-      } finally {
-        setScanningFood(false);
-      }
-    },
-    [applyEmotionState]
-  );
-
-  const handleScansCredited = useCallback(
-    (
-      nextScanBalance: FoodScanBalanceState,
-      nextHistory?: HistoryMessage[],
-      nextPayments?: PaymentHistoryItem[]
-    ) => {
-      scanBalanceRef.current = nextScanBalance;
-      setScanBalance(nextScanBalance);
-      setFoodScanError(null);
-      if (Array.isArray(nextHistory) && nextHistory.length > 0) {
-        const merged = mergeChatHistoryLocally(historyRef.current, nextHistory);
-        historyRef.current = merged;
-        setHistory(merged);
-      }
-      if (Array.isArray(nextPayments) && nextPayments.length > 0) {
-        paymentsRef.current = nextPayments;
-        setPayments(nextPayments);
-      }
-      persistLocalSnapshot();
-      void refreshHistoryFromServer();
-    },
-    [persistLocalSnapshot, refreshHistoryFromServer]
-  );
-
-  const handleDeleteFoodEntry = useCallback((entryId: string) => {
-    void removeFoodDiaryEntry(identityRef.current.userId, entryId).then((nextEntries) => {
-      foodEntriesRef.current = nextEntries;
-      setFoodEntries(nextEntries);
-      setActiveFoodScan((prev) => (prev?.entry.id === entryId ? null : prev));
-    });
-  }, []);
-
-  const handleClearFoodLog = useCallback(() => {
-    void clearFoodDiary(identityRef.current.userId).then(() => {
-      foodEntriesRef.current = [];
-      setFoodEntries([]);
-      setActiveFoodScan(null);
-    });
-  }, []);
-
-  const handleListenMessage = useCallback(
-    async (msg: HistoryMessage) => {
-      if (speakingMessageIdRef.current === msg.id) {
-        speechSyncRef.current.cancelSynthesis();
-        stopFallbackAudio();
-        speakingMessageIdRef.current = null;
-        setSpeakingMessageId(null);
-        if (
-          isActiveRef.current &&
-          statusRef.current !== 'muted' &&
-          statusRef.current !== 'paused' &&
-          statusRef.current !== 'microphone_busy'
-        ) {
-          if (voiceModeRef.current === 'manual_fallback') {
-            syncStatus('manual_fallback');
-          } else {
-            syncStatus('listening');
-            speechSyncRef.current.resumeRecognition(
-              lockedLanguageRef.current ||
-                resolveInitialSpeechHintLang({
-                  nativeLanguage: nativeLanguageRef.current,
-                  browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-                  historyCount: historyRef.current.length,
-                })
-            );
-          }
-        } else if (!isActiveRef.current) {
-          syncStatus('idle');
-          applyEmotionState(getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion);
-        }
-        return;
-      }
-
-      setListenErrors((prev) => {
-        if (!prev[msg.id]) return prev;
-        const next = { ...prev };
-        delete next[msg.id];
-        return next;
-      });
-
-      if (secondaryEmotionTimerRef.current !== null) {
-        window.clearTimeout(secondaryEmotionTimerRef.current);
-        secondaryEmotionTimerRef.current = null;
-      }
-
-      speechSyncRef.current.unlockAudioOnTap();
-      stopFallbackAudio();
-
-      const targetLang = resolveMessagePlaybackLanguage(
-        msg.content,
-        msg.language,
-        lockedLanguage
-      );
-      speechSyncRef.current.setLanguage(targetLang);
-
-      const messageEmotion = msg.emotion
-        ? getEmotionSpec(msg.emotion).id
-        : inferEmotionFromText(msg.content, 'assistant').id;
-      setEmotionId(messageEmotion);
-
-      const listenProsody = resolveVoiceProsody({
-        emotionId: messageEmotion,
-        archetypeId: personalityArchetypeRef.current,
-        traits: personalityTraits,
-      });
-      setActiveProsody(listenProsody);
-
-      const listenTimeline = buildEmotionTimeline({
-        replyText: msg.content,
-        primaryEmotionId: messageEmotion,
-        archetypeId: personalityArchetypeRef.current,
-      });
-      setPreloadEmotions(listenTimeline.map((c) => c.emotionId));
-
-      speakingMessageIdRef.current = msg.id;
-      setSpeakingMessageId(msg.id);
-      syncStatus('speaking');
-
-      let lastCueIdx = 0;
-      const applyListenCueProgress = (progress: number) => {
-        if (speakingMessageIdRef.current !== msg.id) return;
-        for (let i = lastCueIdx + 1; i < listenTimeline.length; i++) {
-          if (progress >= listenTimeline[i].atProgress) {
-            lastCueIdx = i;
-            setEmotionId(listenTimeline[i].emotionId);
-            setActiveProsody(listenTimeline[i].prosody);
-          }
-        }
-      };
-
-      if (isActiveRef.current) {
-        speechSyncRef.current.pauseRecognition();
-      }
-
-      try {
-        const result = isSpeechSynthesisSupported()
-          ? await speechSyncRef.current.speakWithSynthesis(msg.content, targetLang, {
-              rate: listenProsody.speakingRate,
-              pitch: listenProsody.pitchShift,
-              maxDurationMs: 25000,
-              startTimeoutMs: 1500,
-              onProgress: (progress) => applyListenCueProgress(progress),
-            })
-          : {
-              completed: false,
-              didStart: false,
-              reason: 'unsupported' as const,
-              errorMessage: 'No device voice installed',
-            };
-
-        if (
-          speakingMessageIdRef.current === msg.id &&
-          !result.completed &&
-          result.reason !== 'cancelled'
-        ) {
-          const playedFallback = await tryPlayServerTtsFallback(
-            msg.content,
-            targetLang,
-            messageEmotion,
-            () => speakingMessageIdRef.current === msg.id
-          );
-          if (!playedFallback && speakingMessageIdRef.current === msg.id) {
-            setListenErrors((prev) => ({
-              ...prev,
-              [msg.id]: result.errorMessage || 'TTS unavailable',
-            }));
-          }
-        }
-      } finally {
-        if (speakingMessageIdRef.current === msg.id) {
-          speakingMessageIdRef.current = null;
-          setSpeakingMessageId(null);
-          if (
-            isActiveRef.current &&
-            statusRef.current !== 'muted' &&
-            statusRef.current !== 'paused' &&
-            statusRef.current !== 'microphone_busy'
-          ) {
-            if (voiceModeRef.current === 'manual_fallback') {
-              syncStatus('manual_fallback');
-            } else {
-              syncStatus('listening');
-              speechSyncRef.current.resumeRecognition(
-                lockedLanguageRef.current ||
-                  resolveInitialSpeechHintLang({
-                    nativeLanguage: nativeLanguageRef.current,
-                    browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-                    historyCount: historyRef.current.length,
-                  })
-              );
-            }
-          } else if (!isActiveRef.current) {
-            syncStatus('idle');
-            const idleId = getPersonalityArchetypeSpec(personalityArchetypeRef.current).idleEmotion;
-            setEmotionId(idleId);
-            setActiveProsody(
-              resolveVoiceProsody({
-                emotionId: idleId,
-                archetypeId: personalityArchetypeRef.current,
-              })
-            );
-          }
-        }
-      }
-    },
-    [
-      applyEmotionState,
-      lockedLanguage,
-      personalityTraits,
-      stopFallbackAudio,
-      syncStatus,
-      tryPlayServerTtsFallback,
-    ]
-  );
-
   const mode: NovaMode = resolveNovaMode(balance);
   const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
@@ -3197,15 +2435,10 @@ export default function App() {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);
         }}
-        onOpenHistoryDrawer={() => {
-          setChatInitialSettingsOpen(true);
-          setHistoryDrawerOpen(true);
-          void refreshHistoryFromServer();
-        }}
       />
 
-      {/* Compact top notification shown when microphone is unavailable/denied/paused with 1-tap Open Chat fallback */}
-      {micPermissionToast && !historyDrawerOpen && !starsModalOpen && (
+      {/* Compact top notification shown when microphone is unavailable/denied/paused */}
+      {micPermissionToast && !starsModalOpen && (
         <div
           role="alert"
           aria-live="assertive"
@@ -3213,40 +2446,26 @@ export default function App() {
           className="fixed top-[max(5.5rem,calc(env(safe-area-inset-top)+4.75rem))] sm:top-5 inset-x-4 z-30 mx-auto max-w-md flex items-center justify-between gap-2.5 px-4 py-2.5 rounded-xl bg-[#0e161d]/92 backdrop-blur-xl border border-amber-400/45 text-amber-50 text-xs sm:text-sm font-medium shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
         >
           <span className="leading-snug flex-1">{micPermissionToast}</span>
-          <div className="shrink-0 flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                dismissMicToast();
-                setChatInitialSettingsOpen(false);
-                setHistoryDrawerOpen(true);
-                void refreshHistoryFromServer();
-              }}
-              data-testid="toast-open-chat-button"
-              className="px-2.5 py-1 rounded-lg bg-[#24ff82]/20 hover:bg-[#24ff82]/30 border border-[#24ff82]/45 text-[#24ff82] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Open Chat
-            </button>
-            <button
-              type="button"
-              onClick={dismissMicToast}
-              aria-label="Dismiss microphone notice"
-              data-testid="dismiss-mic-toast-button"
-              className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={dismissMicToast}
+            aria-label="Dismiss microphone notice"
+            data-testid="dismiss-mic-toast-button"
+            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
-      {/* Voice Mode: Bottom center large glowing microphone button (only while minutes remain) */}
+      {/* Voice Mode: Cinema-grade subtitles + centered microphone button */}
       {!timeExhausted && (
         <MicController
           status={status}
           voiceInitPhase={voiceInitPhase}
           audioLevel={audioLevel}
           subtitleText={subtitleText}
+          userSubtitleText={userSubtitleText}
           showSubtitles={subtitlesEnabled}
           needsTapToHear={subtitleNeedsTapToHear}
           canReplaySubtitle={canReplaySubtitle}
@@ -3257,71 +2476,15 @@ export default function App() {
           onFallbackRecordToggle={() => void handleFallbackRecordToggle()}
           onRetryVoice={handleRetryVoice}
           onEnterFallback={handleEnterFallback}
-          onOpenChat={() => {
-            dismissMicToast();
-            setChatInitialSettingsOpen(false);
-            setHistoryDrawerOpen(true);
-            void refreshHistoryFromServer();
-          }}
           disabled={!balanceLoaded}
           onToggleMic={handleToggleMic}
           onToggleMute={handleToggleMute}
         />
       )}
 
-      {/* Bottom-Left Corner: High-visibility localized Food Calorie Scanner button */}
-      {!historyDrawerOpen && !starsModalOpen && !scanStarsModalOpen && !foodScannerOpen && (() => {
-        const foodCopy = getFoodUiCopy(
-          resolveFoodUiLanguage(nativeLanguage || lockedLanguage)
-        );
-        return (
-          <button
-            type="button"
-            onClick={handleOpenFoodScanner}
-            aria-label={foodCopy.mainButton}
-            data-testid="food-scanner-button"
-            className={`fixed left-4 sm:left-6 z-20 ${
-              timeExhausted
-                ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
-                : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
-            } min-h-[46px] px-3.5 sm:px-4 py-2.5 rounded-full bg-gradient-to-r from-[#ff7a45] via-[#ff9f2e] to-[#f5b700] hover:brightness-105 active:scale-[0.97] text-[#160b03] border border-amber-200/70 text-xs sm:text-sm font-bold flex items-center gap-2 shadow-[0_8px_26px_rgba(255,145,45,0.42)] transition-all cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300`}
-          >
-            <UtensilsCrossed className="w-4 h-4 shrink-0 stroke-[2.3]" aria-hidden="true" />
-            <span>{foodCopy.mainButton}</span>
-          </button>
-        );
-      })()}
-
-      {/* Bottom-Right Corner: Neat English Chat Button opening Telegram-style Chat (NO AI avatar on button) */}
-      {!historyDrawerOpen && !starsModalOpen && !scanStarsModalOpen && !foodScannerOpen && (
-        <button
-          type="button"
-          onClick={() => {
-            setChatInitialSettingsOpen(false);
-            setHistoryDrawerOpen(true);
-            void refreshHistoryFromServer();
-          }}
-          aria-label="Open Chat"
-          data-testid="bottom-right-chat-button"
-          className={`fixed right-4 sm:right-6 z-20 ${
-            timeExhausted
-              ? 'bottom-[max(9rem,calc(env(safe-area-inset-bottom)+8rem))]'
-              : 'bottom-[max(1.75rem,env(safe-area-inset-bottom))]'
-          } min-h-[46px] px-4 py-2.5 rounded-full bg-[#17212b]/90 hover:bg-[#22303f] active:scale-[0.97] backdrop-blur-xl border border-[#64b5f6]/45 text-white text-sm font-semibold flex items-center gap-2 shadow-[0_8px_28px_rgba(0,0,0,0.6)] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#64b5f6]`}
-        >
-          <MessageCircle className="w-4 h-4 text-[#64b5f6] shrink-0" aria-hidden="true" />
-          <span>Chat</span>
-          {history.length > 0 && (
-            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#2b5278] text-[#bfe3ff] text-[11px] font-bold inline-flex items-center justify-center tabular-nums">
-              {history.length}
-            </span>
-          )}
-        </button>
-      )}
-
-      {/* TEXT_ONLY Post-15m Voice Lock Bar: locked Mic trigger + Stars packages */}
+      {/* Post-15m Voice Lock Bar: locked Mic trigger + Stars minute packages */}
       <TextFallbackDock
-        visible={timeExhausted && !starsModalOpen && !scanStarsModalOpen && !historyDrawerOpen && !foodScannerOpen}
+        visible={timeExhausted && !starsModalOpen}
         nextFreeResetAt={balance.nextFreeResetAt}
         dailyFreeMinutes={balance.dailyFreeMinutes}
         packages={starPackages}
@@ -3351,73 +2514,6 @@ export default function App() {
           setAutoCheckoutPackageId(null);
         }}
         onPaymentConfirmed={handlePaymentConfirmed}
-      />
-
-      {/* Real Telegram Stars checkout modal for Permanent Food Scans */}
-      <ScanStarsModal
-        open={scanStarsModalOpen}
-        userId={identityRef.current.userId}
-        tgInitData={identityRef.current.tgInitData}
-        sessionToken={identityRef.current.sessionToken}
-        packages={starScanPackages}
-        telegramBotUsername={telegramBotUsername}
-        scanBalance={scanBalance}
-        uiLanguage={resolveFoodUiLanguage(nativeLanguage || lockedLanguage)}
-        onClose={() => setScanStarsModalOpen(false)}
-        onScansCredited={handleScansCredited}
-      />
-
-      {/* Real Camera + Gallery AI Food Calorie Scanner & Device-Only IndexedDB History Sheet */}
-      <FoodScannerSheet
-        open={foodScannerOpen}
-        uiLanguage={resolveFoodUiLanguage(nativeLanguage || lockedLanguage)}
-        scanBalance={scanBalance}
-        foodEntries={foodEntries}
-        activeScan={activeFoodScan}
-        scanning={scanningFood}
-        scanError={foodScanError}
-        onClose={() => setFoodScannerOpen(false)}
-        onOpenBuyScans={() => setScanStarsModalOpen(true)}
-        onScanPhoto={handleScanFoodPhoto}
-        onDeleteEntry={handleDeleteFoodEntry}
-        onClearHistory={handleClearFoodLog}
-      />
-
-      {/* Slide-over Telegram-Style Chat, Personality & Settings Drawer */}
-      <HistoryDrawer
-        open={historyDrawerOpen}
-        initialSettingsOpen={chatInitialSettingsOpen}
-        history={history}
-        memories={memories}
-        balance={balance}
-        payments={payments}
-        minuteLedger={minuteLedger}
-        memoryEnabled={memoryEnabled}
-        subtitlesEnabled={subtitlesEnabled}
-        chatSoundsEnabled={chatSoundsEnabled}
-        chatNotice={chatNotice}
-        lockedLanguage={lockedLanguage}
-        personalityArchetype={personalityArchetype}
-        personalityTraits={personalityTraits}
-        micLocked={timeExhausted}
-        sendingText={sendingText}
-        speakingMessageId={speakingMessageId}
-        listenErrors={listenErrors}
-        onClose={() => setHistoryDrawerOpen(false)}
-        onToggleMemory={(val) => void handleToggleMemory(val)}
-        onToggleSubtitles={(val) => void handleToggleSubtitles(val)}
-        onToggleChatSounds={handleToggleChatSounds}
-        onClearChatNotice={handleClearChatNotice}
-        onChangePracticeLanguage={(lang) => void handleChangePracticeLanguage(lang)}
-        onSelectArchetype={(id) => void handleSelectArchetype(id)}
-        onResetPersonality={() => void handleResetPersonality()}
-        onDeleteHistory={handleDeleteHistory}
-        onSendTextMessage={handleSendTextMessage}
-        onListenMessage={(msg) => void handleListenMessage(msg)}
-        onOpenFoodScanner={() => {
-          setHistoryDrawerOpen(false);
-          handleOpenFoodScanner();
-        }}
       />
 
       {/* Global tactile ripple animation on tap */}

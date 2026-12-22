@@ -246,7 +246,7 @@ test('POST /api/chat runs 4 Groq models sequentially on 429/503 without charging
   }
 });
 
-test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27b-it payload omission', async () => {
+test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary Gemini model failover', async () => {
   const baseKv = createMemoryKv();
   let putCount = 0;
   const spiedKv: EdgeKvNamespace = {
@@ -266,13 +266,13 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
   putCount = 0;
 
   const originalFetch = globalThis.fetch;
-  let gemmaPayload: Record<string, unknown> | null = null;
+  let tertiaryPayload: Record<string, unknown> | null = null;
   let callNum = 0;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
     callNum += 1;
-    if (urlStr.includes('gemma-3-27b-it')) {
-      gemmaPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    if (urlStr.includes('gemini-flash-lite-latest')) {
+      tertiaryPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
       return new Response(
         JSON.stringify({
           candidates: [
@@ -327,13 +327,12 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and gemma-3-27
     assert.equal(putCount, 0);
     assert.equal(callNum, 3);
     assert.ok(json.history.some((m) => m.content === 'Hey! Good to hear from you.'));
-    const capturedPayload = gemmaPayload as Record<string, unknown> | null;
+    const capturedPayload = tertiaryPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
-      assert.fail('Expected gemma-3-27b-it payload to be captured');
+      assert.fail('Expected gemini-flash-lite-latest payload to be captured');
     }
-    assert.equal(capturedPayload.systemInstruction, undefined);
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
-    assert.equal(genCfg.responseMimeType, undefined);
+    assert.equal(genCfg.responseMimeType, 'application/json');
     assert.equal(genCfg.thinkingConfig, undefined);
     assert.equal(genCfg.maxOutputTokens, 160);
   } finally {

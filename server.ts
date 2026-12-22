@@ -4,12 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { HISTORY_CONTEXT_LIMIT, hasAnyAiProviderConfigured, isRetryableAiFailure } from './src/shared/aiFailover';
-import {
-  analyzeFoodPhotoWithCascade,
-  parseMultipartFormDataBuffer,
-} from './src/shared/foodVision';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
-import { STAR_SCAN_PACKAGES } from './src/shared/foodScanBilling';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
 import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './src/shared/inputFilter';
@@ -28,11 +23,11 @@ import {
   appendMessage,
   applyUsageTick,
   clearUserHistoryAndMemory,
-  consumeFoodScanAtomic,
+  clearUserMemoriesOnly,
+  deleteUserMemoryFact,
   getActiveSessionStartTimestamp,
   getAllPaymentOrdersForUser,
   getMinuteLedger,
-  getOrRefreshFoodScanBalance,
   getOrRefreshUserBalance,
   getOrRefreshUserBalanceWithMeta,
   getPaidOrdersForUser,
@@ -44,6 +39,7 @@ import {
   startVoiceSessionDb,
   stopVoiceSessionDb,
   syncOfflineHistoryMessages,
+  updateUserMemoryFact,
   updateUserSettings,
   userExistsInDb,
 } from './server/db';
@@ -70,7 +66,6 @@ import {
 } from './src/shared/personality';
 import {
   createTelegramStarsInvoice,
-  createTelegramStarsScanInvoice,
   getTelegramBotConfig,
   processTelegramWebhookUpdate,
   verifyOrderViaTelegramApi,
@@ -256,9 +251,7 @@ function buildNodeUnifiedUserState(
     payments,
     minuteLedger,
     balanceHistory: minuteLedger,
-    scanBalance: getOrRefreshFoodScanBalance(userId, Date.now(), { startTrial: false }),
     starPackages: STAR_PACKAGES,
-    starScanPackages: Object.values(STAR_SCAN_PACKAGES),
     telegramBotConfigured,
     telegramBotUsername,
     updatedAt: Date.now(),
@@ -690,8 +683,15 @@ async function startServer() {
       const tz = Number(tzOffsetMinutes) || 0;
       let balance = getOrRefreshUserBalance(userId, tz);
 
+      const isChatVoiceNote = Boolean(body.isChatVoiceNote);
+      const isRegenerate = Boolean(body.isRegenerate);
+      const isDeferred = Boolean(deferPersistence);
       const isTextOnlyTurn = (typeof rawTextInput === 'string' || hasImage) && !audioBase64;
-      const isVoiceTurn = !isTextOnlyTurn;
+      const isLiveVoiceTurn = Boolean(body.isVoiceSession) && !isChatVoiceNote;
+      const isVoiceTurn =
+        isLiveVoiceTurn ||
+        (Boolean(audioBase64) && !isChatVoiceNote && body.isVoiceSession !== false);
+      const isChatMeteredRequest = !hasImage && !isVoiceTurn && !isDeferred;
 
       if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
         res.status(402).json({
@@ -756,7 +756,6 @@ async function startServer() {
       const trimmedClientHistory = Array.isArray(clientHistory)
         ? clientHistory.slice(-HISTORY_CONTEXT_LIMIT)
         : undefined;
-      const isDeferred = Boolean(deferPersistence);
 
       const isFirstTurnAutoDetect =
         body.isFirstTurn === true && body.lockedLanguage === null;
@@ -792,7 +791,7 @@ async function startServer() {
         lastTopic: typeof lastTopic === 'string' ? lastTopic : null,
         deferPersistence: isDeferred,
         isFirstTurn: body.isFirstTurn === true,
-        isVoiceSession: body.isVoiceSession === true || isVoiceTurn,
+        isVoiceSession: isVoiceTurn,
       });
 
       if (
@@ -807,6 +806,8 @@ async function startServer() {
           balance = applyUsageTick(userId, safeElapsed, tz);
         }
       }
+
+      const deductedSource: 'free' | 'paid' | null = null;
 
       const now = Date.now();
       const history = isDeferred
@@ -869,6 +870,7 @@ async function startServer() {
         provider: result.provider || 'gemini',
         mode: resolveNovaMode(balance),
         balance,
+        deductedSource,
         freeSeconds: balance.freeSeconds,
         paidSeconds: balance.paidSeconds,
         lastFreeResetAt: balance.lastFreeResetAt,
@@ -912,181 +914,85 @@ async function startServer() {
   app.post('/api/chat', handleChatRequest);
   app.post('/api/chat/turn', handleChatRequest);
 
-  app.get('/api/food-scans/status', (req, res) => {
+  app.get('/api/memories', (req, res) => {
     const userId = authenticateExistingRequest(req);
     if (!userId) {
       res.status(401).json({ ok: false, error: 'Unauthorized session' });
       return;
     }
-    const startTrialParam = String(req.query?.startTrial ?? '').toLowerCase();
-    const startTrial = startTrialParam === '1' || startTrialParam === 'true';
-    const scanBalance = getOrRefreshFoodScanBalance(userId, Date.now(), { startTrial });
     res.json({
       ok: true,
-      scanBalance,
-      starScanPackages: Object.values(STAR_SCAN_PACKAGES),
+      memories: getUserMemories(userId, 100),
     });
   });
 
-  app.post(
-    '/api/analyze-food',
-    express.raw({ type: 'multipart/form-data', limit: '8mb' }),
-    async (req, res) => {
-      let currentUserId: string | null = null;
-      try {
-        const contentType = String(req.headers['content-type'] || '').toLowerCase();
-        let payloadBody: Record<string, unknown> = {};
-        let rawImageBase64 = '';
-        let imageMimeType = 'image/jpeg';
-
-        if (contentType.includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
-          const parsedMultipart = parseMultipartFormDataBuffer(req.body, String(req.headers['content-type'] || ''));
-          payloadBody = { ...parsedMultipart.fields };
-          if (parsedMultipart.file) {
-            rawImageBase64 = parsedMultipart.file.buffer.toString('base64');
-            imageMimeType = parsedMultipart.file.mimeType || 'image/jpeg';
-          } else if (typeof payloadBody.imageBase64 === 'string') {
-            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-          }
-          // Attach parsed multipart fields to req.body so authenticateExistingRequest can inspect tgInitData/sessionToken/userId
-          req.body = payloadBody;
-        } else {
-          payloadBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-          if (typeof payloadBody.imageBase64 === 'string') {
-            rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-          }
-          imageMimeType =
-            (typeof payloadBody.imageMimeType === 'string' && payloadBody.imageMimeType.trim()) ||
-            (typeof payloadBody.mimeType === 'string' && payloadBody.mimeType.trim()) ||
-            'image/jpeg';
-        }
-
-        const userId = authenticateExistingRequest(req);
-        if (!userId) {
-          res.status(401).json({ ok: false, error: 'Unauthorized session' });
-          return;
-        }
-        currentUserId = userId;
-
-        const nowMs = Date.now();
-        const preScanBalance = getOrRefreshFoodScanBalance(userId, nowMs, { startTrial: true });
-
-        if (!rawImageBase64) {
-          res.status(400).json({
-            ok: false,
-            error: 'Food image is required.',
-            scanBalance: preScanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          });
-          return;
-        }
-        if (rawImageBase64.length > 6_000_000) {
-          res.status(400).json({
-            ok: false,
-            error: 'Photo is too large. Please pick a smaller image.',
-            scanBalance: preScanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          });
-          return;
-        }
-
-        if (preScanBalance.totalRemaining <= 0) {
-          res.status(402).json({
-            ok: false,
-            code: 'NO_SCANS_LEFT',
-            error: 'Free and purchased food scans are exhausted.',
-            scanBalance: preScanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          });
-          return;
-        }
-
-        if (!hasAnyAiProviderConfigured(process.env)) {
-          res.status(200).json({
-            ok: false,
-            error: 'AI API keys are not configured on the server.',
-            scanBalance: preScanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          });
-          return;
-        }
-
-        const settings = getUserSettings(userId);
-        const requestedNative =
-          (typeof payloadBody.nativeLanguage === 'string' && payloadBody.nativeLanguage.trim()) ||
-          (typeof payloadBody.native_language === 'string' && payloadBody.native_language.trim()) ||
-          settings.nativeLanguage ||
-          null;
-        const requestedLocked =
-          (typeof payloadBody.lockedLanguage === 'string' && payloadBody.lockedLanguage.trim()) ||
-          (typeof payloadBody.practiceLanguage === 'string' && payloadBody.practiceLanguage.trim()) ||
-          settings.lockedLanguage ||
-          null;
-        const caption =
-          (typeof payloadBody.caption === 'string' && payloadBody.caption.trim()) ||
-          (typeof payloadBody.textInput === 'string' && payloadBody.textInput.trim()) ||
-          undefined;
-
-        const visionResult = await analyzeFoodPhotoWithCascade({
-          imageBase64: rawImageBase64,
-          imageMimeType,
-          caption,
-          nativeLanguage: requestedNative,
-          lockedLanguage: requestedLocked,
-          env: process.env,
-        });
-
-        const consumed = consumeFoodScanAtomic(userId, Date.now());
-        if (!consumed.ok) {
-          res.status(402).json({
-            ok: false,
-            code: 'NO_SCANS_LEFT',
-            error: 'Free and purchased food scans are exhausted.',
-            scanBalance: consumed.scanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          });
-          return;
-        }
-
-        const emotionId = inferEmotionFromText(
-          visionResult.analysis.summaryText,
-          'assistant'
-        ).id;
-
-        res.status(200).json({
-          ok: true,
-          provider: visionResult.provider,
-          model: visionResult.model,
-          usedKey: visionResult.usedKey,
-          analysis: visionResult.analysis,
-          reply: visionResult.analysis.summaryText,
-          replyLanguage: visionResult.analysis.language,
-          emotionId,
-          scanBalance: consumed.scanBalance,
-          scanDeducted: true,
-          deductedSource: consumed.source,
-          minutesDeducted: false,
-        });
-      } catch (err) {
-        console.warn('Food analysis fallback:', formatFriendlyAiError(err));
-        const fallbackScanBal = currentUserId
-          ? getOrRefreshFoodScanBalance(currentUserId, Date.now(), { startTrial: false })
-          : undefined;
-        res.status(200).json({
-          ok: false,
-          error: formatFriendlyAiError(err),
-          ...(fallbackScanBal ? { scanBalance: fallbackScanBal } : {}),
-          scanDeducted: false,
-          minutesDeducted: false,
-        });
-      }
+  app.post('/api/memories', (req, res) => {
+    const userId = authenticateExistingRequest(req);
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized session' });
+      return;
     }
-  );
+    const fact = typeof req.body?.fact === 'string' ? req.body.fact.trim() : '';
+    if (!fact || fact.length > 320) {
+      res.status(400).json({ ok: false, error: 'Memory fact must be 1-320 characters.' });
+      return;
+    }
+    addUserMemoryFact(userId, fact);
+    res.json({
+      ok: true,
+      memories: getUserMemories(userId, 100),
+    });
+  });
+
+  app.patch('/api/memories/:id', (req, res) => {
+    const userId = authenticateExistingRequest(req);
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized session' });
+      return;
+    }
+    const memId = Number(req.params.id);
+    const fact = typeof req.body?.fact === 'string' ? req.body.fact.trim() : '';
+    if (!Number.isFinite(memId) || memId <= 0 || !fact || fact.length > 320) {
+      res.status(400).json({ ok: false, error: 'Valid memory id and fact (1-320 chars) required.' });
+      return;
+    }
+    updateUserMemoryFact(userId, memId, fact);
+    res.json({
+      ok: true,
+      memories: getUserMemories(userId, 100),
+    });
+  });
+
+  app.delete('/api/memories/:id', (req, res) => {
+    const userId = authenticateExistingRequest(req);
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized session' });
+      return;
+    }
+    const memId = Number(req.params.id);
+    if (!Number.isFinite(memId) || memId <= 0) {
+      res.status(400).json({ ok: false, error: 'Valid memory id required.' });
+      return;
+    }
+    deleteUserMemoryFact(userId, memId);
+    res.json({
+      ok: true,
+      memories: getUserMemories(userId, 100),
+    });
+  });
+
+  app.delete('/api/memories', (req, res) => {
+    const userId = authenticateExistingRequest(req);
+    if (!userId) {
+      res.status(401).json({ ok: false, error: 'Unauthorized session' });
+      return;
+    }
+    clearUserMemoriesOnly(userId);
+    res.json({
+      ok: true,
+      memories: [],
+    });
+  });
 
   app.get('/api/history', (req, res) => {
     const userId = authenticateExistingRequest(req);
@@ -1228,66 +1134,14 @@ async function startServer() {
       getTelegramBotConfig();
     res.json({
       packages: STAR_PACKAGES,
-      scanPackages: Object.values(STAR_SCAN_PACKAGES),
       telegramBotConfigured,
       telegramBotUsername,
     });
   });
 
-  const handleCreateScanInvoice = async (req: express.Request, res: express.Response) => {
-    try {
-      const userId = authenticateExistingRequest(req);
-      if (!userId) {
-        res.status(401).json({ ok: false, error: 'Unauthorized session' });
-        return;
-      }
-      const { packageId, scans } = req.body ?? {};
-      const resolvedPkgId =
-        typeof packageId === 'string' && packageId.trim()
-          ? packageId.trim()
-          : scans !== undefined
-            ? undefined
-            : 'scan_50';
-      const result = await createTelegramStarsScanInvoice({
-        userId,
-        packageId: resolvedPkgId,
-        scans: scans !== undefined ? Number(scans) : undefined,
-      });
-
-      if (result.invalidPackage) {
-        res.status(400).json(result);
-        return;
-      }
-      if (!result.configured) {
-        res.status(503).json(result);
-        return;
-      }
-      if (!result.ok) {
-        res.status(502).json(result);
-        return;
-      }
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Failed to create food scan Stars invoice',
-      });
-    }
-  };
-
-  app.post('/api/stars/create-scan-invoice', handleCreateScanInvoice);
-
   const handleCreateInvoice = async (req: express.Request, res: express.Response) => {
     try {
-      const { packageId, minutes, itemType, scans } = req.body ?? {};
-      if (
-        itemType === 'food_scans' ||
-        scans !== undefined ||
-        (typeof packageId === 'string' && packageId.trim().toLowerCase().startsWith('scan'))
-      ) {
-        await handleCreateScanInvoice(req, res);
-        return;
-      }
+      const { packageId, minutes } = req.body ?? {};
       const userId = authenticateExistingRequest(req);
       if (!userId) {
         res.status(401).json({ ok: false, error: 'Unauthorized session' });
@@ -1346,7 +1200,6 @@ async function startServer() {
     }
     const tz = Number(req.query.tzOffsetMinutes || 0) || 0;
     const balance = getOrRefreshUserBalance(order.userId, tz);
-    const scanBalance = getOrRefreshFoodScanBalance(order.userId, Date.now(), { startTrial: false });
     const history = getRecentMessages(order.userId, 1500);
     const operations = getPaidOrdersForUser(order.userId, 300);
     const payments = getAllPaymentOrdersForUser(order.userId, 300);
@@ -1354,7 +1207,6 @@ async function startServer() {
     res.json({
       order,
       balance,
-      scanBalance,
       freeSeconds: balance.freeSeconds,
       paidSeconds: balance.paidSeconds,
       lastFreeResetAt: balance.lastFreeResetAt,
@@ -1395,11 +1247,6 @@ async function startServer() {
       const balance = result.order
         ? getOrRefreshUserBalance(result.order.userId, Number(tzOffsetMinutes) || 0)
         : null;
-      const scanBalance =
-        result.scanBalance ??
-        (result.order
-          ? getOrRefreshFoodScanBalance(result.order.userId, Date.now(), { startTrial: false })
-          : undefined);
       const history = result.order ? getRecentMessages(result.order.userId, 1500) : undefined;
       const operations = result.order ? getPaidOrdersForUser(result.order.userId, 300) : undefined;
       const payments = result.order ? getAllPaymentOrdersForUser(result.order.userId, 300) : undefined;
@@ -1407,7 +1254,6 @@ async function startServer() {
       res.json({
         ...result,
         balance,
-        ...(scanBalance ? { scanBalance } : {}),
         ...(balance
           ? {
               freeSeconds: balance.freeSeconds,

@@ -349,7 +349,8 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(stateAfterJson.payments[0].minutes, 50);
     assert.equal(stateAfterJson.minuteLedger[0].type, 'stars_purchase');
     assert.equal(stateAfterJson.minuteLedger[0].deltaSeconds, 3000);
-    assert.ok(stateAfterJson.history.some((m) => m.content.includes('+50 minutes credited')));
+    // Regular chat transcripts live strictly on phone IndexedDB, never in NOVA_KV
+    assert.equal(stateAfterJson.history.length, 0);
 
     // 6b. Verify 24h expiration restores 900 free seconds while keeping paid 3000s intact
     const storedRaw = kv.map.get(`user:${tgUserId}`)!;
@@ -678,8 +679,10 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
   assert.equal(recovered.balance.freeSecondsRemaining, 900);
   assert.equal(recovered.balance.paidSecondsRemaining, 3000);
   assert.equal(recovered.remainingSeconds, 3900);
-  // 280 chat messages + 1 Stars purchase confirmation message = 281
-  assert.equal(recovered.history.length, 281);
+  // Regular chat history lives on the user's phone (IndexedDB), NOT in Cloudflare KV
+  assert.equal(recovered.history.length, 0);
+  const storedRawAfterClear = JSON.parse(kvStore.get(`user:${tgUserId}`)!) as { history: unknown[] };
+  assert.equal(storedRawAfterClear.history.length, 0);
   assert.equal(recovered.payments.length, 1);
   assert.equal(recovered.payments[0].orderId, 'n_cloudtest01');
   assert.equal(recovered.payments[0].status, 'paid');
@@ -1102,7 +1105,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
       const key = decodeURIComponent(match[2]);
       seenKeyModelPairs.push(`${key}::${model}`);
 
-      if (model === 'gemini-2.5-flash-lite') {
+      if (model === 'gemini-3.1-flash-lite') {
         return new Response(
           JSON.stringify({
             error: { code: 503, message: 'This model is currently experiencing high demand', status: 'UNAVAILABLE' },
@@ -1111,7 +1114,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
         );
       }
 
-      if (model === 'gemini-2.5-flash') {
+      if (model === 'gemini-3.5-flash-lite') {
         return new Response(
           JSON.stringify({
             candidates: [
@@ -1164,8 +1167,8 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
     };
     assert.equal(json.reply, 'Привет! Всё отлично, я рядом.');
     assert.equal(json.usedKey, 'key1');
-    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-2.5-flash-lite');
-    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-2.5-flash');
+    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-3.1-flash-lite');
+    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.5-flash-lite');
     assert.equal(json.freeSeconds, 895);
     assert.equal(json.history.length, 2);
   } finally {
@@ -1243,6 +1246,14 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
   }) as typeof fetch;
 
   try {
+    const clientHistory = Array.from({ length: 12 }, (_, idx) => ({
+      id: 1000 + idx,
+      role: idx % 2 === 0 ? 'user' : 'assistant',
+      content: `HIST_${String(idx + 1).padStart(2, '0')}`,
+      language: 'en-US',
+      emotion: 'happy',
+      createdAt: Date.now() - (12 - idx) * 1000,
+    }));
     const res = await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/chat', {
         method: 'POST',
@@ -1251,6 +1262,7 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
           telegram_user_id: String(tgUserId),
           tgInitData: initData,
           textInput: 'How are you?',
+          clientHistory,
           generateVoice: false,
         }),
       }),
@@ -1276,8 +1288,10 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
     assert.ok(geminiPayloadSerialized.includes('HIST_07'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
-    // Full conversation history (12 seeded + 2 new = 14) remains stored in NOVA_KV
-    assert.equal(json.history.length, 14);
+    // Current turn messages returned in response while KV holds zero raw chat history
+    assert.equal(json.history.length, 2);
+    const kvRaw = JSON.parse((await kv.get(`user:${tgUserId}`)) || '{}') as { history?: unknown[] };
+    assert.equal(kvRaw.history?.length ?? 0, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1548,9 +1562,9 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 5 G
     assert.equal(json.reply, 'Привет! Я здесь, давай поболтаем!');
     assert.equal(maxConcurrentCalls, 1);
     assert.deepEqual(seenEvents, [
-      'key1:gemini:gemini-2.5-flash-lite',
-      'key1:gemini:gemini-2.5-flash',
-      'key1:gemini:gemma-3-27b-it',
+      'key1:gemini:gemini-3.1-flash-lite',
+      'key1:gemini:gemini-3.5-flash-lite',
+      'key1:gemini:gemini-flash-lite-latest',
       'key2:groq:llama-3.1-8b-instant',
     ]);
   } finally {
@@ -1961,147 +1975,6 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
     assert.equal(nextCallJson.balance.freeSecondsRemaining, 510);
     assert.equal(nextCallJson.balance.totalSecondsRemaining, 510);
     assert.ok((nextCallJson.activeSessionStartTimestamp ?? 0) > Date.now() - 5000);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('Telegram Stars food_scans payloads (fscan_50, fscan_100, signed <= 128B) and Edge pre_checkout + successful_payment crediting', async () => {
-  const {
-    buildScanPackInvoicePayload,
-    buildSignedScanInvoicePayload,
-  } = await import('./telegramStars');
-
-  const botToken = '991122:SCAN_STARS_BOT';
-  const tgUserId = 31415926;
-
-  // Compact fscan_ payloads
-  const fscan50 = buildScanPackInvoicePayload(50, String(tgUserId), 1700000002000);
-  assert.equal(fscan50, `fscan_50_${tgUserId}_1700000002000`);
-  const parsed50 = parseInvoicePayload(fscan50);
-  assert.equal(parsed50.itemType, 'food_scans');
-  assert.equal(parsed50.scans, 50);
-  assert.equal(parsed50.minutes, null);
-  assert.equal(parsed50.telegram_user_id, String(tgUserId));
-
-  // Signed JSON payload <= 128 bytes
-  const signed100 = await buildSignedScanInvoicePayload({
-    orderId: 'fs_abc12345',
-    userId: `tg_${tgUserId}`,
-    scans: 100,
-    secret: botToken,
-  });
-  assert.ok(Buffer.byteLength(signed100, 'utf8') <= 128);
-  const parsedSigned = parseInvoicePayload(signed100);
-  assert.equal(parsedSigned.itemType, 'food_scans');
-  assert.equal(parsedSigned.scans, 100);
-  assert.equal(parsedSigned.orderId, 'fs_abc12345');
-  assert.equal(parsedSigned.telegram_user_id, String(tgUserId));
-  assert.equal(await verifyInvoicePayloadSignature(parsedSigned, botToken), true);
-  assert.equal(
-    await verifyInvoicePayloadSignature({ ...parsedSigned, scans: 50 }, botToken),
-    false
-  );
-
-  // Webhook pre_checkout_query & successful_payment without touching voice minutes
-  const kv = createMockKv();
-  const initData = signTestTelegramInitData(botToken, tgUserId);
-  const env = { NOVA_KV: kv, TELEGRAM_BOT_TOKEN: botToken };
-  const originalFetch = globalThis.fetch;
-  let createdInvoiceBody: Record<string, unknown> = {};
-  let preCheckoutApproved = false;
-
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-    if (urlStr.endsWith('/createInvoiceLink')) {
-      createdInvoiceBody = body;
-      return new Response(
-        JSON.stringify({ ok: true, result: 'https://t.me/$fscan_100_invoice' }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (urlStr.endsWith('/answerPreCheckoutQuery')) {
-      preCheckoutApproved = body.ok === true;
-      return new Response(JSON.stringify({ ok: true, result: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
-  }) as typeof fetch;
-
-  try {
-    const invRes = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/stars/create-scan-invoice', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          telegram_user_id: String(tgUserId),
-          tgInitData: initData,
-          packageId: 'scan_100',
-        }),
-      }),
-      env
-    );
-    assert.equal(invRes?.status, 200);
-    const invJson = (await invRes!.json()) as {
-      ok: boolean;
-      invoiceUrl: string;
-      order: { orderId: string; invoicePayload: string; scans: number; starsAmount: number };
-    };
-    assert.equal(invJson.ok, true);
-    assert.equal(invJson.order.scans, 100);
-    assert.equal(invJson.order.starsAmount, 100);
-    assert.equal(createdInvoiceBody.currency, 'XTR');
-    assert.equal(createdInvoiceBody.provider_token, '');
-
-    const preRes = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/telegram-webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pre_checkout_query: {
-            id: 'pcq_fscan_100',
-            from: { id: tgUserId },
-            currency: 'XTR',
-            total_amount: 100,
-            invoice_payload: invJson.order.invoicePayload,
-          },
-        }),
-      }),
-      env
-    );
-    assert.equal(preRes?.status, 200);
-    assert.equal(preCheckoutApproved, true);
-
-    const payRes = await handleEdgeApiRequest(
-      new Request('https://nova.example.workers.dev/api/telegram-webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: {
-            from: { id: tgUserId },
-            successful_payment: {
-              currency: 'XTR',
-              total_amount: 100,
-              invoice_payload: invJson.order.invoicePayload,
-              telegram_payment_charge_id: 'chg_fscan_100_01',
-            },
-          },
-        }),
-      }),
-      env
-    );
-    assert.equal(payRes?.status, 200);
-    const payJson = (await payRes!.json()) as {
-      action: string;
-      paidSeconds: number;
-      scanBalance: { purchasedScans: number; freeRemaining: number };
-    };
-    assert.equal(payJson.action, 'food_scans_credited');
-    assert.equal(payJson.scanBalance.purchasedScans, 100);
-    assert.equal(payJson.paidSeconds, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

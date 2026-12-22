@@ -13,16 +13,6 @@ import {
   resolveNovaMode,
 } from './billing';
 import {
-  FOOD_DAILY_FREE_LIMIT,
-  type FoodScanBalanceState,
-  type FoodScanDeductSource,
-  STAR_SCAN_PACKAGES,
-  type StarScanPackageSpec,
-  deductFoodScan,
-  initOrRefreshFoodScanState,
-  resolveScanPackageFromInput,
-} from './foodScanBilling';
-import {
   getEmotionSpec,
   inferEmotionFromText,
 } from './emotions';
@@ -57,9 +47,7 @@ import {
 } from './personality';
 import {
   buildPackInvoicePayload,
-  buildScanPackInvoicePayload,
   extractNumericTelegramUserId,
-  formatFoodScansPurchaseHistoryText,
   formatStarsPurchaseHistoryText,
   parseInvoicePayload,
   resolveTelegramBotToken,
@@ -97,10 +85,6 @@ import {
   callOpenAICompat,
 } from './aiCascade';
 import {
-  analyzeFoodPhotoWithCascade,
-  uint8ArrayToBase64,
-} from './foodVision';
-import {
   callGroqChatFallback,
   transcribeWithGroqWhisper,
   type EdgeChatTurnOutput,
@@ -131,25 +115,27 @@ import {
   type D1UserRow,
   type EdgeD1Database,
   applyD1DailyRolloverIfNeeded,
-  creditD1FoodScans,
-  deductD1FoodScanAtomic,
+  clearD1UserMemories,
   deductD1UsageSeconds,
+  deleteD1UserMemory,
   extractConciseLastTopic,
   getD1PaymentOrder,
   getD1PaymentOrderByPayload,
   getD1UserByChatId,
+  getD1UserMemories,
   hasD1Charge,
   insertD1Charge,
   listD1Users,
   markD1UserBlocked,
   markD1UserReminded,
-  refreshD1FoodScanBalance,
   resolveD1DailyFreeAllowance,
   resolveUtcYyyyMmDd,
   updateD1UserAfterRollover,
+  updateD1UserMemory,
   updateD1UserNativeLanguageIfNeeded,
   upsertD1PaymentOrder,
   upsertD1User,
+  upsertD1UserMemory,
 } from './d1Store';
 
 export interface EdgeKvNamespace {
@@ -391,12 +377,6 @@ interface EdgeUserRecord {
   payments: PaymentHistoryItem[];
   minuteLedger: MinuteLedgerItem[];
   balanceHistory?: MinuteLedgerItem[];
-  foodTrialStartedAt?: string;
-  foodTrialEndsAt?: string;
-  foodLastResetAt?: string;
-  foodFreeRemaining?: number;
-  foodPurchasedScans?: number;
-  scanBalance?: FoodScanBalanceState;
   updatedAt: number;
 }
 
@@ -407,8 +387,7 @@ interface EdgePaymentOrder {
   minutes: number;
   seconds: number;
   starsAmount: number;
-  itemType?: 'minutes' | 'food_scans';
-  scans?: number;
+  itemType?: 'minutes';
   status: 'pending' | 'paid' | 'failed';
   invoicePayload?: string | null;
   invoiceUrl: string | null;
@@ -462,6 +441,23 @@ function appendMemoryFactEdge(record: EdgeUserRecord, rawFact?: string | null): 
     record.memories = record.memories.slice(0, 100);
   }
   return true;
+}
+
+async function persistMemoryFactEdge(
+  kv: KvStore,
+  record: EdgeUserRecord,
+  rawFact?: string | null
+): Promise<boolean> {
+  const added = appendMemoryFactEdge(record, rawFact);
+  if (added && kv.d1 && rawFact?.trim()) {
+    record.memories = await upsertD1UserMemory(
+      kv.d1,
+      toD1ChatId(record.userId),
+      rawFact.trim(),
+      Date.now()
+    );
+  }
+  return added;
 }
 
 function syncRecordMirrorFields(record: EdgeUserRecord, nowMs = Date.now()): void {
@@ -633,25 +629,6 @@ function d1RowToUserRecord(
     payments: [],
     minuteLedger: [],
     balanceHistory: [],
-    foodTrialStartedAt: row.food_trial_started_at ?? '',
-    foodTrialEndsAt: row.food_trial_ends_at ?? '',
-    foodLastResetAt: row.food_last_reset_at ?? '',
-    foodFreeRemaining:
-      typeof row.food_free_remaining === 'number'
-        ? row.food_free_remaining
-        : FOOD_DAILY_FREE_LIMIT,
-    foodPurchasedScans: Math.max(0, Math.floor(row.food_purchased_scans || 0)),
-    scanBalance: initOrRefreshFoodScanState(
-      {
-        trialStartedAt: row.food_trial_started_at,
-        trialEndsAt: row.food_trial_ends_at,
-        lastResetAt: row.food_last_reset_at,
-        freeRemaining: row.food_free_remaining,
-        purchasedScans: row.food_purchased_scans,
-      },
-      nowMs,
-      { startTrial: false }
-    ),
     updatedAt: nowMs,
   };
 }
@@ -704,129 +681,11 @@ async function persistUserRecord(store: KvStore, record: EdgeUserRecord): Promis
     await upsertD1User(store.d1, userRecordToD1Row(record));
     return;
   }
-  await store.putJson(userKvKey(record.userId), record);
-}
-
-async function getOrRefreshEdgeFoodScanBalance(
-  kv: KvStore,
-  record: EdgeUserRecord,
-  nowMs = Date.now(),
-  options?: { startTrial?: boolean }
-): Promise<FoodScanBalanceState> {
-  if (kv.d1) {
-    const bal = await refreshD1FoodScanBalance(kv.d1, toD1ChatId(record.userId), nowMs, options);
-    record.foodTrialStartedAt = bal.trialStartedAt;
-    record.foodTrialEndsAt = bal.trialEndsAt;
-    record.foodLastResetAt = bal.lastResetAt;
-    record.foodFreeRemaining = bal.freeRemaining;
-    record.foodPurchasedScans = bal.purchasedScans;
-    record.scanBalance = bal;
-    return bal;
-  }
-
-  const next = initOrRefreshFoodScanState(
-    {
-      trialStartedAt: record.foodTrialStartedAt,
-      trialEndsAt: record.foodTrialEndsAt,
-      lastResetAt: record.foodLastResetAt,
-      freeRemaining: record.foodFreeRemaining,
-      purchasedScans: record.foodPurchasedScans,
-    },
-    nowMs,
-    { startTrial: options?.startTrial }
-  );
-
-  const dirty =
-    next.trialStartedAt !== (record.foodTrialStartedAt ?? '') ||
-    next.trialEndsAt !== (record.foodTrialEndsAt ?? '') ||
-    next.lastResetAt !== (record.foodLastResetAt ?? '') ||
-    next.freeRemaining !== (record.foodFreeRemaining ?? FOOD_DAILY_FREE_LIMIT) ||
-    next.purchasedScans !== (record.foodPurchasedScans ?? 0);
-
-  record.foodTrialStartedAt = next.trialStartedAt;
-  record.foodTrialEndsAt = next.trialEndsAt;
-  record.foodLastResetAt = next.lastResetAt;
-  record.foodFreeRemaining = next.freeRemaining;
-  record.foodPurchasedScans = next.purchasedScans;
-  record.scanBalance = next;
-
-  if (dirty) {
-    record.updatedAt = nowMs;
-    await persistUserRecord(kv, record);
-  }
-  return next;
-}
-
-async function deductEdgeFoodScanAtomic(
-  kv: KvStore,
-  record: EdgeUserRecord,
-  nowMs = Date.now()
-): Promise<{
-  ok: boolean;
-  source: FoodScanDeductSource | null;
-  scanBalance: FoodScanBalanceState;
-}> {
-  if (kv.d1) {
-    const res = await deductD1FoodScanAtomic(kv.d1, toD1ChatId(record.userId), nowMs);
-    record.foodTrialStartedAt = res.scanBalance.trialStartedAt;
-    record.foodTrialEndsAt = res.scanBalance.trialEndsAt;
-    record.foodLastResetAt = res.scanBalance.lastResetAt;
-    record.foodFreeRemaining = res.scanBalance.freeRemaining;
-    record.foodPurchasedScans = res.scanBalance.purchasedScans;
-    record.scanBalance = res.scanBalance;
-    return res;
-  }
-
-  const current = await getOrRefreshEdgeFoodScanBalance(kv, record, nowMs, { startTrial: true });
-  const deducted = deductFoodScan(current);
-  if (!deducted.ok) {
-    return { ok: false, source: null, scanBalance: current };
-  }
-  record.foodTrialStartedAt = deducted.nextState.trialStartedAt;
-  record.foodTrialEndsAt = deducted.nextState.trialEndsAt;
-  record.foodLastResetAt = deducted.nextState.lastResetAt;
-  record.foodFreeRemaining = deducted.nextState.freeRemaining;
-  record.foodPurchasedScans = deducted.nextState.purchasedScans;
-  record.scanBalance = deducted.nextState;
-  record.updatedAt = nowMs;
-  await persistUserRecord(kv, record);
-  return { ok: true, source: deducted.source, scanBalance: deducted.nextState };
-}
-
-async function creditEdgeFoodScans(
-  kv: KvStore,
-  record: EdgeUserRecord,
-  scans: number,
-  nowMs = Date.now()
-): Promise<FoodScanBalanceState> {
-  const addScans = Math.max(0, Math.floor(scans));
-  if (kv.d1) {
-    const bal = await creditD1FoodScans(kv.d1, toD1ChatId(record.userId), addScans, nowMs);
-    record.foodTrialStartedAt = bal.trialStartedAt;
-    record.foodTrialEndsAt = bal.trialEndsAt;
-    record.foodLastResetAt = bal.lastResetAt;
-    record.foodFreeRemaining = bal.freeRemaining;
-    record.foodPurchasedScans = bal.purchasedScans;
-    record.scanBalance = bal;
-    return bal;
-  }
-  const current = await getOrRefreshEdgeFoodScanBalance(kv, record, nowMs, { startTrial: false });
-  record.foodPurchasedScans = current.purchasedScans + addScans;
-  const refreshed = initOrRefreshFoodScanState(
-    {
-      trialStartedAt: record.foodTrialStartedAt,
-      trialEndsAt: record.foodTrialEndsAt,
-      lastResetAt: record.foodLastResetAt,
-      freeRemaining: record.foodFreeRemaining,
-      purchasedScans: record.foodPurchasedScans,
-    },
-    nowMs,
-    { startTrial: false }
-  );
-  record.scanBalance = refreshed;
-  record.updatedAt = nowMs;
-  await persistUserRecord(kv, record);
-  return refreshed;
+  // Regular chat history lives ONLY on the user's phone (IndexedDB); never store transcripts in Cloudflare KV.
+  await store.putJson(userKvKey(record.userId), {
+    ...record,
+    history: [],
+  });
 }
 
 function syncNotificationProfileFields(
@@ -1220,6 +1079,7 @@ async function getOrCreateUserRecord(
     if (didRollover || profileDirty) {
       await upsertD1User(d1, userRecordToD1Row(record, now));
     }
+    record.memories = await getD1UserMemories(d1, chatId, 100);
     return {
       record,
       isNewUser: false,
@@ -1606,21 +1466,7 @@ function buildUnifiedStateResponse(
     minuteLedger: record.minuteLedger,
     balanceHistory: record.minuteLedger,
     settings: record.settings,
-    scanBalance:
-      record.scanBalance ??
-      initOrRefreshFoodScanState(
-        {
-          trialStartedAt: record.foodTrialStartedAt,
-          trialEndsAt: record.foodTrialEndsAt,
-          lastResetAt: record.foodLastResetAt,
-          freeRemaining: record.foodFreeRemaining,
-          purchasedScans: record.foodPurchasedScans,
-        },
-        Date.now(),
-        { startTrial: false }
-      ),
     starPackages: STAR_PACKAGES,
-    starScanPackages: Object.values(STAR_SCAN_PACKAGES),
     telegramBotConfigured: Boolean(botToken),
     telegramBotUsername: botUsername,
     updatedAt: record.updatedAt,
@@ -1991,8 +1837,7 @@ async function creditEdgeOrderAtomic(params: {
     minutes: number;
     seconds: number;
     starsAmount: number;
-    itemType?: 'minutes' | 'food_scans';
-    scans?: number;
+    itemType?: 'minutes';
   };
 }): Promise<{
   credited: boolean;
@@ -2000,7 +1845,6 @@ async function creditEdgeOrderAtomic(params: {
   reason?: string;
   order?: EdgePaymentOrder;
   userRecord?: EdgeUserRecord;
-  scanBalance?: FoodScanBalanceState;
 }> {
   const {
     kv,
@@ -2023,15 +1867,11 @@ async function creditEdgeOrderAtomic(params: {
     const userRecord = existingOrder
       ? (await getOrCreateUserRecord(kv, existingOrder.userId, tzOffsetMinutes)).record
       : undefined;
-    const scanBalance = userRecord
-      ? await getOrRefreshEdgeFoodScanBalance(kv, userRecord, Date.now(), { startTrial: false })
-      : undefined;
     return {
       credited: false,
       alreadyProcessed: true,
       order: existingOrder ?? undefined,
       userRecord,
-      scanBalance,
     };
   }
 
@@ -2047,8 +1887,7 @@ async function creditEdgeOrderAtomic(params: {
       minutes: fallbackOrder.minutes,
       seconds: fallbackOrder.seconds,
       starsAmount: fallbackOrder.starsAmount,
-      itemType: fallbackOrder.itemType ?? 'minutes',
-      scans: fallbackOrder.scans ?? 0,
+      itemType: 'minutes',
       status: 'pending',
       invoiceUrl: null,
       telegramChargeId: null,
@@ -2067,15 +1906,11 @@ async function creditEdgeOrderAtomic(params: {
       order.userId,
       tzOffsetMinutes
     );
-    const scanBalance = await getOrRefreshEdgeFoodScanBalance(kv, userRecord, now, {
-      startTrial: false,
-    });
     return {
       credited: false,
       alreadyProcessed: true,
       order,
       userRecord,
-      scanBalance,
     };
   }
 
@@ -2088,78 +1923,6 @@ async function creditEdgeOrderAtomic(params: {
     order.userId,
     tzOffsetMinutes
   );
-
-  if (order.itemType === 'food_scans') {
-    const addScans = Math.max(0, Math.floor(order.scans ?? 0));
-    order.status = 'paid';
-    order.telegramChargeId = telegramChargeId;
-    order.paidAt = now;
-
-    if (kv.d1) {
-      await insertD1Charge(
-        kv.d1,
-        telegramChargeId,
-        orderId,
-        toD1ChatId(order.userId),
-        now
-      );
-      await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
-    } else {
-      await kv.putJson(chargeKvKey(telegramChargeId), {
-        orderId,
-        userId: order.userId,
-        processedAt: now,
-      });
-      await kv.putJson(orderKvKey(orderId), order);
-    }
-
-    const scanBalance = await creditEdgeFoodScans(kv, userRecord, addScans, now);
-
-    const existingPaymentIdx = userRecord.payments.findIndex((p) => p.orderId === orderId);
-    const paidEntry: PaymentHistoryItem = {
-      orderId,
-      userId: order.userId,
-      minutes: 0,
-      starsAmount: paidStarsAmount,
-      status: 'paid',
-      telegramChargeId,
-      createdAt:
-        existingPaymentIdx >= 0 ? userRecord.payments[existingPaymentIdx].createdAt : order.createdAt,
-      paidAt: now,
-    };
-    if (existingPaymentIdx >= 0) {
-      userRecord.payments[existingPaymentIdx] = paidEntry;
-    } else {
-      userRecord.payments.unshift(paidEntry);
-    }
-    if (userRecord.payments.length > MAX_PAYMENT_ITEMS) {
-      userRecord.payments = userRecord.payments.slice(0, MAX_PAYMENT_ITEMS);
-    }
-
-    userRecord.history.push({
-      id: now + Math.floor(Math.random() * 1000),
-      role: 'assistant',
-      content: formatFoodScansPurchaseHistoryText(addScans, paidStarsAmount, orderId),
-      language: userRecord.native_language || userRecord.settings.lockedLanguage || 'en-US',
-      emotion: 'joy',
-      createdAt: now,
-    });
-    if (userRecord.history.length > MAX_HISTORY_ITEMS) {
-      userRecord.history = userRecord.history.slice(-MAX_HISTORY_ITEMS);
-    }
-    userRecord.updatedAt = now;
-    if (!kv.d1) {
-      await persistUserRecord(kv, userRecord);
-    }
-
-    return {
-      credited: true,
-      alreadyProcessed: false,
-      order,
-      userRecord,
-      scanBalance,
-    };
-  }
 
   if (
     Array.isArray(userRecord.purchases) &&
@@ -2281,7 +2044,7 @@ async function creditEdgeOrderAtomic(params: {
       processedAt: now,
     });
     await kv.putJson(orderKvKey(orderId), order);
-    await kv.putJson(userKvKey(userRecord.userId), userRecord);
+    await persistUserRecord(kv, userRecord);
   }
 
   return {
@@ -2301,8 +2064,7 @@ function d1OrderRowToEdgeOrder(row: D1PaymentOrderRow | null): EdgePaymentOrder 
     minutes: row.minutes,
     seconds: row.seconds,
     starsAmount: row.stars_amount,
-    itemType: row.item_type === 'food_scans' ? 'food_scans' : 'minutes',
-    scans: Math.max(0, Math.floor(row.scans ?? 0)),
+    itemType: 'minutes',
     status: row.status,
     invoicePayload: row.invoice_payload,
     invoiceUrl: row.invoice_url,
@@ -2321,8 +2083,7 @@ function edgeOrderToD1Row(order: EdgePaymentOrder): D1PaymentOrderRow {
     minutes: order.minutes,
     seconds: order.seconds,
     stars_amount: order.starsAmount,
-    item_type: order.itemType ?? 'minutes',
-    scans: order.scans ?? 0,
+    item_type: 'minutes',
     status: order.status,
     invoice_payload: order.invoicePayload ?? null,
     invoice_url: order.invoiceUrl,
@@ -2659,13 +2420,13 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   })}${jsonFooter}`;
 
   const parts: Array<Record<string, unknown>> = [];
-  const foodUserPrompt = params.textInput?.trim()
-    ? `${params.textInput.trim()}\n\nAnalyze the food in this image: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${params.nativeLanguage || 'native language'}), and note briefly that estimates are approximate.`
-    : `Analyze the food in this photo: identify all dishes/ingredients, estimate portion weights in grams, calories (kcal), and protein/fat/carbs strictly in my saved native_language (${params.nativeLanguage || 'native language'}), and note briefly that photo estimates are approximate unless exact weight is provided.`;
+  const imageUserPrompt = params.textInput?.trim()
+    ? params.textInput.trim()
+    : 'Describe what you see briefly and warmly like a close friend.';
 
   if (hasImage) {
     parts.push({ inlineData: { data: cleanImageBase64, mimeType: imageMimeType } });
-    parts.push({ text: foodUserPrompt });
+    parts.push({ text: imageUserPrompt });
   } else if (params.audioBase64 && params.audioMimeType) {
     parts.push({ inlineData: { data: params.audioBase64, mimeType: params.audioMimeType } });
     parts.push({
@@ -2688,7 +2449,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     parts.push({
       text: `The user just tapped the microphone to start talking with you in ${
         greetSpec ? `${greetSpec.englishName} (${greetSpec.bcp47})` : greetLang
-      }. Greet them warmly in 1-2 crisp spoken sentences in their national cultural spirit, say "I am Nova, your friend" and that we can practice any language in the world and talk about any topic, and ${
+      }. Greet them warmly in 1-2 crisp spoken sentences in their national cultural spirit, say "I am Nova, we can talk like friends and practice any language" and ${
         knownName
           ? `welcome ${knownName} warmly by name.`
           : 'ask "What is your name?" in their language.'
@@ -2769,7 +2530,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     {
       role: 'user',
       content: hasImage
-        ? foodUserPrompt
+        ? imageUserPrompt
         : groqPreText || params.textInput?.trim() || 'Greet me warmly as NOVA.',
     },
   ];
@@ -3127,7 +2888,6 @@ export async function handleEdgeApiRequest(
       Number(body.tzOffsetMinutes) || 0,
       { firstName: incomingFirstName, languageCode: incomingLangCode, markActiveOnWrite: true }
     );
-    await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), { startTrial: false });
     const sessionToken = await signSessionTokenEdge(record.userId, sessionSecret);
 
     return edgeJsonResponse(
@@ -3160,7 +2920,6 @@ export async function handleEdgeApiRequest(
         tz,
         { firstName: incomingFirstName, languageCode: incomingLangCode }
       );
-      await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), { startTrial: false });
       const sessionToken = auth.viaTelegram
         ? await signSessionTokenEdge(record.userId, sessionSecret)
         : undefined;
@@ -3387,8 +3146,8 @@ export async function handleEdgeApiRequest(
           if (role === 'user' && record.settings.memoryEnabled) {
             const lastAssistantMsg =
               [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-            appendMemoryFactEdge(record, extractUserNameFact(content, lastAssistantMsg));
-            appendMemoryFactEdge(record, extractExplicitRememberFact(content));
+            await persistMemoryFactEdge(kv, record, extractUserNameFact(content, lastAssistantMsg));
+            await persistMemoryFactEdge(kv, record, extractExplicitRememberFact(content));
           }
           if (role === 'user' && !record.settings.lockedLanguage) {
             const heuristic = inferDominantLanguageWithConfidence(content);
@@ -3445,11 +3204,16 @@ export async function handleEdgeApiRequest(
           if (record.settings.memoryEnabled) {
             const lastAssistantMsg =
               [...record.history].reverse().find((m) => m.role === 'assistant')?.content ?? null;
-            appendMemoryFactEdge(
+            await persistMemoryFactEdge(
+              kv,
               record,
               extractUserNameFact(userCheck.cleanText, lastAssistantMsg)
             );
-            appendMemoryFactEdge(record, extractExplicitRememberFact(userCheck.cleanText));
+            await persistMemoryFactEdge(
+              kv,
+              record,
+              extractExplicitRememberFact(userCheck.cleanText)
+            );
           }
           record.history.push({
             id: nowTurn,
@@ -3621,6 +3385,81 @@ export async function handleEdgeApiRequest(
     });
   }
 
+  if (pathname === '/api/memories') {
+    const body =
+      request.method === 'POST' || request.method === 'DELETE'
+        ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
+        : null;
+    const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
+    if (!userId) {
+      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
+    }
+    const { record } = await getOrCreateUserRecord(kv, userId);
+    if (request.method === 'GET') {
+      const memories = kv.d1
+        ? await getD1UserMemories(kv.d1, toD1ChatId(record.userId), 100)
+        : record.memories;
+      return edgeJsonResponse({ ok: true, memories });
+    }
+    if (request.method === 'POST') {
+      const fact = typeof body?.fact === 'string' ? body.fact.trim() : '';
+      if (!fact || fact.length > 320) {
+        return edgeJsonResponse({ ok: false, error: 'Memory fact must be 1-320 characters.' }, 400);
+      }
+      await persistMemoryFactEdge(kv, record, fact);
+      if (!kv.d1) {
+        record.updatedAt = Date.now();
+        await persistUserRecord(kv, record);
+      }
+      return edgeJsonResponse({ ok: true, memories: record.memories });
+    }
+    if (request.method === 'DELETE') {
+      record.memories = [];
+      if (kv.d1) {
+        await clearD1UserMemories(kv.d1, toD1ChatId(record.userId));
+      } else {
+        record.updatedAt = Date.now();
+        await persistUserRecord(kv, record);
+      }
+      return edgeJsonResponse({ ok: true, memories: [] });
+    }
+  }
+
+  if (pathname.startsWith('/api/memories/') && (request.method === 'PATCH' || request.method === 'DELETE')) {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
+    if (!userId) {
+      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
+    }
+    const memId = Number(decodeURIComponent(pathname.slice('/api/memories/'.length)).trim());
+    if (!Number.isFinite(memId) || memId <= 0) {
+      return edgeJsonResponse({ ok: false, error: 'Valid memory id required.' }, 400);
+    }
+    const { record } = await getOrCreateUserRecord(kv, userId);
+    if (request.method === 'PATCH') {
+      const fact = typeof body.fact === 'string' ? body.fact.trim() : '';
+      if (!fact || fact.length > 320) {
+        return edgeJsonResponse({ ok: false, error: 'Valid fact (1-320 chars) required.' }, 400);
+      }
+      if (kv.d1) {
+        record.memories = await updateD1UserMemory(kv.d1, toD1ChatId(record.userId), memId, fact);
+      } else {
+        record.memories = record.memories.map((m) => (m.id === memId ? { ...m, fact } : m));
+        record.updatedAt = Date.now();
+        await persistUserRecord(kv, record);
+      }
+      return edgeJsonResponse({ ok: true, memories: record.memories });
+    }
+    if (kv.d1) {
+      record.memories = await deleteD1UserMemory(kv.d1, toD1ChatId(record.userId), memId);
+    } else {
+      record.memories = record.memories.filter((m) => m.id !== memId);
+      record.updatedAt = Date.now();
+      await persistUserRecord(kv, record);
+    }
+    return edgeJsonResponse({ ok: true, memories: record.memories });
+  }
+
   if (pathname === '/api/history') {
     const body =
       request.method === 'DELETE'
@@ -3638,6 +3477,9 @@ export async function handleEdgeApiRequest(
       const preservedD1Lang = kv.isD1 ? record.practice_language || 'en-US' : null;
       record.settings.lockedLanguage = preservedD1Lang;
       record.updatedAt = Date.now();
+      if (kv.d1) {
+        await clearD1UserMemories(kv.d1, toD1ChatId(record.userId));
+      }
       await persistUserRecord(kv, record);
       return edgeJsonResponse({
         ok: true,
@@ -3748,182 +3590,15 @@ export async function handleEdgeApiRequest(
     });
   }
 
-  if (pathname === '/api/food-scans/status' && request.method === 'GET') {
-    const userId = await authenticateEdgeRequest(request, url, null, botToken, sessionSecret);
-    if (!userId) {
-      return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
-    }
-    const { record } = await getOrCreateUserRecord(kv, userId);
-    const startTrial =
-      url.searchParams.get('startTrial') === '1' ||
-      url.searchParams.get('startTrial') === 'true';
-    const scanBalance = await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), {
-      startTrial,
-    });
-    return edgeJsonResponse({
-      ok: true,
-      scanBalance,
-      starScanPackages: Object.values(STAR_SCAN_PACKAGES),
-    });
-  }
-
   if (
     (pathname === '/api/create-invoice' ||
-      pathname === '/api/payments/create-invoice' ||
-      pathname === '/api/stars/create-scan-invoice') &&
+      pathname === '/api/payments/create-invoice') &&
     request.method === 'POST'
   ) {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
     const userId = await authenticateEdgeRequest(request, url, body, botToken, sessionSecret);
     if (!userId) {
       return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
-    }
-
-    const scanPkg: StarScanPackageSpec | null =
-      pathname === '/api/stars/create-scan-invoice' ||
-      body.itemType === 'food_scans' ||
-      (typeof body.packageId === 'string' && body.packageId.trim().toLowerCase().startsWith('scan'))
-        ? resolveScanPackageFromInput({
-            packageId: typeof body.packageId === 'string' ? body.packageId : undefined,
-            scans: typeof body.scans === 'number' ? body.scans : undefined,
-            stars: typeof body.stars === 'number' ? body.stars : undefined,
-          })
-        : null;
-
-    if (
-      pathname === '/api/stars/create-scan-invoice' ||
-      body.itemType === 'food_scans' ||
-      (typeof body.packageId === 'string' && body.packageId.trim().toLowerCase().startsWith('scan'))
-    ) {
-      if (!scanPkg) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            configured: Boolean(botToken),
-            invalidPackage: true,
-            botUsername,
-            error: 'Unknown food scan Stars package',
-          },
-          400
-        );
-      }
-
-      if (!botToken) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            configured: false,
-            selectedPackage: scanPkg,
-            botUsername,
-            error:
-              'TELEGRAM_BOT_TOKEN (or TELE_BOT_TOKEN / BOT_TOKEN) is not configured on the server.',
-          },
-          503
-        );
-      }
-
-      const randBytes = new Uint8Array(6);
-      crypto.getRandomValues(randBytes);
-      const orderId = `nfs_${Array.from(randBytes)
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('')}`;
-      const canonicalUserId = toCanonicalUserId(userId) || userId;
-      const numericTgId = extractNumericTelegramUserId(canonicalUserId);
-      const now = Date.now();
-      const payload = buildScanPackInvoicePayload(scanPkg.scans, canonicalUserId, now);
-
-      const order: EdgePaymentOrder = {
-        orderId,
-        userId: canonicalUserId,
-        telegramUserId: numericTgId,
-        minutes: 0,
-        seconds: 0,
-        starsAmount: scanPkg.stars,
-        itemType: 'food_scans',
-        scans: scanPkg.scans,
-        status: 'pending',
-        invoicePayload: payload,
-        invoiceUrl: null,
-        telegramChargeId: null,
-        createdAt: now,
-        paidAt: null,
-      };
-      if (kv.d1) {
-        await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
-      } else {
-        await kv.putJson(orderKvKey(orderId), order);
-        await kv.putJson(payloadKvKey(payload), { orderId });
-      }
-
-      const { record: userRecordForInvoice } = await getOrCreateUserRecord(kv, canonicalUserId);
-      userRecordForInvoice.payments.unshift({
-        orderId,
-        userId: canonicalUserId,
-        minutes: 0,
-        starsAmount: scanPkg.stars,
-        status: 'pending',
-        telegramChargeId: null,
-        createdAt: now,
-        paidAt: null,
-      });
-      if (userRecordForInvoice.payments.length > MAX_PAYMENT_ITEMS) {
-        userRecordForInvoice.payments = userRecordForInvoice.payments.slice(0, MAX_PAYMENT_ITEMS);
-      }
-      userRecordForInvoice.updatedAt = now;
-      await persistUserRecord(kv, userRecordForInvoice);
-
-      const tgResp = await fetch(
-        `https://api.telegram.org/bot${botToken}/createInvoiceLink`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: `NOVA AI — ${scanPkg.scans} Food Scans`,
-            description: `${scanPkg.scans} permanent AI Food Scanner analyses (${scanPkg.stars} Telegram Stars, never expire)`,
-            payload,
-            provider_token: '',
-            currency: 'XTR',
-            prices: [{ label: `${scanPkg.scans} Food Scans`, amount: scanPkg.stars }],
-          }),
-        }
-      );
-
-      const tgData = (await tgResp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        result?: string;
-        description?: string;
-      };
-      if (!tgResp.ok || !tgData.ok || !tgData.result) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            configured: true,
-            selectedPackage: scanPkg,
-            order,
-            botUsername,
-            error: tgData.description || 'Failed to create Telegram Stars food scan invoice.',
-          },
-          502
-        );
-      }
-
-      order.invoiceUrl = tgData.result;
-      if (kv.d1) {
-        await upsertD1PaymentOrder(kv.d1, edgeOrderToD1Row(order));
-      } else {
-        await kv.putJson(orderKvKey(orderId), order);
-      }
-
-      return edgeJsonResponse({
-        ok: true,
-        configured: true,
-        selectedPackage: scanPkg,
-        order,
-        invoiceLink: tgData.result,
-        invoiceUrl: tgData.result,
-        invoice_link: tgData.result,
-        botUsername,
-      });
     }
 
     const pkg = resolvePackageEdge(
@@ -3976,7 +3651,6 @@ export async function handleEdgeApiRequest(
       seconds: pkg.seconds,
       starsAmount: pkg.stars,
       itemType: 'minutes',
-      scans: 0,
       status: 'pending',
       invoicePayload: payload,
       invoiceUrl: null,
@@ -4084,13 +3758,9 @@ export async function handleEdgeApiRequest(
     const tz = Number(url.searchParams.get('tzOffsetMinutes') || 0) || 0;
     const { record } = await getOrCreateUserRecord(kv, order.userId, tz);
     const bal = formatRecordBalance(record);
-    const scanBalance = await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), {
-      startTrial: false,
-    });
     return edgeJsonResponse({
       order,
       balance: bal,
-      scanBalance,
       freeSeconds: bal.freeSeconds,
       paidSeconds: bal.paidSeconds,
       lastFreeResetAt: bal.lastFreeResetAt,
@@ -4126,15 +3796,11 @@ export async function handleEdgeApiRequest(
     if (existingOrder.status === 'paid') {
       const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
       const bal = formatRecordBalance(record);
-      const scanBalance = await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), {
-        startTrial: false,
-      });
       return edgeJsonResponse({
         paid: true,
         alreadyProcessed: true,
         order: existingOrder,
         balance: bal,
-        scanBalance,
         freeSeconds: bal.freeSeconds,
         paidSeconds: bal.paidSeconds,
         lastFreeResetAt: bal.lastFreeResetAt,
@@ -4188,15 +3854,11 @@ export async function handleEdgeApiRequest(
           credited.userRecord ||
           (await getOrCreateUserRecord(kv, existingOrder.userId, tz)).record;
         const bal = formatRecordBalance(record);
-        const scanBalance =
-          credited.scanBalance ||
-          (await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), { startTrial: false }));
         return edgeJsonResponse({
           paid: credited.credited || credited.alreadyProcessed,
           alreadyProcessed: credited.alreadyProcessed,
           order: credited.order || existingOrder,
           balance: bal,
-          scanBalance,
           freeSeconds: bal.freeSeconds,
           paidSeconds: bal.paidSeconds,
           lastFreeResetAt: bal.lastFreeResetAt,
@@ -4218,14 +3880,10 @@ export async function handleEdgeApiRequest(
 
     const { record } = await getOrCreateUserRecord(kv, existingOrder.userId, tz);
     const bal = formatRecordBalance(record);
-    const scanBalance = await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), {
-      startTrial: false,
-    });
     return edgeJsonResponse({
       paid: false,
       order: existingOrder,
       balance: bal,
-      scanBalance,
       freeSeconds: bal.freeSeconds,
       paidSeconds: bal.paidSeconds,
       lastFreeResetAt: bal.lastFreeResetAt,
@@ -4293,12 +3951,7 @@ export async function handleEdgeApiRequest(
           : null;
       }
       const pkg = resolvePackageEdge(undefined, parsed.minutes);
-      const scanPkg =
-        parsed.itemType === 'food_scans'
-          ? resolveScanPackageFromInput({ scans: parsed.scans })
-          : null;
       const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(q.invoice_payload.trim());
-      const isScanPackFormat = /^fscan_(50|100)_[^_]+_\d+$/.test(q.invoice_payload.trim());
       const sigValid = botToken
         ? await verifyInvoicePayloadSignature(parsed, botToken)
         : false;
@@ -4308,9 +3961,7 @@ export async function handleEdgeApiRequest(
         ((Boolean(storedOrder) &&
           storedOrder!.status === 'pending' &&
           q.total_amount >= storedOrder!.starsAmount) ||
-          ((sigValid || isPackFormat) && Boolean(pkg) && q.total_amount >= pkg!.stars) ||
-          ((sigValid || isScanPackFormat) && Boolean(scanPkg) && q.total_amount >= scanPkg!.stars));
-
+          ((sigValid || isPackFormat) && Boolean(pkg) && q.total_amount >= pkg!.stars));
       if (botToken) {
         await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
           method: 'POST',
@@ -4371,16 +4022,12 @@ export async function handleEdgeApiRequest(
             minutes: number;
             seconds: number;
             starsAmount: number;
-            itemType?: 'minutes' | 'food_scans';
-            scans?: number;
+            itemType?: 'minutes';
           }
         | undefined;
       if (!existingOrder) {
-        const isScanOrder = parsed.itemType === 'food_scans';
-        const scanPkg = isScanOrder ? resolveScanPackageFromInput({ scans: parsed.scans }) : null;
-        const pkg = !isScanOrder ? resolvePackageEdge(undefined, parsed.minutes) : null;
+        const pkg = resolvePackageEdge(undefined, parsed.minutes);
         const isPackFormat = /^pack_(50|100)m_[^_]+_\d+$/.test(payment.invoice_payload.trim());
-        const isScanPackFormat = /^fscan_(50|100)_[^_]+_\d+$/.test(payment.invoice_payload.trim());
         const sigOk = botToken
           ? await verifyInvoicePayloadSignature(parsed, botToken)
           : false;
@@ -4389,31 +4036,14 @@ export async function handleEdgeApiRequest(
           : null;
         const payloadUserId = toCanonicalUserId(parsed.telegram_user_id);
         const targetUserId = payloadUserId || fromUserId;
-        const hasValidPayload = botToken
-          ? sigOk || isPackFormat || isScanPackFormat
-          : isPackFormat || isScanPackFormat;
-        if (scanPkg && targetUserId && payment.total_amount >= scanPkg.stars && hasValidPayload) {
-          fallbackOrder = {
-            userId: targetUserId,
-            minutes: 0,
-            seconds: 0,
-            starsAmount: scanPkg.stars,
-            itemType: 'food_scans',
-            scans: scanPkg.scans,
-          };
-        } else if (
-          pkg &&
-          targetUserId &&
-          payment.total_amount >= pkg.stars &&
-          hasValidPayload
-        ) {
+        const hasValidPayload = botToken ? sigOk || isPackFormat : isPackFormat;
+        if (pkg && targetUserId && payment.total_amount >= pkg.stars && hasValidPayload) {
           fallbackOrder = {
             userId: targetUserId,
             minutes: pkg.minutes,
             seconds: pkg.seconds,
             starsAmount: pkg.stars,
             itemType: 'minutes',
-            scans: 0,
           };
         }
       }
@@ -4434,14 +4064,11 @@ export async function handleEdgeApiRequest(
         ok: true,
         handled: true,
         action: result.credited
-          ? result.order?.itemType === 'food_scans'
-            ? 'food_scans_credited'
-            : 'credited'
+          ? 'credited'
           : result.alreadyProcessed
             ? 'duplicate_ignored'
             : result.reason,
         ...(result.order ? { order: result.order } : {}),
-        ...(result.scanBalance ? { scanBalance: result.scanBalance } : {}),
         ...(creditedBalance
           ? {
               balance: creditedBalance,
@@ -4708,6 +4335,8 @@ export async function handleEdgeApiRequest(
         lastTopic?: string | null;
         isFirstTurn?: boolean;
         isVoiceSession?: boolean;
+        isChatVoiceNote?: boolean;
+        isRegenerate?: boolean;
       };
 
       const rawText =
@@ -4752,8 +4381,14 @@ export async function handleEdgeApiRequest(
       const { record } = await getOrCreateUserRecord(kv, userId, tz);
       recordForError = record;
 
+      const isChatVoiceNote = Boolean(body.isChatVoiceNote);
+      const isRegenerate = Boolean(body.isRegenerate);
+      const deferPersistence = Boolean(body.deferPersistence);
       const isTextOnlyTurn = (Boolean(rawText) || hasImage) && !body.audioBase64;
-      const isVoiceTurn = !isTextOnlyTurn;
+      const isLiveVoiceTurn = Boolean(body.isVoiceSession) && !isChatVoiceNote;
+      const isVoiceTurn =
+        isLiveVoiceTurn ||
+        (Boolean(body.audioBase64) && !isChatVoiceNote && body.isVoiceSession !== false);
       const balanceNow = formatRecordBalance(record);
       if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
         return edgeJsonResponse(
@@ -4818,7 +4453,6 @@ export async function handleEdgeApiRequest(
         typeof body.lastTopic === 'string' && body.lastTopic.trim()
           ? body.lastTopic.trim().slice(0, 240)
           : record.last_topic ?? null;
-      const deferPersistence = Boolean(body.deferPersistence);
       const archetypeId = normalizePersonalityArchetype(
         body.personalityArchetype ?? record.settings?.personalityArchetype
       );
@@ -5057,11 +4691,15 @@ export async function handleEdgeApiRequest(
         const lastAssistantMsg =
           [...priorHistory].reverse().find((m) => m.role === 'assistant')?.content ?? null;
         if (ai.memoryFact) {
-          appendMemoryFactEdge(record, ai.memoryFact);
+          await persistMemoryFactEdge(kv, record, ai.memoryFact);
         }
         if (userMsgText) {
-          appendMemoryFactEdge(record, extractUserNameFact(userMsgText, lastAssistantMsg));
-          appendMemoryFactEdge(record, extractExplicitRememberFact(userMsgText));
+          await persistMemoryFactEdge(
+            kv,
+            record,
+            extractUserNameFact(userMsgText, lastAssistantMsg)
+          );
+          await persistMemoryFactEdge(kv, record, extractExplicitRememberFact(userMsgText));
         }
       }
 
@@ -5098,6 +4736,7 @@ export async function handleEdgeApiRequest(
         markActive: true,
         nowMs: now,
       });
+
       if (!deferPersistence) {
         await persistUserRecord(kv, record);
       }
@@ -5156,193 +4795,6 @@ export async function handleEdgeApiRequest(
                 paidSeconds: currentBal.paidSeconds,
               }
             : {}),
-        },
-        200
-      );
-    }
-  }
-
-  if (pathname === '/api/analyze-food' && request.method === 'POST') {
-    let currentScanBalanceForErr: FoodScanBalanceState | undefined;
-    try {
-      const contentType = (request.headers.get('content-type') || '').toLowerCase();
-      let payloadBody: Record<string, unknown> = {};
-      let rawImageBase64 = '';
-      let imageMimeType = 'image/jpeg';
-
-      if (contentType.includes('multipart/form-data')) {
-        const form = await request.formData();
-        for (const [k, v] of form.entries()) {
-          if (typeof v === 'string') {
-            payloadBody[k] = v;
-          }
-        }
-        const maybeFile =
-          form.get('image') ?? form.get('photo') ?? form.get('file');
-        if (maybeFile && typeof maybeFile !== 'string') {
-          const buf = new Uint8Array(await maybeFile.arrayBuffer());
-          rawImageBase64 = uint8ArrayToBase64(buf);
-          imageMimeType = maybeFile.type || 'image/jpeg';
-        } else if (typeof payloadBody.imageBase64 === 'string') {
-          rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-        }
-      } else {
-        payloadBody = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-        if (typeof payloadBody.imageBase64 === 'string') {
-          rawImageBase64 = payloadBody.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-        }
-        imageMimeType =
-          (typeof payloadBody.imageMimeType === 'string' && payloadBody.imageMimeType.trim()) ||
-          (typeof payloadBody.mimeType === 'string' && payloadBody.mimeType.trim()) ||
-          'image/jpeg';
-      }
-
-      const userId = await authenticateEdgeRequest(
-        request,
-        url,
-        payloadBody,
-        botToken,
-        sessionSecret
-      );
-      if (!userId) {
-        return edgeJsonResponse({ ok: false, error: 'Unauthorized session' }, 401);
-      }
-
-      if (!rawImageBase64) {
-        return edgeJsonResponse(
-          { ok: false, error: 'Food image is required.', minutesDeducted: false, scanDeducted: false },
-          400
-        );
-      }
-      if (rawImageBase64.length > 6_000_000) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            error: 'Photo is too large. Please pick a smaller image.',
-            minutesDeducted: false,
-            scanDeducted: false,
-          },
-          400
-        );
-      }
-
-      const tz = Number(payloadBody.tzOffsetMinutes) || 0;
-      const { record } = await getOrCreateUserRecord(kv, userId, tz);
-      const scanBalNow = await getOrRefreshEdgeFoodScanBalance(kv, record, Date.now(), {
-        startTrial: true,
-      });
-      currentScanBalanceForErr = scanBalNow;
-
-      if (scanBalNow.totalRemaining <= 0) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            code: 'NO_SCANS_LEFT',
-            error: 'No food scans left. Purchase a scan pack with Telegram Stars.',
-            scanBalance: scanBalNow,
-            scanDeducted: false,
-            minutesDeducted: false,
-          },
-          402
-        );
-      }
-
-      if (!hasAnyAiProviderConfigured(env)) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            error: 'AI API keys are not configured on the server.',
-            scanBalance: scanBalNow,
-            scanDeducted: false,
-            minutesDeducted: false,
-          },
-          200
-        );
-      }
-
-      const requestedNative =
-        (typeof payloadBody.nativeLanguage === 'string' && payloadBody.nativeLanguage.trim()) ||
-        (typeof payloadBody.native_language === 'string' && payloadBody.native_language.trim()) ||
-        record.native_language ||
-        record.nativeLanguage ||
-        record.language ||
-        null;
-      const requestedLocked =
-        (typeof payloadBody.lockedLanguage === 'string' && payloadBody.lockedLanguage.trim()) ||
-        (typeof payloadBody.practiceLanguage === 'string' && payloadBody.practiceLanguage.trim()) ||
-        record.settings?.lockedLanguage ||
-        record.practice_language ||
-        null;
-      const caption =
-        (typeof payloadBody.caption === 'string' && payloadBody.caption.trim()) ||
-        (typeof payloadBody.textInput === 'string' && payloadBody.textInput.trim()) ||
-        undefined;
-
-      const visionResult = await analyzeFoodPhotoWithCascade({
-        imageBase64: rawImageBase64,
-        imageMimeType,
-        caption,
-        nativeLanguage: requestedNative,
-        lockedLanguage: requestedLocked,
-        env,
-      });
-
-      if (!visionResult.analysis.summaryText.trim()) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            error: 'Could not recognize food from this photo.',
-            scanBalance: scanBalNow,
-            scanDeducted: false,
-            minutesDeducted: false,
-          },
-          200
-        );
-      }
-
-      const deductRes = await deductEdgeFoodScanAtomic(kv, record, Date.now());
-      if (!deductRes.ok) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            code: 'NO_SCANS_LEFT',
-            error: 'No food scans left. Purchase a scan pack with Telegram Stars.',
-            scanBalance: deductRes.scanBalance,
-            scanDeducted: false,
-            minutesDeducted: false,
-          },
-          402
-        );
-      }
-
-      const emotionId = inferEmotionFromText(
-        visionResult.analysis.summaryText,
-        'assistant'
-      ).id;
-
-      return edgeJsonResponse({
-        ok: true,
-        provider: visionResult.provider,
-        model: visionResult.model,
-        usedKey: visionResult.usedKey,
-        analysis: visionResult.analysis,
-        reply: visionResult.analysis.summaryText,
-        replyLanguage: visionResult.analysis.language,
-        emotionId,
-        scanBalance: deductRes.scanBalance,
-        scanDeducted: true,
-        deductedSource: deductRes.source,
-        minutesDeducted: false,
-      });
-    } catch (err) {
-      console.error('[NOVA /api/analyze-food] Handler error:', formatFriendlyAiError(err));
-      return edgeJsonResponse(
-        {
-          ok: false,
-          error: formatFriendlyAiError(err),
-          ...(currentScanBalanceForErr ? { scanBalance: currentScanBalanceForErr } : {}),
-          scanDeducted: false,
-          minutesDeducted: false,
         },
         200
       );

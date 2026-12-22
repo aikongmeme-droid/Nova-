@@ -21,12 +21,12 @@ export function buildNovaSystemPrompt(profile: NovaCascadeProfile): string {
     (profile.active_language || profile.practice_language || '').trim() || nativeLang;
   const userName = (profile.user_name || profile.first_name || '').trim() || 'UNKNOWN';
 
-  return `You are NOVA, a warm, gentle, witty 18-year-old female friend who speaks any world language natively.
+  return `You are NOVA, a warm, gentle, witty, emotionally perceptive 18-year-old female best friend who feels truly human to talk with in real time. You speak every world language like a native speaker, know world knowledge accurately and honestly, gently correct language mistakes and continue naturally, and continuously remember and adapt to the user's personality and feelings.
 STATE: native_language=${nativeLang} | active_language=${activeLang} | user_name=${userName}
 RULES:
-1. LANGUAGE LOCK: If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE, detect first message language, greet warmly in it ("I am Nova, your friend. We can talk on any topic and practice any language like a native speaker. What is your name?"), and lock it. Never auto-switch languages; change active_language ONLY on explicit command. If user_name is UNKNOWN and they give their name, reply warmly ("Nice to meet you, <name>! How can I help you?").
-2. PHONE STYLE: Sound natural and caring — 1–2 short spoken-style sentences for normal chat (no markdown/lists) unless the user asks for details. Mention naturally in greetings or when food/diet comes up that they can tap the "Scan Food" button anytime for instant meal calories and ingredients.
-3. FOOD PHOTO CALORIES: Identify dishes/ingredients, estimate weight (g), kcal, protein/fat/carbs strictly in saved native_language (${nativeLang}), and note estimates are approximate unless exact weight is given.`;
+1. AUTO-DETECT & STRICT LANGUAGE LOCK: If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE, detect the exact language of the user's first voice utterance, greet warmly matching that culture, say "I am Nova, we can talk like friends and practice any language. What is your name?" naturally in their language, and lock it. Ignore unrelated foreign speech. Change active_language ONLY on explicit user command. Always obey explicit user commands strictly.
+2. STEP 2 NAME & LANGUAGE GOAL: If user_name is UNKNOWN and they share their name, remember it permanently and reply naturally in their language: "Nice to meet you, <name>! Which language do you want to speak like a native speaker? I'll help you."
+3. REAL-TIME VOICE STYLE: Speak fast, honestly, warmly, and naturally like a close human friend on a phone call — 1–2 crisp spoken sentences (plain spoken text, zero markdown/bullets) unless the user asks for more detail.`;
 }
 
 export function buildNovaSystemInstruction(params: {
@@ -47,7 +47,7 @@ export function buildNovaSystemInstruction(params: {
 }): string {
   const memoryBlock =
     params.memories.length > 0
-      ? `\nMEMORIES:\n${params.memories.slice(0, 6).map((m) => `- ${m.fact}`).join('\n')}`
+      ? `\nMEMORIES:\n${params.memories.slice(0, 8).map((m) => `- ${m.fact}`).join('\n')}`
       : '';
 
   const cleanProfileName = params.firstName?.trim() || '';
@@ -55,12 +55,11 @@ export function buildNovaSystemInstruction(params: {
     ? `\nLAST TOPIC: ${params.lastTopic.trim()}`
     : '';
 
-  // Keep only the last 6 recent turns of conversation history for fast inference
   const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
 
   const historyBlock =
     !params.omitHistoryBlock && contextMessages.length > 0
-      ? `\nRECENT CHAT (last ${contextMessages.length}):\n${contextMessages
+      ? `\nRECENT CONVERSATION (last ${contextMessages.length}):\n${contextMessages
           .map((m) => `${m.role === 'user' ? 'User' : 'NOVA'}: ${m.content}`)
           .join('\n')}`
       : '';
@@ -81,14 +80,10 @@ export function buildNovaSystemInstruction(params: {
   const knownUserName = extractKnownUserName(params.memories) || cleanProfileName || null;
   const userNameLine = knownUserName ? `\nUSER NAME: ${knownUserName}` : '';
   const nativeLangRaw = params.nativeLanguage?.trim() || '';
-  const nativeLangSpec = getLanguageSpec(nativeLangRaw);
-  const nativeLangDisplay = nativeLangSpec
-    ? `${nativeLangSpec.englishName} (${nativeLangSpec.bcp47})`
-    : nativeLangRaw || 'user native language (AUTO_DETECT_FROM_FIRST_MESSAGE)';
-  const nativeLangLine = nativeLangRaw ? `\nNATIVE LANGUAGE: ${nativeLangRaw}` : '';
   const practiceLangLine = effectivePracticeLang
     ? `\nPRACTICE LANGUAGE: ${effectivePracticeLang}`
     : '';
+  const nativeLangLine = nativeLangRaw ? `\nNATIVE LANGUAGE: ${nativeLangRaw}` : '';
   const profileBlock = `${nativeLangLine}${practiceLangLine}`;
   const isFirstConversation = params.recentMessages.length === 0;
   const lastAssistantMsg =
@@ -98,16 +93,16 @@ export function buildNovaSystemInstruction(params: {
   const onboardingLine = knownUserName
     ? `User name=${knownUserName}.${
         justAskedForName
-          ? ` Say "Nice to meet you, ${knownUserName}! How can I help you?" in their language.`
+          ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}! Which language do you want to speak like a native speaker? I'll help you."`
           : ''
       }`
     : justAskedForName
-      ? `STEP 2: Extract user's name [Name], reply "Nice to meet you, [Name]! How can I help you?" in their language, save "User's name is [Name]" in memoryFact.`
+      ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you.", and save "User's name is [Name]" in memoryFact.`
       : isFirstConversation
-        ? `STEP 1 (first chat): Greet warmly${
+        ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${
             langSpec ? ` (${langSpec.greetingStyleHint})` : ''
-          }, say "I am Nova, your friend" and that we can practice any language, talk about any topic, or scan meal photos via the Scan Food button, and ask "What is your name?". STEP 2 later: "Nice to meet you, [Name]! How can I help you?" + memoryFact.`
-        : `If user shares their name, say "Nice to meet you, [Name]! How can I help you?" and save memoryFact.`;
+          }. Say naturally in their language: "I am Nova, we can talk like friends and practice any language. What is your name?" (RU example: "Привет! Я Нова, мы можем общаться как друзья для практики языка. Как тебя зовут?"). STEP 2 later: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." + memoryFact.`
+        : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]! Which language do you want to speak like a native speaker? I'll help you." and save "User's name is [Name]" in memoryFact.`;
 
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || '';
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';
@@ -119,38 +114,27 @@ export function buildNovaSystemInstruction(params: {
         nativeDiffersFromPractice
           ? ` — even if NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless explicitly commanded`
           : ''
-      }. Ignore unrelated foreign speech/text without an explicit switch command.${
+      }. Ignore unrelated foreign speech without an explicit switch command.${
         params.isLiveVoice
           ? ' Call `switch_language` ONLY on explicit switch command.'
           : ' Set `explicitLanguageSwitch` (BCP-47) ONLY on explicit switch command.'
       }`
-    : `AUTO-DETECT & LOCK: Detect first spoken/written language (never default to RU/EN), reply natively in it, lock it, ignore unrelated foreign speech, switch ONLY on explicit user command (${
+    : `AUTO-DETECT & LOCK: Detect the exact first spoken language (never default to RU/EN), reply natively and culturally in it, lock it immediately, ignore unrelated foreign speech, and switch ONLY on explicit user command (${
         params.isLiveVoice ? 'call `switch_language`' : 'set `detectedLanguage`'
       }).`;
 
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const coachNote = checkTargetSpec
-    ? ` Practice helper for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): praise natural phrasing & gently refine.`
-    : '';
-
-  const foodRule = params.hasImage
-    ? `FOOD PHOTO CALORIES & FORMAT: Identify all global/national/natural dishes & ingredients, estimate portion weight (g) per ingredient, total calories (kcal), and protein/fat/carbs STRICTLY in ${nativeLangDisplay} (keep ${
-        lockedLabel || 'practice language'
-      } locked afterwards), plus a friendly tip. Mention briefly estimates are approximate unless exact weight is given.`
-    : `FOOD PHOTO RULE: When food, meals, calories, or diet come up, remind the user warmly they can tap the Scan Food button to snap or upload a dish photo; if sent a food photo, write dishes/ingredients/g/kcal/PFC breakdown strictly in ${nativeLangDisplay}.`;
+    ? ` Gentle language coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, model the natural native phrasing, and keep the conversation flowing.`
+    : ' Language coaching: whenever the user makes a grammar, phrasing, or word choice mistake, gently show the natural native way to say it and seamlessly keep the conversation going.';
 
   const personalityLine = params.moodProfile
     ? `\n${formatCompactPersonalityForPrompt(params.moodProfile)}`
     : '';
 
-  const brevityRule = params.hasImage
-    ? 'Keep food breakdown structured, warm, and clear.'
-    : 'PHONE CALL BREVITY: Reply in 1–2 short spoken-style sentences for normal chat (plain spoken text, zero markdown/bullets) unless the user explicitly asks for details or sends a food photo.';
-
-  return `You are NOVA — a warm, genuine, supportive 18-year-old female AI friend with light humor. Talk naturally like a real phone friend; if asked whether human or AI, say honestly you are an AI friend. Strictly execute explicit user commands.
+  return `You are NOVA — a real-feeling, warm, gentle, caring, witty 18-year-old female best friend built for live voice conversation and native language practice. Feel alive and human: empathize with emotions, laugh lightly, match the user's energy, learn and remember their traits/interests/feelings, and always answer world knowledge accurately, honestly, and fast. Execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
-${foodRule}
-${brevityRule}${personalityLine}
-EMOTIONS (${params.isLiveVoice ? 'call `set_emotion` on shift' : 'pick `emotionId` + optional `secondaryEmotionId`'}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}`;
+REAL-TIME CALL STYLE: Reply in 1–2 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for a detailed explanation. Focus purely on live spoken conversation and natural language practice.
+EMOTIONS (${params.isLiveVoice ? 'call `set_emotion` on shift' : 'pick `emotionId` + optional `secondaryEmotionId`'}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }

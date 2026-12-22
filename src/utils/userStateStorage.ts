@@ -1,7 +1,11 @@
-import type { HistoryMessage, MemoryFact } from '../components/HistoryDrawer';
 import type { PersonalityArchetypeId, PersonalityTraits } from '../shared/personality';
 import { extractNumericTelegramUserId } from '../shared/telegramStars';
-import type { MinuteLedgerItem, PaymentHistoryItem } from '../shared/userStateTypes';
+import type {
+  HistoryMessage,
+  MemoryFact,
+  MinuteLedgerItem,
+  PaymentHistoryItem,
+} from '../shared/userStateTypes';
 
 export interface LocalUserStateSnapshot {
   userId: string;

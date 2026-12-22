@@ -47,7 +47,7 @@ function signTestTelegramInitData(botToken: string, userId: number): string {
   return sp.toString();
 }
 
-test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce food photo calories in native_language', () => {
+test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce voice persona, onboarding, and language lock', () => {
   const prompt = buildNovaSystemPrompt({
     native_language: 'ru',
     active_language: 'en-US',
@@ -56,21 +56,18 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce food photo ca
   assert.ok(prompt.includes('native_language=ru'));
   assert.ok(prompt.includes('active_language=en-US'));
   assert.ok(prompt.includes('user_name=Amir'));
-  assert.ok(prompt.includes('1–2 short spoken-style sentences'));
-  assert.ok(prompt.includes('FOOD PHOTO CALORIES'));
-  assert.ok(prompt.includes('strictly in saved native_language (ru)'));
+  assert.ok(prompt.includes('1–2 crisp spoken sentences'));
+  assert.ok(!prompt.toLowerCase().includes('food scanner'));
 
-  const instructionWithImage = buildNovaSystemInstruction({
+  const instruction = buildNovaSystemInstruction({
     memories: [],
     recentMessages: [],
     nativeLanguage: 'ru',
     practiceLanguage: 'en-US',
     lockedLanguage: 'en-US',
-    hasImage: true,
   });
-  assert.ok(instructionWithImage.includes('FOOD PHOTO CALORIES & FORMAT'));
-  assert.ok(instructionWithImage.includes('Russian (ru-RU)'));
-  assert.ok(!instructionWithImage.includes('PHONE CALL BREVITY'));
+  assert.ok(instruction.includes('English (en-US)'));
+  assert.ok(instruction.includes('REAL-TIME CALL STYLE'));
 });
 
 test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers and 3 vision providers with fast text timeouts', () => {
@@ -105,7 +102,7 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
-  assert.ok(providers.includes('gemini:gemini-2.5-flash'));
+  assert.ok(providers.includes('gemini:gemini-3.1-flash-lite'));
   assert.ok(providers.includes('mistral:pixtral-12b-latest'));
   assert.ok(providers.includes('openrouter:openrouter/free'));
   assert.equal(providers[providers.length - 2], 'mistral:pixtral-12b-latest');

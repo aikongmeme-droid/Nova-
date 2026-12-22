@@ -634,7 +634,7 @@ export class SpeechSyncController {
       this.pauseRecognition('PAUSED');
       opts?.onConflictHint?.({
         kind: 'not-allowed',
-        message: 'Microphone permission needed — tap Resume or open Chat.',
+        message: 'Microphone permission needed — tap Resume or Push-to-Talk.',
         retrying: false,
       });
       opts?.onError?.('not-allowed');
@@ -649,8 +649,8 @@ export class SpeechSyncController {
         kind,
         message:
           kind === 'telegram-recording'
-            ? 'Telegram is using the microphone — retrying in a moment or tap Chat.'
-            : 'Microphone busy — retrying in a moment or tap Chat.',
+            ? 'Telegram is releasing the microphone — reconnecting in a moment...'
+            : 'Microphone busy — reconnecting in a moment...',
         retrying: true,
       });
       this.conflictBackoffTimer = window.setTimeout(() => {
@@ -668,15 +668,15 @@ export class SpeechSyncController {
       return;
     }
 
-    // Max retries reached — keep the call alive in PAUSED state so the user can Resume or use Chat
+    // Max retries reached — keep the call alive in PAUSED state so the user can Resume or use Push-to-Talk
     this.pendingConflictBackoffUntilMs = Date.now() + SPEECH_CONFLICT_BACKOFF_MS;
     this.pauseRecognition('PAUSED');
     opts?.onConflictHint?.({
       kind,
       message:
         kind === 'telegram-recording'
-          ? 'Microphone busy in Telegram — tap Resume or continue in Chat.'
-          : 'Microphone unavailable right now — tap Resume or continue in Chat.',
+          ? 'Microphone busy in Telegram — tap Resume or Push-to-Talk.'
+          : 'Microphone unavailable right now — tap Resume or Push-to-Talk.',
       retrying: false,
     });
     opts?.onError?.(kind);
@@ -860,7 +860,7 @@ export class SpeechSyncController {
           this.pauseRecognition('PAUSED');
           opts?.onConflictHint?.({
             kind: 'network',
-            message: 'Speech network interrupted — tap Resume or open Chat.',
+            message: 'Speech network interrupted — tap Resume or Push-to-Talk.',
             retrying: false,
           });
           opts?.onError?.('network');
@@ -1008,7 +1008,7 @@ export class SpeechSyncController {
       this.pauseRecognition('PAUSED');
       opts.onConflictHint?.({
         kind: 'audio-capture',
-        message: 'Microphone busy — tap Resume or continue in Chat.',
+        message: 'Microphone busy — tap Resume or Push-to-Talk.',
         retrying: false,
       });
       opts.onError?.('audio-capture');
@@ -1048,6 +1048,14 @@ export class SpeechSyncController {
     return this.startPersistentRecognition();
   }
 
+  private isTelegramWebViewRuntime(): boolean {
+    if (typeof window === 'undefined') return false;
+    const tg = (window as unknown as { Telegram?: { WebApp?: { initData?: string } } }).Telegram?.WebApp;
+    if (tg?.initData) return true;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    return /telegram/i.test(ua);
+  }
+
   public pauseRecognition(
     targetState: 'THINKING' | 'PROCESSING' | 'SPEAKING' | 'RECOVERING' | 'MICROPHONE_BUSY' | 'MANUAL_FALLBACK' | 'MUTED' | 'PAUSED' = 'THINKING'
   ): void {
@@ -1057,6 +1065,16 @@ export class SpeechSyncController {
     this.clearRestartTimer();
     this.clearConflictBackoffTimer();
     this.pendingConflictBackoffUntilMs = 0;
+
+    // On Android/Telegram WebView, stopping and restarting SpeechRecognition on every turn
+    // triggers repeated microphone permission prompts and "cannot record now as Telegram is recording".
+    // Keep the single persistent instance open during THINKING/SPEAKING turns and gate results logically.
+    const isTransientTurnPause =
+      targetState === 'THINKING' || targetState === 'PROCESSING' || targetState === 'SPEAKING';
+    if (isTransientTurnPause && this.isTelegramWebViewRuntime() && this.recognitionStarted && this.recognition) {
+      return;
+    }
+
     this.stopListeningKeepPersistentInstance();
   }
 

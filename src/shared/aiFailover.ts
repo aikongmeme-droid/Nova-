@@ -1,14 +1,14 @@
 import { clearProviderQuotaForTests } from './providerQuota';
 
 export const GEMINI_CHAT_MODELS = [
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
-  'gemma-3-27b-it',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
-export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const GEMINI_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
 export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 export const GROQ_CHAT_MODELS = [
@@ -434,7 +434,7 @@ export function filterActiveAiAttempts<
 /**
  * Builds the strict sequential single-key failover chain (never parallel, no multi-account key pools):
  * 1. Gemini cascade FIRST using strictly ONE `GEMINI_API_KEY`:
- *    `gemini-2.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> `gemma-3-27b-it`
+ *    `gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite` -> `gemini-flash-lite-latest`
  * 2. Groq cascade SECOND using strictly ONE `GROQ_API_KEY`:
  *    `llama-3.1-8b-instant` -> `llama-3.3-70b-versatile` -> `openai/gpt-oss-20b` -> `qwen/qwen3-32b`
  */
@@ -588,9 +588,9 @@ export function buildAiVisionAttempts(
       ...(explicitGeminiModel && !explicitGeminiModel.toLowerCase().startsWith('gemma-')
         ? [explicitGeminiModel]
         : []),
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemma-3-27b-it',
+      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemini-flash-lite-latest',
     ];
     const seen = new Set<string>();
     const labels: Array<GeminiAttemptTarget['label']> = [
@@ -658,8 +658,8 @@ export function buildAiVisionAttempts(
 
 /**
  * Builds the fast ordered failover chain for Gemini TTS synthesis using single `GEMINI_API_KEY`:
- * 1. Primary TTS model (`gemini-3.8-flash-lite-tts`).
- * 2. Fallback TTS model (`gemini-3.8-flash-tts`) on the same key if distinct.
+ * 1. Primary TTS model (`gemini-2.5-flash-preview-tts`).
+ * 2. Fallback TTS model (`gemini-3.8-flash-lite-tts`) on the same key if distinct.
  */
 export function buildAiTtsAttempts(
   env: AiFailoverEnvConfig,
@@ -1018,9 +1018,10 @@ export function extractProviderReplyText(payload: unknown): string {
     return arr
       .map((part) => {
         if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && 'text' in part) {
-          const txt = (part as { text?: unknown }).text;
-          return typeof txt === 'string' ? txt : '';
+        if (part && typeof part === 'object') {
+          const rec = part as { text?: unknown; thought?: unknown };
+          if (rec.thought === true) return '';
+          if (typeof rec.text === 'string') return rec.text;
         }
         return '';
       })
