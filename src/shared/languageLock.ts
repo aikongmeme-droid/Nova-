@@ -893,7 +893,7 @@ export function detectExplicitLanguageSwitch(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  if (!SWITCH_INTENT_REGEX.test(trimmed) && !SWITCH_COMMAND_WORDS_REGEX.test(trimmed)) {
+  if (!SWITCH_INTENT_REGEX.test(trimmed)) {
     return null;
   }
 
@@ -1438,4 +1438,80 @@ export function resolveInitialSpeechHintLang(params: {
   if (browser) return browser;
   return 'en-US';
 }
+
+/**
+ * Resolves the active reply/TTS language for a live RU+EN (and multilingual) phone-call turn.
+ * Priority:
+ * 1. Explicit user command to switch languages ("switch to English", "говори по-русски", etc.)
+ * 2. Clear language of the user's actual spoken utterance in the current turn (Cyrillic -> ru-RU, Latin English -> en-US)
+ * 3. Model-reported language when non-ambiguous
+ * 4. Existing conversation language or browser hint (never blindly drops RU/EN speech)
+ */
+export function resolveVoiceCallReplyLanguage(params: {
+  userText?: string | null;
+  currentLanguage?: string | null;
+  modelDetectedLanguage?: string | null;
+  explicitSwitchLanguage?: string | null;
+  fallbackLanguage?: string | null;
+}): {
+  language: string;
+  didSwitch: boolean;
+  reason: 'explicit-command' | 'current-utterance' | 'model' | 'previous' | 'default';
+} {
+  const current = normalizeToBcp47(params.currentLanguage);
+  const fallback = normalizeToBcp47(params.fallbackLanguage) || 'en-US';
+  const text = (params.userText || '').trim();
+
+  if (text) {
+    const explicitCmd = detectExplicitLanguageSwitch(text);
+    if (explicitCmd) {
+      return {
+        language: explicitCmd,
+        didSwitch: explicitCmd !== current,
+        reason: 'explicit-command',
+      };
+    }
+  }
+
+  const modelExplicit = normalizeToBcp47(params.explicitSwitchLanguage);
+  if (modelExplicit) {
+    return {
+      language: modelExplicit,
+      didSwitch: modelExplicit !== current,
+      reason: 'explicit-command',
+    };
+  }
+
+  if (text && !isAmbiguousShortUtterance(text)) {
+    const detected = inferDominantLanguageWithConfidence(text);
+    if (detected.language) {
+      const hasCyrillic = /[\u0400-\u04FF]/.test(text);
+      const hasLatin = /[a-zA-Z]/.test(text);
+      // Strong real-script detection for RU/EN live calls even on medium phrases
+      if (detected.confident || (hasCyrillic && !hasLatin) || (hasLatin && !hasCyrillic && text.length >= 6)) {
+        return {
+          language: detected.language,
+          didSwitch: Boolean(current && getBaseLang(detected.language) !== getBaseLang(current)),
+          reason: 'current-utterance',
+        };
+      }
+    }
+  }
+
+  const fromModel = normalizeToBcp47(params.modelDetectedLanguage);
+  if (fromModel) {
+    return {
+      language: fromModel,
+      didSwitch: Boolean(current && getBaseLang(fromModel) !== getBaseLang(current)),
+      reason: 'model',
+    };
+  }
+
+  if (current) {
+    return { language: current, didSwitch: false, reason: 'previous' };
+  }
+
+  return { language: fallback, didSwitch: false, reason: 'default' };
+}
+
 

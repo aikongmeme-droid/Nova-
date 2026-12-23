@@ -229,6 +229,9 @@ export interface SpeechSpeakResult {
   reason: 'ended' | 'error' | 'start-timeout' | 'cancelled' | 'unsupported';
   errorCode?: string;
   errorMessage?: string;
+  resolvedLang?: string;
+  voiceName?: string;
+  voiceLang?: string;
 }
 
 export const DEFAULT_TTS_START_TIMEOUT_MS = 800;
@@ -1510,6 +1513,8 @@ export class SpeechSyncController {
 
       let safetyTimer = 0;
       let startWatchdogTimer = 0;
+      let chosenVoiceName: string | undefined;
+      let chosenVoiceLang: string | undefined;
 
       const finish = (
         fromCancel: boolean,
@@ -1540,6 +1545,9 @@ export class SpeechSyncController {
           completed: reason === 'ended',
           didStart,
           reason,
+          resolvedLang: targetLang,
+          ...(chosenVoiceName ? { voiceName: chosenVoiceName } : {}),
+          ...(chosenVoiceLang ? { voiceLang: chosenVoiceLang } : {}),
           ...(errorCode ? { errorCode } : {}),
           ...(errorMessage ? { errorMessage } : {}),
         });
@@ -1611,6 +1619,8 @@ export class SpeechSyncController {
             if (voice) {
               utterance.voice = voice;
               utterance.lang = voice.lang || targetLang;
+              chosenVoiceName = voice.name || undefined;
+              chosenVoiceLang = voice.lang || targetLang;
               const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
               if (chosenUri && chosenUri !== this.lockedDeviceVoiceURI) {
                 this.lockedDeviceVoiceURI = chosenUri;
@@ -1694,7 +1704,11 @@ export class SpeechSyncController {
       this.loopState = 'IDLE';
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore WebView cancel failures
+      }
     }
   }
 }

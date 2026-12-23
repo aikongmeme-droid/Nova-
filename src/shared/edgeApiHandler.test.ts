@@ -601,3 +601,105 @@ test('POST /api/tts falls back to Cloudflare Workers AI @cf/deepgram/aura-1 with
   assert.equal(data.voiceId, 'asteria');
   assert.ok(data.audioBase64.length > 0);
 });
+
+test('POST /api/chat returns structured diagnostics (skippedProviders, model, ttsLanguage) and allows long RU voice turns without dropping speech', async () => {
+  const env: EdgeApiEnv = {
+    NOVA: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-diag',
+    GEMINI_API_KEY: 'diag-gem-key',
+  };
+  const sess = await createAuthedSession(env);
+  const longRussianPhrase =
+    'Привет Нова, расскажи пожалуйста очень подробно как мне лучше подготовиться к длинному собеседованию на английском языке, ' +
+    'чтобы я не волновался и говорил уверенно, ведь у меня завтра важная встреча с командой из Лондона и я хочу красиво представиться, ' +
+    'рассказать про свой опыт разработки веб-приложений, работу с голосовыми интерфейсами и решение сложных технических задач в сжатые сроки, ' +
+    'а ещё помоги потренировать ответы на каверзные вопросы про сильные и слабые стороны, планы на ближайшие три года и мотивацию присоединиться именно к этой компании. ' +
+    'Я действительно очень ценю нашу практику и хочу говорить свободно и естественно как носитель языка.';
+  assert.ok(longRussianPhrase.length > 600);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const urlStr = String(input);
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      transcript: longRussianPhrase,
+                      reply: 'Привет! Давай спокойно отрепетируем твоё представление по шагам.',
+                      emotionId: 'warmwelcome',
+                      detectedLanguage: 'en-US', // intentionally mismatched model tag to verify script-based TTS routing!
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await handleEdgeApiRequest(
+      new Request('https://nova.example.com/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sess.sessionToken,
+        },
+        body: JSON.stringify({
+          userId: sess.userId,
+          isVoiceSession: true,
+          lockedLanguage: 'en-US',
+          textInput: longRussianPhrase,
+          generateVoice: false,
+          deferPersistence: true,
+        }),
+      }),
+      env
+    );
+    assert.ok(res);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      reply: string;
+      replyLanguage: string;
+      lockedLanguage: string;
+      diagnostics: {
+        detectedInputLanguage: string;
+        provider: string;
+        model: string | null;
+        skippedProviders: Array<{ provider: string; reason: string }>;
+        ttsLanguage: string;
+        ttsEngine: string;
+      };
+    };
+    assert.equal(json.ok, true);
+    assert.equal(json.replyLanguage, 'ru-RU');
+    assert.equal(json.lockedLanguage, 'ru-RU');
+    assert.equal(json.diagnostics.detectedInputLanguage, 'ru-RU');
+    assert.equal(json.diagnostics.provider, 'gemini');
+    assert.ok(json.diagnostics.model);
+    assert.equal(json.diagnostics.ttsLanguage, 'ru-RU');
+    assert.ok(
+      json.diagnostics.skippedProviders.some(
+        (s) => s.provider === 'groq' && s.reason === 'missing_key'
+      )
+    );
+    assert.ok(
+      json.diagnostics.skippedProviders.some(
+        (s) => s.provider === 'mistral' && s.reason === 'missing_key'
+      )
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

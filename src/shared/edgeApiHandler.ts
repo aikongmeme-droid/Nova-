@@ -16,7 +16,11 @@ import {
   getEmotionSpec,
   inferEmotionFromText,
 } from './emotions';
-import { MAX_USER_MESSAGE_LENGTH, sanitizeUserMessage } from './inputFilter';
+import {
+  MAX_USER_MESSAGE_LENGTH,
+  MAX_VOICE_MESSAGE_LENGTH,
+  sanitizeUserMessage,
+} from './inputFilter';
 import { evaluateServerChatRateLimit } from './chatRateLimit';
 import {
   detectExplicitLanguageSwitch,
@@ -26,6 +30,7 @@ import {
   normalizeToBcp47,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
+  resolveVoiceCallReplyLanguage,
 } from './languageLock';
 import {
   extractExplicitRememberFact,
@@ -2524,7 +2529,9 @@ async function callAiChatWithFallbackEdge(params: {
 }): Promise<{
   output: EdgeChatTurnOutput;
   usedProvider: 'gemini' | 'groq' | 'mistral' | 'cloudflare-ai' | 'openrouter' | 'cohere';
+  usedModel?: string;
   usedKey: 'key1' | 'key2';
+  skippedProviders?: Array<{ provider: string; model?: string; reason: string }>;
 }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
@@ -2608,12 +2615,41 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
         : 'AI keys are not configured on the server.'
     );
   }
+  const skippedProviders: Array<{ provider: string; model?: string; reason: string }> = [];
+  const providerKeyPresence: Array<{ provider: AiProviderId; present: boolean }> = [
+    { provider: 'groq', present: Boolean(params.env.GROQ_API_KEY?.trim()) },
+    { provider: 'gemini', present: Boolean(params.env.GEMINI_API_KEY?.trim()) },
+    { provider: 'mistral', present: Boolean(params.env.MISTRAL_API_KEY?.trim()) },
+    { provider: 'openrouter', present: Boolean(params.env.OPENROUTER_API_KEY?.trim()) },
+    { provider: 'cohere', present: Boolean(params.env.COHERE_API_KEY?.trim()) },
+    { provider: 'cloudflare-ai', present: Boolean(params.env.AI && typeof params.env.AI.run === 'function') },
+  ];
+  for (const entry of providerKeyPresence) {
+    if (!entry.present) {
+      skippedProviders.push({ provider: entry.provider, reason: 'missing_key' });
+    }
+  }
+
   let activeAttempts = filterActiveAiAttempts(rawAttempts);
+  if (rawAttempts.length > activeAttempts.length) {
+    const activeSet = new Set(activeAttempts.map((a) => `${a.provider}:${a.model}`));
+    for (const a of rawAttempts) {
+      if (!activeSet.has(`${a.provider}:${a.model}`)) {
+        skippedProviders.push({ provider: a.provider, model: a.model, reason: 'cooldown' });
+      }
+    }
+  }
   if (params.kv) {
     const cooledFlags = await Promise.all(
       activeAttempts.map((a) => isEdgeProviderCoolingDown(params.kv, a.provider, a.model))
     );
-    const nonCooled = activeAttempts.filter((_a, idx) => !cooledFlags[idx]);
+    const nonCooled = activeAttempts.filter((a, idx) => {
+      if (cooledFlags[idx]) {
+        skippedProviders.push({ provider: a.provider, model: a.model, reason: 'cooldown_kv' });
+        return false;
+      }
+      return true;
+    });
     if (nonCooled.length > 0) {
       activeAttempts = nonCooled;
     }
@@ -2728,7 +2764,13 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
         markEdgeTurnSuccess('gemini', attempt.model);
-        return { output, usedProvider: 'gemini', usedKey: attempt.usedKey };
+        return {
+          output,
+          usedProvider: 'gemini',
+          usedModel: attempt.model,
+          usedKey: attempt.usedKey,
+          skippedProviders,
+        };
       }
 
       if (attempt.provider === 'groq') {
@@ -2758,7 +2800,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
               fallbackLang
             ),
             usedProvider: 'groq',
+            usedModel: attempt.model,
             usedKey: attempt.usedKey,
+            skippedProviders,
           };
         }
 
@@ -2789,7 +2833,13 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
         markEdgeTurnSuccess('groq', attempt.model);
-        return { output, usedProvider: 'groq', usedKey: attempt.usedKey };
+        return {
+          output,
+          usedProvider: 'groq',
+          usedModel: attempt.model,
+          usedKey: attempt.usedKey,
+          skippedProviders,
+        };
       }
 
       if (attempt.provider === 'mistral') {
@@ -2818,7 +2868,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             fallbackLang
           ),
           usedProvider: 'mistral',
+          usedModel: attempt.model,
           usedKey: attempt.usedKey,
+          skippedProviders,
         };
       }
 
@@ -2844,7 +2896,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             fallbackLang
           ),
           usedProvider: 'cloudflare-ai',
+          usedModel: attempt.model,
           usedKey: attempt.usedKey,
+          skippedProviders,
         };
       }
 
@@ -2874,7 +2928,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             fallbackLang
           ),
           usedProvider: 'openrouter',
+          usedModel: attempt.model,
           usedKey: attempt.usedKey,
+          skippedProviders,
         };
       }
 
@@ -2899,7 +2955,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           fallbackLang
         ),
         usedProvider: 'cohere',
+        usedModel: attempt.model,
         usedKey: attempt.usedKey,
+        skippedProviders,
       };
     } catch (err) {
       lastError = err;
@@ -2932,6 +2990,15 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           ? (err as { status?: unknown }).status
           : undefined;
       const errMsg = err instanceof Error ? err.message : String(err || '');
+      const skipOutcome = classifyTelemetryOutcome(err);
+      skippedProviders.push({
+        provider: attempt.provider,
+        model: attempt.model,
+        reason:
+          typeof errStatus === 'number'
+            ? `${skipOutcome}:${errStatus}`
+            : skipOutcome,
+      });
       if (errStatus === 429 || /\b429\b/.test(errMsg)) {
         sameProvider429Count += 1;
       }
@@ -4371,8 +4438,20 @@ export async function handleEdgeApiRequest(
       }
     }
 
+    const ttsEngine = audioBase64
+      ? voiceId === CLOUDFLARE_AI_TTS_SPEAKER
+        ? 'server:aura-1'
+        : `server:${voiceId}`
+      : 'device';
+    console.info('[NOVA TTS]', {
+      language,
+      engine: ttsEngine,
+      textLength: text.length,
+    });
     return edgeJsonResponse({
       audioBase64,
+      ttsLanguage: language,
+      ttsEngine,
       mimeType,
       voiceId: audioBase64 ? voiceId : DEFAULT_NOVA_VOICE_NAME,
       language,
@@ -4576,12 +4655,15 @@ export async function handleEdgeApiRequest(
         );
       }
 
-      const sanitizedInput = rawText ? sanitizeUserMessage(rawText) : null;
+      const maxAllowedLength = isVoiceTurn ? MAX_VOICE_MESSAGE_LENGTH : MAX_USER_MESSAGE_LENGTH;
+      const sanitizedInput = rawText
+        ? sanitizeUserMessage(rawText, { maxLength: maxAllowedLength })
+        : null;
       if (sanitizedInput?.tooLong) {
         return edgeJsonResponse({
           ok: false,
           code: 'MESSAGE_TOO_LONG',
-          error: `Message is too long (max ${MAX_USER_MESSAGE_LENGTH} characters). Please shorten it a bit.`,
+          error: `Message is too long (max ${maxAllowedLength} characters). Please shorten it a bit.`,
           minutesDeducted: false,
           mode: resolveNovaMode(balanceNow),
           balance: balanceNow,
@@ -4724,6 +4806,16 @@ export async function handleEdgeApiRequest(
       }
 
       const explicitSwitch = detectExplicitLanguageSwitch(userMsgText);
+      const isLiveVoiceTextTurn = isVoiceTurn && !isAudioOnlyTurn && Boolean(cleanText);
+      const voiceTurnLang = isLiveVoiceTextTurn
+        ? resolveVoiceCallReplyLanguage({
+            userText: cleanText,
+            currentLanguage: effectiveLockedLang || null,
+            modelDetectedLanguage: ai.detectedLanguage,
+            explicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
+            fallbackLanguage: effectiveNativeLang || 'en-US',
+          })
+        : null;
       const langState =
         hasImage && !explicitSwitch && !ai.explicitLanguageSwitch
           ? {
@@ -4732,20 +4824,27 @@ export async function handleEdgeApiRequest(
               didSwitch: false,
               shouldIgnoreForeignSpeech: false,
             }
-          : transcriptCheck.valid
-            ? resolveNextConversationLanguage({
-                currentLanguage: effectiveLockedLang || null,
-                userText: transcriptCheck.cleanText,
-                modelDetectedLanguage: ai.detectedLanguage,
-                modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
-                allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
-              })
-            : {
-                language: effectiveLockedLang || null,
-                lockedLanguage: effectiveLockedLang || null,
-                didSwitch: false,
+          : voiceTurnLang
+            ? {
+                language: voiceTurnLang.language,
+                lockedLanguage: voiceTurnLang.language,
+                didSwitch: voiceTurnLang.didSwitch,
                 shouldIgnoreForeignSpeech: false,
-              };
+              }
+            : transcriptCheck.valid
+              ? resolveNextConversationLanguage({
+                  currentLanguage: effectiveLockedLang || null,
+                  userText: transcriptCheck.cleanText,
+                  modelDetectedLanguage: ai.detectedLanguage,
+                  modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
+                  allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
+                })
+              : {
+                  language: effectiveLockedLang || null,
+                  lockedLanguage: effectiveLockedLang || null,
+                  didSwitch: false,
+                  shouldIgnoreForeignSpeech: false,
+                };
 
       if (isAudioOnlyTurn && langState.shouldIgnoreForeignSpeech) {
         return edgeJsonResponse({
@@ -4822,6 +4921,13 @@ export async function handleEdgeApiRequest(
         archetypeId: effectiveArchetype,
       });
 
+      const now = Date.now();
+      const effectiveLang =
+        langState.lockedLanguage || normalizeToBcp47(ai.detectedLanguage) || 'en-US';
+      const replyLang =
+        hasImage && !langState.didSwitch
+          ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(ai.detectedLanguage) || effectiveLang
+          : resolveMessagePlaybackLanguage(ai.reply || '', ai.detectedLanguage || effectiveLang, effectiveLang);
       const canSpeakVoice =
         Boolean(body.generateVoice) &&
         formatRecordBalance(record).totalSecondsRemaining > 0;
@@ -4835,19 +4941,22 @@ export async function handleEdgeApiRequest(
           (await callGeminiTtsEdge({
             env,
             text: ai.reply,
-            language: langState.lockedLanguage || ai.detectedLanguage,
+            language: replyLang,
             styleDirective: voiceProsody.ttsStyleDirective,
             voiceName: DEFAULT_NOVA_VOICE_NAME,
           })) || undefined;
       }
-
-      const now = Date.now();
-      const effectiveLang =
-        langState.lockedLanguage || normalizeToBcp47(ai.detectedLanguage) || 'en-US';
-      const replyLang =
-        hasImage && !langState.didSwitch
-          ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(ai.detectedLanguage) || effectiveLang
-          : effectiveLang;
+      const inlineTtsEngine = audioBase64 ? `server:${DEFAULT_NOVA_VOICE_NAME}` : 'device';
+      console.info('[NOVA TURN]', {
+        inputLang: voiceTurnLang?.language || ai.detectedLanguage || effectiveLang,
+        inputReason: voiceTurnLang?.reason || 'lock',
+        userTextPreview: userMsgText.slice(0, 120),
+        provider: chatTurnResult.usedProvider,
+        model: chatTurnResult.usedModel || null,
+        skippedProviders: chatTurnResult.skippedProviders || [],
+        ttsLanguage: replyLang,
+        ttsEngine: inlineTtsEngine,
+      });
       if (isFirstTurnAutoDetect && effectiveLang && (!record.native_language || record.native_language === 'en')) {
         record.native_language = effectiveLang;
         record.nativeLanguage = effectiveLang;
@@ -4968,6 +5077,15 @@ export async function handleEdgeApiRequest(
           payments: record.payments,
           minuteLedger: record.minuteLedger,
           balanceHistory: record.minuteLedger,
+          diagnostics: {
+            detectedInputLanguage: voiceTurnLang?.language || ai.detectedLanguage || effectiveLang,
+            userText: userMsgText,
+            provider: chatTurnResult.usedProvider,
+            model: chatTurnResult.usedModel || null,
+            skippedProviders: chatTurnResult.skippedProviders || [],
+            ttsLanguage: replyLang,
+            ttsEngine: inlineTtsEngine,
+          },
         },
         200
       );

@@ -767,8 +767,8 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
     };
     assert.equal(chatJson.ok, true);
     assert.equal(chatJson.lockedLanguage, 'en-US');
-    assert.ok(capturedSysPrompt.includes('STRICT LOCKED LANGUAGE (English (en-US)'));
-    assert.ok(capturedSysPrompt.includes('NEVER switch replies into their native language'));
+    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+    assert.ok(capturedSysPrompt.includes('Russian/Cyrillic -> Russian; English/Latin -> English'));
   } finally {
     globalThis.fetch = originalFetch;
   }

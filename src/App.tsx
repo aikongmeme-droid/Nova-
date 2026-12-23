@@ -17,12 +17,12 @@ import {
   selectEditorialThinkingEmotion,
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
-import { sanitizeUserMessage } from './shared/inputFilter';
+import { MAX_VOICE_MESSAGE_LENGTH, sanitizeUserMessage } from './shared/inputFilter';
 import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
 import {
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
-  resolveNextConversationLanguage,
+  resolveVoiceCallReplyLanguage,
 } from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -236,6 +236,8 @@ export default function App() {
   const lastTopicRef = useRef<string | null>(null);
   const audioPulseTimerRef = useRef<number | null>(null);
   const voiceSessionSeqRef = useRef<number>(0);
+  const turnSeqRef = useRef<number>(0);
+  const activeTurnAbortRef = useRef<AbortController | null>(null);
   const statusRef = useRef<NovaVoiceStatus>('idle');
   const voiceStateRef = useRef<VoiceLoopState>('IDLE');
   const isActiveRef = useRef<boolean>(false);
@@ -542,6 +544,9 @@ export default function App() {
         audioPulseTimerRef.current = null;
       }
 
+      turnSeqRef.current += 1;
+      activeTurnAbortRef.current?.abort();
+      activeTurnAbortRef.current = null;
       fallbackRecorderRef.current.cancel();
       speechSyncRef.current.stopRecognition();
       speechSyncRef.current.cancelSynthesis();
@@ -1393,6 +1398,14 @@ export default function App() {
       const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
         identityRef.current;
       const turnSessionSeq = voiceSessionSeqRef.current;
+      const myTurnSeq = ++turnSeqRef.current;
+      activeTurnAbortRef.current?.abort();
+      const turnAbort = new AbortController();
+      activeTurnAbortRef.current = turnAbort;
+      const turnTimeoutMs = payload.imageBase64 ? 26000 : 20000;
+      const turnTimeoutId = window.setTimeout(() => {
+        turnAbort.abort();
+      }, turnTimeoutMs);
       const turnLangVersion = practiceLanguageVersionRef.current;
       if (payload.fromVoiceSession) {
         dispatchVoiceEvent({ type: 'RECOGNITION_TRANSCRIPT' });
@@ -1404,14 +1417,26 @@ export default function App() {
 
       const isFirstTurn = historyRef.current.length === 0 && !lockedLanguageRef.current;
       const requestLockedLang = lockedLanguageRef.current || null;
+      const detectedUtteranceLang =
+        payload.fromVoiceSession && payload.textInput
+          ? resolveVoiceCallReplyLanguage({
+              userText: payload.textInput,
+              currentLanguage: requestLockedLang,
+              fallbackLanguage:
+                nativeLanguageRef.current ||
+                (typeof navigator !== 'undefined' ? navigator.language : null) ||
+                'en-US',
+            }).language
+          : null;
       const fallbackSpeakLang =
+        detectedUtteranceLang ||
         requestLockedLang ||
         resolveInitialSpeechHintLang({
           nativeLanguage: nativeLanguageRef.current,
           browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
           historyCount: historyRef.current.length,
         });
-      const hintLanguage = requestLockedLang || fallbackSpeakLang;
+      const hintLanguage = detectedUtteranceLang || requestLockedLang || fallbackSpeakLang;
       // Fast path: request inline server TTS on the SAME /api/chat round-trip whenever
       // voice is active and not explicitly locked to device-only synthesis.
       const shouldGenerateServerVoice =
@@ -1448,15 +1473,15 @@ export default function App() {
               'Content-Type': 'application/json',
               ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
             },
-            signal: AbortSignal.timeout(payload.imageBase64 ? 26000 : 20000),
+            signal: turnAbort.signal,
             body: JSON.stringify({
               userId,
               telegram_user_id: telegramUserId,
               tgInitData,
               tzOffsetMinutes,
               hintLanguage,
-              lockedLanguage: requestLockedLang,
-              practiceLanguage: requestLockedLang,
+              lockedLanguage: detectedUtteranceLang || requestLockedLang,
+              practiceLanguage: detectedUtteranceLang || requestLockedLang,
               isFirstTurn,
               isVoiceSession: Boolean(payload.fromVoiceSession),
               isChatVoiceNote: Boolean(payload.isChatVoiceNote),
@@ -1485,7 +1510,18 @@ export default function App() {
               elapsedSeconds: payload.fromVoiceSession ? 0 : payload.elapsedSeconds,
             }),
           });
-        } catch {
+        } catch (fetchErr) {
+          if (
+            myTurnSeq !== turnSeqRef.current ||
+            (fetchErr instanceof DOMException && fetchErr.name === 'AbortError' && turnAbort.signal.aborted && !isActiveRef.current)
+          ) {
+            refundFailedHeldTurnSeconds();
+            return null;
+          }
+          if (myTurnSeq !== turnSeqRef.current) {
+            refundFailedHeldTurnSeconds();
+            return null;
+          }
           refundFailedHeldTurnSeconds();
           const baseLang = (fallbackSpeakLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
@@ -1517,6 +1553,11 @@ export default function App() {
             applyEmotionState('friendlysmile');
           }
           return null;
+        } finally {
+          window.clearTimeout(turnTimeoutId);
+          if (activeTurnAbortRef.current === turnAbort) {
+            activeTurnAbortRef.current = null;
+          }
         }
 
         const rawResponseText = await res.text().catch(() => '');
@@ -1593,6 +1634,10 @@ export default function App() {
         if (trackVoiceBilling) {
           inFlightTurnCountRef.current = Math.max(0, inFlightTurnCountRef.current - 1);
         }
+      }
+
+      if (myTurnSeq !== turnSeqRef.current) {
+        return null;
       }
 
       if (data.balance) {
@@ -1749,8 +1794,23 @@ export default function App() {
         }
       };
 
-      const replyLang =
-        data.lockedLanguage || lockedLanguageRef.current || data.detectedLanguage || 'en-US';
+      const replyLang = resolveMessagePlaybackLanguage(
+        data.reply || '',
+        data.replyLanguage || data.detectedLanguage || data.lockedLanguage,
+        detectedUtteranceLang || lockedLanguageRef.current || 'en-US'
+      );
+      if (data.diagnostics) {
+        console.info('[NOVA VOICE]', {
+          turnSeq: myTurnSeq,
+          detectedInputLanguage: data.diagnostics.detectedInputLanguage,
+          userText: data.diagnostics.userText,
+          provider: data.diagnostics.provider,
+          model: data.diagnostics.model,
+          skippedProviders: data.diagnostics.skippedProviders,
+          replyLanguage: replyLang,
+          serverTtsEngine: data.diagnostics.ttsEngine,
+        });
+      }
       if (data.reply) {
         lastAiReplyRef.current = {
           text: data.reply,
@@ -1780,7 +1840,9 @@ export default function App() {
 
         const playbackPromise = (async () => {
           const canKeepPlaying = () =>
-            isActiveRef.current && voiceSessionSeqRef.current === turnSessionSeq;
+            isActiveRef.current &&
+            voiceSessionSeqRef.current === turnSessionSeq &&
+            turnSeqRef.current === myTurnSeq;
           const handleSubtitleAndEmotionProgress = (progress: number) => {
             onPlaybackProgress(progress);
             if (voiceSessionSeqRef.current === turnSessionSeq) {
@@ -1819,7 +1881,13 @@ export default function App() {
               canKeepPlaying,
               handleSubtitleAndEmotionProgress
             );
-            if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq) {
+            if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
+              console.info('[NOVA TTS PLAYBACK]', {
+                turnSeq: myTurnSeq,
+                engine: data.diagnostics?.ttsEngine || `server:${NOVA_TENDER_VOICE_NAME}`,
+                targetLang: replyLang,
+                mode: 'inline',
+              });
               lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
@@ -1835,7 +1903,13 @@ export default function App() {
               canKeepPlaying,
               handleSubtitleAndEmotionProgress
             );
-            if (playedServer && voiceSessionSeqRef.current === turnSessionSeq) {
+            if (playedServer && voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
+              console.info('[NOVA TTS PLAYBACK]', {
+                turnSeq: myTurnSeq,
+                engine: 'server:/api/tts',
+                targetLang: replyLang,
+                mode: 'fallback',
+              });
               lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
@@ -1875,7 +1949,16 @@ export default function App() {
                 didStart: false,
                 reason: 'unsupported' as const,
                 errorMessage: 'No device voice installed',
+                resolvedLang: replyLang,
               };
+          console.info('[NOVA TTS PLAYBACK]', {
+            turnSeq: myTurnSeq,
+            engine: speakResult.didStart ? 'device' : 'none',
+            targetLang: replyLang,
+            voiceName: 'voiceName' in speakResult ? speakResult.voiceName : undefined,
+            voiceLang: 'voiceLang' in speakResult ? speakResult.voiceLang : undefined,
+            reason: speakResult.reason,
+          });
 
           if (
             !speakResult.completed &&
@@ -1914,6 +1997,7 @@ export default function App() {
           if (
             isActiveRef.current &&
             voiceSessionSeqRef.current === turnSessionSeq &&
+            turnSeqRef.current === myTurnSeq &&
             statusRef.current !== 'muted' &&
             statusRef.current !== 'paused' &&
             statusRef.current !== 'microphone_busy'
@@ -2094,6 +2178,9 @@ export default function App() {
       finalSilenceMs: FAST_END_OF_SPEECH_MS,
       onInterrupt: () => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        turnSeqRef.current += 1;
+        activeTurnAbortRef.current?.abort();
+        activeTurnAbortRef.current = null;
         speechSyncRef.current.cancelSynthesis();
         stopFallbackAudio();
         inFlightVoiceTurnRef.current = false;
@@ -2165,7 +2252,9 @@ export default function App() {
           return;
         }
         if (inFlightVoiceTurnRef.current) return;
-        const { valid, cleanText } = sanitizeUserMessage(rawTranscript);
+        const { valid, cleanText } = sanitizeUserMessage(rawTranscript, {
+          maxLength: MAX_VOICE_MESSAGE_LENGTH,
+        });
         if (!valid) return;
 
         const nowMs = Date.now();
@@ -2178,25 +2267,35 @@ export default function App() {
         }
         lastVoiceTranscriptRef.current = { text: cleanText, at: nowMs };
 
-        // Enforce language lock strictly ONLY after Turn 1 has locked onto user's language
-        if (lockedLanguageRef.current && historyRef.current.length > 0) {
-          const langCheck = resolveNextConversationLanguage({
-            currentLanguage: lockedLanguageRef.current,
-            userText: cleanText,
+        // Seamless RU+EN (and multilingual) voice detection: NEVER silently drop the user's speech
+        const utteranceLangInfo = resolveVoiceCallReplyLanguage({
+          userText: cleanText,
+          currentLanguage: lockedLanguageRef.current,
+          fallbackLanguage:
+            nativeLanguageRef.current ||
+            (typeof navigator !== 'undefined' ? navigator.language : null) ||
+            initialSpeechLang,
+        });
+        if (utteranceLangInfo.didSwitch) {
+          console.info('[NOVA VOICE] switched listening lang', {
+            from: lockedLanguageRef.current,
+            to: utteranceLangInfo.language,
+            reason: utteranceLangInfo.reason,
           });
-          if (langCheck.shouldIgnoreForeignSpeech) {
-            showMicPermissionToast(
-              `Listening in ${lockedLanguageRef.current} — say "switch language" to change.`
-            );
-            return;
-          }
+          speechSyncRef.current.setLanguage(utteranceLangInfo.language);
         }
+        console.info('[NOVA VOICE] heard', {
+          lang: utteranceLangInfo.language,
+          reason: utteranceLangInfo.reason,
+          text: cleanText,
+        });
 
         setUserSubtitleText(cleanText);
         speechSyncRef.current.pauseRecognition('THINKING');
         inFlightVoiceTurnRef.current = true;
         setAudioLevel(0);
         syncStatus('thinking');
+        const expectedTurnSeqAfterStart = turnSeqRef.current + 1;
 
         void (async () => {
           try {
@@ -2214,26 +2313,30 @@ export default function App() {
               awaitPlayback: true,
             });
           } catch {
-            showMicPermissionToast('Voice turn failed — please try speaking again.');
+            if (turnSeqRef.current === expectedTurnSeqAfterStart) {
+              showMicPermissionToast('Voice turn failed — please try speaking again.');
+            }
           } finally {
-            inFlightVoiceTurnRef.current = false;
-            if (
-              isActiveRef.current &&
-              voiceSessionSeqRef.current === mySeq &&
-              balanceRef.current.totalSecondsRemaining > 0 &&
-              statusRef.current !== 'muted' &&
-              statusRef.current !== 'paused' &&
-              statusRef.current !== 'microphone_busy'
-            ) {
-              silenceTrackerRef.current.onVoiceActivity();
-              if (voiceModeRef.current === 'manual_fallback') {
-                syncStatus('manual_fallback');
-              } else {
-                syncStatus('listening');
-                applyEmotionState('activelistening');
-                speechSyncRef.current.resumeRecognition(
-                  lockedLanguageRef.current || initialSpeechLang
-                );
+            if (turnSeqRef.current <= expectedTurnSeqAfterStart) {
+              inFlightVoiceTurnRef.current = false;
+              if (
+                isActiveRef.current &&
+                voiceSessionSeqRef.current === mySeq &&
+                balanceRef.current.totalSecondsRemaining > 0 &&
+                statusRef.current !== 'muted' &&
+                statusRef.current !== 'paused' &&
+                statusRef.current !== 'microphone_busy'
+              ) {
+                silenceTrackerRef.current.onVoiceActivity();
+                if (voiceModeRef.current === 'manual_fallback') {
+                  syncStatus('manual_fallback');
+                } else {
+                  syncStatus('listening');
+                  applyEmotionState('activelistening');
+                  speechSyncRef.current.resumeRecognition(
+                    lockedLanguageRef.current || utteranceLangInfo.language || initialSpeechLang
+                  );
+                }
               }
             }
           }

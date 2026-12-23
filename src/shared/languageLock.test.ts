@@ -13,6 +13,7 @@ import {
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
+  resolveVoiceCallReplyLanguage,
 } from './languageLock';
 
 test('normalizes curated and arbitrary world BCP-47 language codes', () => {
@@ -276,5 +277,43 @@ test('resolveInitialSpeechHintLang hints ASR on Turn 1 without forcing lockedLan
   assert.equal(ruTurn1.lockedLanguage, 'ru-RU');
   assert.equal(ruTurn1.shouldIgnoreForeignSpeech, false);
 });
+
+test('resolveVoiceCallReplyLanguage handles RU+EN seamless switching, explicit commands, and ambiguous fillers', () => {
+  // Russian spoken while previous session was en-US -> replies in ru-RU
+  const ruNow = resolveVoiceCallReplyLanguage({
+    userText: 'Привет, как у тебя сегодня дела и какая погода?',
+    currentLanguage: 'en-US',
+  });
+  assert.equal(ruNow.language, 'ru-RU');
+  assert.equal(ruNow.didSwitch, true);
+  assert.equal(ruNow.reason, 'current-utterance');
+
+  // English spoken while previous session was ru-RU -> replies in en-US
+  const enNow = resolveVoiceCallReplyLanguage({
+    userText: 'Could you help me practice my presentation today?',
+    currentLanguage: 'ru-RU',
+  });
+  assert.equal(enNow.language, 'en-US');
+  assert.equal(enNow.didSwitch, true);
+  assert.equal(enNow.reason, 'current-utterance');
+
+  // Explicit command overrides utterance script
+  const cmdEn = resolveVoiceCallReplyLanguage({
+    userText: 'Давай перейдём на английский',
+    currentLanguage: 'ru-RU',
+  });
+  assert.equal(cmdEn.language, 'en-US');
+  assert.equal(cmdEn.reason, 'explicit-command');
+
+  // Ambiguous short filler keeps previous language
+  const filler = resolveVoiceCallReplyLanguage({
+    userText: 'ok',
+    currentLanguage: 'ru-RU',
+  });
+  assert.equal(filler.language, 'ru-RU');
+  assert.equal(filler.didSwitch, false);
+  assert.equal(filler.reason, 'previous');
+});
+
 
 

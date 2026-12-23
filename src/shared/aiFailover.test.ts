@@ -201,7 +201,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(livePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
   assert.ok(livePrompt.includes('Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?'));
   assert.ok(step2Prompt.includes('Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу.'));
-  assert.ok(livePrompt.includes('switch ONLY on explicit user command'));
+  assert.ok(livePrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE'));
+  assert.ok(livePrompt.includes('exact same language the user is speaking in the CURRENT turn'));
   assert.ok(livePrompt.includes('Execute every explicit user command strictly'));
   assert.ok(!livePrompt.toLowerCase().includes('food scanner'));
 
@@ -217,7 +218,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(personalizedPrompt.includes('USER NAME: Alisher'));
   assert.ok(personalizedPrompt.includes('NATIVE LANGUAGE: uz'));
   assert.ok(personalizedPrompt.includes('PRACTICE LANGUAGE: en-US'));
-  assert.ok(personalizedPrompt.includes('NEVER switch replies into their native language'));
+  assert.ok(personalizedPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
 
   const ruNativePracticeEn = buildNovaSystemInstruction({
     memories: [],
@@ -227,8 +228,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     practiceLanguage: 'en-US',
     isLiveVoice: false,
   });
-  assert.ok(ruNativePracticeEn.includes('STRICT LOCKED LANGUAGE (English (en-US)'));
-  assert.ok(ruNativePracticeEn.includes('NEVER switch replies into their native language'));
+  assert.ok(ruNativePracticeEn.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+  assert.ok(ruNativePracticeEn.includes('user\'s native language is "ru"'));
 
   const knownNameFollowup = buildNovaSystemInstruction({
     memories: [{ fact: "User's name is Timur" }],
@@ -241,7 +242,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   });
   assert.ok(knownNameFollowup.includes("Nice to meet you, Timur. Which language do you want to speak? As a native speaker I'll help you."));
   assert.ok(knownNameFollowup.includes('Рад познакомиться, Timur. Какой язык хочешь говорить? Как носитель языка я помогу.'));
-  assert.ok(knownNameFollowup.includes('Ignore unrelated foreign speech without an explicit switch command'));
+  assert.ok(knownNameFollowup.includes('follow explicit commands to switch or translate immediately'));
 
   const justAskedUnknownNamePrompt = buildNovaSystemInstruction({
     memories: [],
