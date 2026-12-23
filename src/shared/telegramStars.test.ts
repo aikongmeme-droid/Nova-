@@ -1105,7 +1105,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
       const key = decodeURIComponent(match[2]);
       seenKeyModelPairs.push(`${key}::${model}`);
 
-      if (model === 'gemini-4-hydrogen') {
+      if (model === 'gemini-3.5-flash-lite') {
         return new Response(
           JSON.stringify({
             error: { code: 503, message: 'This model is currently experiencing high demand', status: 'UNAVAILABLE' },
@@ -1114,7 +1114,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
         );
       }
 
-      if (model === 'gemini-3.8-flash') {
+      if (model === 'gemini-3.1-flash-lite') {
         return new Response(
           JSON.stringify({
             candidates: [
@@ -1167,8 +1167,8 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
     };
     assert.equal(json.reply, 'Привет! Всё отлично, я рядом.');
     assert.equal(json.usedKey, 'key1');
-    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-4-hydrogen');
-    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.8-flash');
+    assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-3.5-flash-lite');
+    assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.1-flash-lite');
     assert.equal(json.freeSeconds, 25795);
     assert.equal(json.history.length, 0);
   } finally {

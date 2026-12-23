@@ -736,3 +736,161 @@ test('FAST_END_OF_SPEECH_MS auto-finalizes interim silence and deduplicates late
     env.restore();
   }
 });
+
+test('PhoneVoiceCall finalSilenceMs=1200 accumulates multi-chunk final+interim buffers across resultIndex before flushing complete phrase', () => {
+  assert.equal(FAST_END_OF_SPEECH_MS, 1200);
+  const env = setupMockSpeechEnvironment();
+  const win = globalThis.window as unknown as {
+    SpeechRecognition?: new () => unknown;
+    setTimeout: (fn: () => void, ms?: number) => number;
+    clearTimeout: (id: number) => void;
+  };
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; delay: number }>();
+  win.setTimeout = (fn: () => void, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay: ms });
+    return id;
+  };
+  win.clearTimeout = (id: number) => {
+    timers.delete(id);
+  };
+
+  let recRef: {
+    onresult: ((ev: {
+      resultIndex: number;
+      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+    }) => void) | null;
+  } | null = null;
+
+  class MockPhoneRec {
+    lang = 'ru-RU';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onresult = null;
+    onerror = null;
+    onend = null;
+    onspeechstart = null;
+    onsoundstart = null;
+    constructor() {
+      recRef = this;
+    }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockPhoneRec;
+  try {
+    const controller = new SpeechSyncController('ru-RU');
+    const previews: string[] = [];
+    const finals: string[] = [];
+    controller.startRecognition({
+      lang: 'ru-RU',
+      finalSilenceMs: FAST_END_OF_SPEECH_MS,
+      onInterimTranscript: (t) => previews.push(t),
+      onFinalTranscript: (t) => finals.push(t),
+    });
+
+    // Chunk 1: final sentence fragment (must NOT flush immediately during natural breath pause)
+    recRef!.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: true, 0: { transcript: 'Привет Nova' } }],
+    });
+    assert.equal(finals.length, 0);
+    assert.equal(previews[previews.length - 1], 'Привет Nova');
+
+    // Chunk 2: interim continuation at resultIndex 1 (timer resets cleanly, full phrase shown)
+    recRef!.onresult?.({
+      resultIndex: 1,
+      results: [
+        { isFinal: true, 0: { transcript: 'Привет Nova' } },
+        { isFinal: false, 0: { transcript: 'как у тебя' } },
+      ],
+    });
+    assert.equal(finals.length, 0);
+    assert.equal(previews[previews.length - 1], 'Привет Nova как у тебя');
+
+    // Chunk 3: final continuation completes the thought
+    recRef!.onresult?.({
+      resultIndex: 1,
+      results: [
+        { isFinal: true, 0: { transcript: 'Привет Nova' } },
+        { isFinal: true, 0: { transcript: 'как у тебя дела сегодня?' } },
+      ],
+    });
+    assert.equal(finals.length, 0);
+    assert.equal(timers.size, 1);
+
+    const flushTimer = Array.from(timers.values())[0];
+    assert.equal(flushTimer.delay, 1200);
+    flushTimer.fn();
+
+    assert.deepEqual(finals, ['Привет Nova как у тебя дела сегодня?']);
+    controller.stopRecognition();
+  } finally {
+    env.restore();
+  }
+});
+
+test('PhoneVoiceCall onInterrupt triggers barge-in when user speaks while Nova is talking outside Telegram WebView', () => {
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = globalThis.window as unknown as {
+    SpeechRecognition?: new () => unknown;
+  };
+  let recRef: {
+    onresult: ((ev: {
+      resultIndex: number;
+      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+    }) => void) | null;
+  } | null = null;
+
+  class MockBargeInRec {
+    lang = 'en-US';
+    continuous = true;
+    interimResults = true;
+    maxAlternatives = 1;
+    onresult = null;
+    onerror = null;
+    onend = null;
+    onspeechstart = null;
+    onsoundstart = null;
+    constructor() {
+      recRef = this;
+    }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockBargeInRec;
+  try {
+    const controller = new SpeechSyncController('en-US');
+    let interrupted = 0;
+    const finals: string[] = [];
+    controller.startRecognition({
+      lang: 'en-US',
+      onInterrupt: () => {
+        interrupted += 1;
+      },
+      onFinalTranscript: (t) => finals.push(t),
+    });
+
+    controller.setExternalSpeaking(true);
+    assert.equal(controller.isSpeaking(), true);
+
+    recRef!.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: true, 0: { transcript: 'Wait stop a second' } }],
+    });
+
+    assert.equal(interrupted, 1);
+    assert.equal(controller.isSpeaking(), false);
+    assert.deepEqual(finals, ['Wait stop a second']);
+    controller.stopRecognition();
+  } finally {
+    env.restore();
+  }
+});
+

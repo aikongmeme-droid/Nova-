@@ -47,13 +47,13 @@ test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 sin
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemma-4-31b-it',
     'gemma-4-26b-a4b-it',
+    'gemma-4-31b-it',
   ]);
   assert.deepEqual(GROQ_CHAT_MODELS, [
     'llama-3.1-8b-instant',
@@ -63,7 +63,7 @@ test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 sin
     'openai/gpt-oss-120b',
     'qwen/qwen3-32b',
   ]);
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-4-hydrogen');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
   assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2500);
   assert.equal(GROQ_FAST_TIMEOUT_MS, 2500);
@@ -90,15 +90,15 @@ test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 sin
   assert.equal(attempts[6].usedKey, 'key2');
   assert.equal(attempts[6].apiKey, 'single-gemini-key');
   assert.equal(attempts[6].label, 'primary');
-  assert.equal(attempts[6].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[6].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[6].timeoutMs, 2500);
 
-  assert.equal(attempts[7].model, 'gemini-3.8-flash');
-  assert.equal(attempts[8].model, 'gemini-3.6-flash');
-  assert.equal(attempts[9].model, 'gemini-3.5-flash-lite');
-  assert.equal(attempts[10].model, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[11].model, 'gemma-4-31b-it');
-  assert.equal(attempts[12].model, 'gemma-4-26b-a4b-it');
+  assert.equal(attempts[7].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[8].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[9].model, 'gemini-3.8-flash');
+  assert.equal(attempts[10].model, 'gemini-3.6-flash');
+  assert.equal(attempts[11].model, 'gemma-4-26b-a4b-it');
+  assert.equal(attempts[12].model, 'gemma-4-31b-it');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -121,13 +121,13 @@ test('buildAiChatAttempts adds all 7 Gemini free-tier models on single GEMINI_AP
 
   assert.equal(attempts.length, 7);
   assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-4-hydrogen');
-  assert.equal(attempts[3].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[3].model, 'gemini-3.8-flash');
   assert.equal(attempts[6].provider, 'gemini');
   if (attempts[6].provider === 'gemini') {
     assert.equal(attempts[6].apiKey, 'only-primary-key');
   }
-  assert.equal(attempts[6].model, 'gemma-4-26b-a4b-it');
+  assert.equal(attempts[6].model, 'gemma-4-31b-it');
 });
 
 test('buildGeminiLiveWebSocketUrls encodes ephemeral token cleanly across v1beta and v1alpha', () => {

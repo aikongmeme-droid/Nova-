@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_MINI_APP_URL,
+  buildDailyContinuationPrompt,
   buildFallbackDailyCaption,
   buildSendPhotoPayload,
   deriveLastTopicFromHistory,
   evaluateDailyPushEligibility,
+  generateDailyNotificationCaption,
   isTelegramBotBlockedError,
 } from './dailyNotifications';
 import {
@@ -382,3 +384,66 @@ test('runDailyNotificationsEdge sends AI sendPhoto once per day, handles 403 blo
     globalThis.fetch = originalFetch;
   }
 });
+
+test('daily notification fallback and AI prompt guarantee unique non-repeating captions across days', async () => {
+  const seenRu = new Set<string>();
+  const recent: string[] = [];
+  for (let d = 1; d <= 5; d += 1) {
+    const dayKey = `2026-12-0${d}`;
+    const caption = buildFallbackDailyCaption({
+      firstName: 'Анна',
+      language: 'ru-RU',
+      lastTopic: null,
+      dayKey,
+      recentCaptions: recent,
+    });
+    assert.equal(seenRu.has(caption), false, `Expected unique caption on ${dayKey}, got duplicate: ${caption}`);
+    seenRu.add(caption);
+    recent.push(caption);
+  }
+  assert.equal(seenRu.size, 5);
+
+  const prompt = buildDailyContinuationPrompt({
+    firstName: 'Анна',
+    language: 'ru-RU',
+    lastTopic: 'путешествие в Рим',
+    dayKey: '2026-12-06',
+    recentCaptions: ['Привет, Анна! Как твой день?'],
+  });
+  assert.match(prompt.systemPrompt, /NEVER repeat/);
+  assert.match(prompt.systemPrompt, /Привет, Анна! Как твой день\?/);
+  assert.match(prompt.systemPrompt, /2026-12-06/);
+
+  // Verify Cloudflare AI fallback works and skips repeated caption from Gemini
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Same repeated text from yesterday!' }] } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+  try {
+    const res = await generateDailyNotificationCaption(
+      {
+        GEMINI_API_KEY: 'gem-key',
+        AI: {
+          run: async () => ({ response: 'Hey Anna! Thinking of Rome today — got two minutes to catch up?' }),
+        },
+      },
+      {
+        firstName: 'Anna',
+        language: 'en-US',
+        lastTopic: 'Rome trip',
+        dayKey: '2026-12-06',
+        recentCaptions: ['Same repeated text from yesterday!'],
+      }
+    );
+    assert.equal(res.generatedByAi, true);
+    assert.match(res.caption, /Rome/);
+    assert.notEqual(res.caption, 'Same repeated text from yesterday!');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

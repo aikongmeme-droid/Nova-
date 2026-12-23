@@ -233,7 +233,7 @@ export interface SpeechSpeakResult {
 
 export const DEFAULT_TTS_START_TIMEOUT_MS = 800;
 export const DEFAULT_VOICES_WAIT_TIMEOUT_MS = 120;
-export const FAST_END_OF_SPEECH_MS = 550;
+export const FAST_END_OF_SPEECH_MS = 1200;
 export const INSTANT_RESTART_DELAY_MS = 40;
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -526,8 +526,10 @@ export async function queryMicPermissionState(
 
 export interface SpeechRecognitionStartOptions {
   lang?: string | null;
+  finalSilenceMs?: number;
   onInterimTranscript?: (text: string) => void;
   onFinalTranscript: (text: string) => void;
+  onInterrupt?: () => void;
   onAudioActivity?: () => void;
   onStatusChange?: (listening: boolean) => void;
   onPermissionChange?: (state: MicPermissionState) => void;
@@ -589,6 +591,8 @@ export class SpeechSyncController {
   private recognitionRestartTimer: number | null = null;
   private interimFinalizeTimer: number | null = null;
   private lastPendingInterim = '';
+  private finalBuffer = '';
+  private interimBuffer = '';
   private conflictBackoffTimer: number | null = null;
   private pendingConflictBackoffUntilMs = 0;
   private conflictBackoffRetries = 0;
@@ -788,6 +792,32 @@ export class SpeechSyncController {
     this.lastPendingInterim = '';
   }
 
+  private clearTranscriptBuffers(): void {
+    this.finalBuffer = '';
+    this.interimBuffer = '';
+    this.lastPendingInterim = '';
+  }
+
+  public flushPendingTranscript(): void {
+    this.clearInterimFinalizeTimer();
+    const combined = `${this.finalBuffer} ${this.interimBuffer}`.replace(/\s+/g, ' ').trim();
+    this.clearTranscriptBuffers();
+    if (
+      !combined ||
+      !this.recognitionActive ||
+      this.recognitionPaused ||
+      this.isSpeaking() ||
+      this.loopState !== 'LISTENING' ||
+      combined === this.lastEmittedFinal
+    ) {
+      return;
+    }
+    this.lastEmittedFinal = combined;
+    this.consecutiveNetworkErrors = 0;
+    this.recognitionOptions?.onAudioActivity?.();
+    this.recognitionOptions?.onFinalTranscript(combined);
+  }
+
   private clearConflictBackoffTimer(): void {
     if (this.conflictBackoffTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(this.conflictBackoffTimer);
@@ -869,6 +899,7 @@ export class SpeechSyncController {
 
   private resetTranscriptDeduplicationWindow(): void {
     this.clearInterimFinalizeTimer();
+    this.clearTranscriptBuffers();
     this.sessionWindowEpoch += 1;
     this.processedFinalIndices.clear();
     this.lastEmittedFinal = '';
@@ -973,21 +1004,12 @@ export class SpeechSyncController {
     };
 
     rec.onresult = (event) => {
-      if (
-        this.recognition !== rec ||
-        !this.recognitionActive ||
-        this.recognitionPaused ||
-        this.isSpeaking() ||
-        this.loopState !== 'LISTENING'
-      ) {
+      if (this.recognition !== rec || !this.recognitionActive) {
         return;
       }
       const opts = this.recognitionOptions;
       if (!opts) return;
 
-      this.rapidEmptyEndsCount = 0;
-      this.clearConflictBackoffState();
-      this.setPermissionState('granted');
       const results = event?.results;
       if (!results || typeof results.length !== 'number') return;
 
@@ -1009,6 +1031,85 @@ export class SpeechSyncController {
         } else {
           interimChunk = interimChunk ? `${interimChunk} ${transcript}` : transcript;
         }
+      }
+
+      const hasSpeech = finalChunks.length > 0 || Boolean(interimChunk);
+
+      // Barge-in interrupt when user speaks while Nova is talking (non-Telegram WebView only to prevent speaker echo loop)
+      if (this.isSpeaking()) {
+        if (hasSpeech && opts.onInterrupt && !this.isTelegramWebViewRuntime()) {
+          this.isSpeakingNow = false;
+          this.externalSpeaking = false;
+          this.recognitionPaused = false;
+          this.loopState = 'LISTENING';
+          opts.onInterrupt();
+        } else {
+          return;
+        }
+      }
+
+      if (this.recognitionPaused || this.loopState !== 'LISTENING') {
+        return;
+      }
+
+      this.rapidEmptyEndsCount = 0;
+      this.clearConflictBackoffState();
+      this.setPermissionState('granted');
+
+      if (!hasSpeech) return;
+
+      const silenceMs =
+        typeof opts.finalSilenceMs === 'number' && opts.finalSilenceMs > 0
+          ? opts.finalSilenceMs
+          : 0;
+
+      if (silenceMs > 0) {
+        // PhoneVoiceCall accumulation mode: append every final chunk and rebuild current interim across resultIndex
+        if (finalChunks.length > 0) {
+          const joinedFinal = finalChunks.join(' ').trim();
+          this.finalBuffer = this.finalBuffer
+            ? `${this.finalBuffer} ${joinedFinal}`.replace(/\s+/g, ' ').trim()
+            : joinedFinal;
+        }
+        this.interimBuffer = interimChunk;
+        const combinedPreview = `${this.finalBuffer} ${this.interimBuffer}`
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        if (combinedPreview) {
+          opts.onAudioActivity?.();
+          opts.onInterimTranscript?.(combinedPreview);
+        }
+
+        if (typeof window !== 'undefined') {
+          this.clearInterimFinalizeTimer();
+          this.lastPendingInterim = combinedPreview;
+          const epochAtSchedule = this.sessionWindowEpoch;
+          this.interimFinalizeTimer = window.setTimeout(() => {
+            this.interimFinalizeTimer = null;
+            const pending = `${this.finalBuffer} ${this.interimBuffer}`
+              .replace(/\s+/g, ' ')
+              .trim();
+            this.clearTranscriptBuffers();
+            if (
+              !pending ||
+              epochAtSchedule !== this.sessionWindowEpoch ||
+              this.recognition !== rec ||
+              !this.recognitionActive ||
+              this.recognitionPaused ||
+              this.isSpeaking() ||
+              this.loopState !== 'LISTENING' ||
+              pending === this.lastEmittedFinal
+            ) {
+              return;
+            }
+            this.lastEmittedFinal = pending;
+            this.consecutiveNetworkErrors = 0;
+            this.recognitionOptions?.onAudioActivity?.();
+            this.recognitionOptions?.onFinalTranscript(pending);
+          }, silenceMs);
+        }
+        return;
       }
 
       if (interimChunk) {

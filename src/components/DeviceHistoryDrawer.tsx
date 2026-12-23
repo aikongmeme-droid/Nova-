@@ -326,7 +326,7 @@ export function DeviceHistoryDrawer({
                 )}
               </div>
 
-              {/* Compact collapsible Test Telemetry section */}
+              {/* Compact collapsible Provider Telemetry section */}
               <div className="rounded-xl bg-white/4 border border-white/10 overflow-hidden">
                 <button
                   type="button"

@@ -51,6 +51,7 @@ import {
   setStoredSessionToken,
 } from './utils/clientIdentity';
 import {
+  FAST_END_OF_SPEECH_MS,
   type MicPermissionState,
   NOVA_TENDER_VOICE_NAME,
   NOVA_TENDER_VOICE_PITCH,
@@ -2090,6 +2091,16 @@ export default function App() {
     // Single microphone owner: SpeechRecognition acquires audio natively without concurrent getUserMedia
     const startedRecognition = speechSyncRef.current.startRecognition({
       lang: initialSpeechLang,
+      finalSilenceMs: FAST_END_OF_SPEECH_MS,
+      onInterrupt: () => {
+        if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        speechSyncRef.current.cancelSynthesis();
+        stopFallbackAudio();
+        inFlightVoiceTurnRef.current = false;
+        dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
+        syncStatus('listening');
+        applyEmotionState('activelistening');
+      },
       onPermissionChange: (perm) => {
         setMicPermission(perm);
       },

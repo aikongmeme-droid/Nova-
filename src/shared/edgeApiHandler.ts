@@ -393,6 +393,8 @@ interface EdgeUserRecord {
   inactive?: boolean;
   lastDailyPushDate?: string | null;
   last_daily_push_date?: string | null;
+  lastDailyCaption?: string | null;
+  recentDailyCaptions?: string[];
   firstSeenTimestamp?: number;
   freeSecondsLeft?: number;
   freeWindowStartTimestamp?: number;
@@ -5162,10 +5164,17 @@ export async function runDailyNotificationsEdge(
     const language = resolveEffectiveUserLanguage(record);
     const lastTopic = eligibility.lastTopic;
 
+    const priorRecentCaptions = Array.isArray(record.recentDailyCaptions)
+      ? record.recentDailyCaptions.filter((c) => typeof c === 'string' && c.trim().length > 0)
+      : record.lastDailyCaption
+        ? [record.lastDailyCaption]
+        : [];
     const aiCaption = await generateDailyNotificationCaption(env, {
       firstName,
       language,
       lastTopic,
+      dayKey: eligibility.todayKey,
+      recentCaptions: priorRecentCaptions,
     });
 
     const payload = buildSendPhotoPayload({
@@ -5252,6 +5261,12 @@ export async function runDailyNotificationsEdge(
       } else {
         record.lastDailyPushDate = eligibility.todayKey;
         record.last_daily_push_date = eligibility.todayKey;
+        record.lastDailyCaption = payload.caption;
+        const mergedRecent = [
+          ...priorRecentCaptions.filter((c) => c !== payload.caption),
+          payload.caption,
+        ].slice(-7);
+        record.recentDailyCaptions = mergedRecent;
         if (firstName && !record.first_name) {
           record.first_name = firstName;
           record.firstName = firstName;

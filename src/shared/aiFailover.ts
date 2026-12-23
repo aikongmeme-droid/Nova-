@@ -1,16 +1,16 @@
 import { clearProviderQuotaForTests } from './providerQuota';
 
 export const GEMINI_CHAT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemma-4-31b-it',
   'gemma-4-26b-a4b-it',
+  'gemma-4-31b-it',
 ] as const;
 export const DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
-export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[3];
+export const DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
 export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.1-flash-tts-preview';
 export const GEMINI_LIVE_MODEL = 'models/gemini-2.5-flash-native-audio-preview-12-2025';

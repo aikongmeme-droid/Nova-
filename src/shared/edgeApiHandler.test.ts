@@ -285,7 +285,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
     callNum += 1;
-    if (urlStr.includes('gemini-3.1-flash-lite')) {
+    if (urlStr.includes('gemini-3.6-flash')) {
       tertiaryPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
       return new Response(
         JSON.stringify({
@@ -338,7 +338,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
     };
     assert.equal(json.ok, true);
     assert.equal(json.persistenceDeferred, true);
-    // Only KV cooldown entries (for the 4 failed 503 models before gemini-3.1-flash-lite) and 1 telemetry snapshot may be written; user profile record is NOT written
+    // Only KV cooldown entries (for the 4 failed 503 models before gemini-3.6-flash) and 1 telemetry snapshot may be written; user profile record is NOT written
     const userRaw = JSON.parse((await baseKv.get(`user:${sess.userId}`)) || '{}') as { history?: unknown[] };
     assert.equal(userRaw.history?.length ?? 0, 0);
     assert.equal(callNum, 5);
@@ -346,7 +346,7 @@ test('POST /api/chat supports deferPersistence=true (0 KV writes) and tertiary G
     assert.equal(json.history.length, 0);
     const capturedPayload = tertiaryPayload as Record<string, unknown> | null;
     if (!capturedPayload) {
-      assert.fail('Expected gemini-3.1-flash-lite payload to be captured');
+      assert.fail('Expected gemini-3.6-flash payload to be captured');
     }
     const genCfg = capturedPayload.generationConfig as Record<string, unknown>;
     assert.equal(genCfg.responseMimeType, 'application/json');

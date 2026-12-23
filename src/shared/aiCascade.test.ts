@@ -94,9 +94,11 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
   }
   assert.equal(chatAttempts[0].provider, 'groq');
   assert.equal(chatAttempts[6].provider, 'gemini');
-  assert.equal(chatAttempts[6].model, 'gemini-4-hydrogen');
+  assert.equal(chatAttempts[6].model, 'gemini-3.5-flash-lite');
+  assert.equal(chatAttempts[7].model, 'gemini-3.1-flash-lite');
+  assert.equal(chatAttempts[8].model, 'gemini-4-hydrogen');
   assert.equal(chatAttempts[9].provider, 'gemini');
-  assert.equal(chatAttempts[9].model, 'gemini-3.5-flash-lite');
+  assert.equal(chatAttempts[9].model, 'gemini-3.8-flash');
   assert.equal(chatAttempts[13].provider, 'mistral');
   assert.equal(chatAttempts[13].model, 'mistral-small-latest');
   assert.equal(chatAttempts[17].provider, 'openrouter');
