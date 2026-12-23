@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Activity, ChevronDown, Clock, History, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { formatCountdownSeconds } from '../shared/billing';
-import {
-  TELEMETRY_PROVIDER_IDS,
-  type ProviderTelemetrySnapshot,
-} from '../shared/providerTelemetry';
+import { type ProviderTelemetrySnapshot } from '../shared/providerTelemetry';
 import type { HistoryMessage, PurchaseLedgerItem } from '../shared/userStateTypes';
+
+const ACTIVE_TELEMETRY_PROVIDERS = ['gemini', 'groq'] as const;
 
 interface HealthTelemetryResponse {
   lastUsed?: { provider: string; model: string; at: number } | null;
@@ -24,6 +23,7 @@ interface DeviceHistoryDrawerProps {
   paidSecondsRemaining: number;
   purchaseHistory: PurchaseLedgerItem[];
   onOpenBuyModal: () => void;
+  turnLogs?: string[];
 }
 
 type DrawerTab = 'device' | 'ledger';
@@ -66,6 +66,7 @@ export function DeviceHistoryDrawer({
   paidSecondsRemaining,
   purchaseHistory,
   onOpenBuyModal,
+  turnLogs = [],
 }: DeviceHistoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>('device');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -404,7 +405,7 @@ export function DeviceHistoryDrawer({
                           </tr>
                         </thead>
                         <tbody>
-                          {TELEMETRY_PROVIDER_IDS.map((pid) => {
+                          {ACTIVE_TELEMETRY_PROVIDERS.map((pid) => {
                             const b = telemetryData?.telemetry?.providers?.[pid];
                             return (
                               <tr key={pid} className="border-b border-white/5 text-white/80">
@@ -430,6 +431,22 @@ export function DeviceHistoryDrawer({
                         </tbody>
                       </table>
                     </div>
+
+                    {turnLogs.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] uppercase tracking-wider text-white/45">
+                          Voice Turn Logs
+                        </div>
+                        <div
+                          data-testid="voice-turn-logs"
+                          className="max-h-36 overflow-y-auto rounded-lg bg-black/35 border border-white/10 p-2 space-y-1 font-mono text-[10px] leading-snug text-cyan-100/90 break-words"
+                        >
+                          {turnLogs.map((line, idx) => (
+                            <div key={`${idx}-${line.slice(0, 16)}`}>{line}</div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Active cooldowns */}
                     {telemetryData?.activeCooldowns && telemetryData.activeCooldowns.length > 0 && (

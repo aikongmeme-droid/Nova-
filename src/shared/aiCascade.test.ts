@@ -70,7 +70,7 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce voice persona
   assert.ok(instruction.includes('REAL-TIME CALL STYLE'));
 });
 
-test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers and 3 vision providers with fast text timeouts', () => {
+test('buildAiChatAttempts and buildAiVisionAttempts strictly include only Gemini (first) and Groq (second) with 2000ms text timeout', () => {
   const fullEnv = {
     GEMINI_API_KEY: 'g-key',
     GROQ_API_KEY: 'q-key',
@@ -80,47 +80,46 @@ test('buildAiChatAttempts and buildAiVisionAttempts order all 6 text providers a
     COHERE_API_KEY: 'c-key',
   };
 
-  assert.equal(hasAnyAiProviderConfigured({ MISTRAL_API_KEY: 'm' }), true);
-  assert.equal(hasAnyAiProviderConfigured({ COHERE_API_KEY: 'c' }), true);
+  assert.equal(hasAnyAiProviderConfigured({ GEMINI_API_KEY: 'g' }), true);
+  assert.equal(hasAnyAiProviderConfigured({ GROQ_API_KEY: 'q' }), true);
+  assert.equal(hasAnyAiProviderConfigured({ MISTRAL_API_KEY: 'm' }), false);
+  assert.equal(hasAnyAiProviderConfigured({ OPENROUTER_API_KEY: 'o' }), false);
+  assert.equal(hasAnyAiProviderConfigured({ COHERE_API_KEY: 'c' }), false);
+  assert.equal(hasAnyAiProviderConfigured({ AI: { run: async () => ({ response: 'ok' }) } }), false);
 
   const chatAttempts = buildAiChatAttempts(fullEnv);
-  assert.equal(chatAttempts.length, 24); // 6 Groq + 7 Gemini + 4 Mistral + 1 OpenRouter + 3 Cohere + 3 CF AI
+  assert.equal(chatAttempts.length, 13); // 7 Gemini + 6 Groq ONLY
   for (const attempt of chatAttempts) {
     assert.equal(
       attempt.timeoutMs,
-      2500,
-      `Expected strict 2500ms timeout for ${attempt.provider}:${attempt.model}, got ${attempt.timeoutMs}`
+      2000,
+      `Expected strict 2000ms timeout for ${attempt.provider}:${attempt.model}, got ${attempt.timeoutMs}`
+    );
+    assert.ok(
+      attempt.provider === 'gemini' || attempt.provider === 'groq',
+      `Unexpected extra provider ${attempt.provider}`
     );
   }
-  assert.equal(chatAttempts[0].provider, 'groq');
-  assert.equal(chatAttempts[6].provider, 'gemini');
-  assert.equal(chatAttempts[6].model, 'gemini-3.5-flash-lite');
-  assert.equal(chatAttempts[7].model, 'gemini-3.1-flash-lite');
-  assert.equal(chatAttempts[8].model, 'gemini-4-hydrogen');
-  assert.equal(chatAttempts[9].provider, 'gemini');
-  assert.equal(chatAttempts[9].model, 'gemini-3.8-flash');
-  assert.equal(chatAttempts[13].provider, 'mistral');
-  assert.equal(chatAttempts[13].model, 'mistral-small-latest');
-  assert.equal(chatAttempts[17].provider, 'openrouter');
-  assert.equal(chatAttempts[17].model, 'openrouter/free');
-  assert.equal(chatAttempts[18].provider, 'cohere');
-  assert.equal(chatAttempts[18].model, 'command-a-03-2025');
-  assert.equal(chatAttempts[21].provider, 'cloudflare-ai');
-  assert.equal(chatAttempts[21].model, '@cf/meta/llama-3.1-8b-instruct-fast');
+  assert.equal(chatAttempts[0].provider, 'gemini');
+  assert.equal(chatAttempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(chatAttempts[1].model, 'gemini-3.1-flash-lite');
+  assert.equal(chatAttempts[7].provider, 'groq');
+  assert.equal(chatAttempts[7].model, 'llama-3.1-8b-instant');
 
   const visionAttempts = buildAiVisionAttempts(fullEnv);
   const providers = visionAttempts.map((v) => `${v.provider}:${v.model}`);
   assert.ok(providers.includes('gemini:gemini-3.5-flash-lite'));
-  assert.ok(providers.includes('mistral:pixtral-12b-latest'));
-  assert.ok(providers.includes('openrouter:openrouter/free'));
-  assert.equal(providers[providers.length - 2], 'mistral:pixtral-12b-latest');
-  assert.equal(providers[providers.length - 1], 'openrouter:openrouter/free');
+  assert.ok(providers.some((p) => p.startsWith('groq:')));
+  assert.equal(
+    providers.some((p) => p.startsWith('mistral:') || p.startsWith('openrouter:')),
+    false
+  );
 });
 
-test('askNovaCascade fails over sequentially across all 6 free providers down to Cohere and caps history to 6', async () => {
+test('askNovaCascade fails over sequentially from Gemini (429) to Groq and ignores extra provider keys', async () => {
   const originalFetch = globalThis.fetch;
   const called: string[] = [];
-  let cohereMessagesCount = 0;
+  let groqMessagesCount = 0;
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -130,41 +129,21 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
     }
     if (urlStr.includes('api.groq.com')) {
       called.push('groq');
-      return new Response('{}', { status: 503 });
-    }
-    if (urlStr.includes('api.mistral.ai')) {
-      called.push('mistral');
-      return new Response('{}', { status: 502 });
-    }
-    if (urlStr.includes('openrouter.ai')) {
-      called.push('openrouter');
-      return new Response('{}', { status: 429 });
-    }
-    if (urlStr.includes('api.cohere.com/v2/chat')) {
-      called.push('cohere');
       const body = JSON.parse(String(init?.body || '{}')) as {
-        model?: string;
         messages?: Array<{ role: string; content: string }>;
       };
-      assert.equal(body.model, 'command-a-03-2025');
-      // 1 system prompt + 6 bounded messages = 7 total
-      cohereMessagesCount = body.messages?.length || 0;
+      groqMessagesCount = body.messages?.length || 0;
       return new Response(
-        JSON.stringify({ message: { content: [{ text: 'Привет! Всё получилось через Cohere.' }] } }),
+        JSON.stringify({ choices: [{ message: { content: 'Привет! Всё получилось через Groq.' } }] }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
+    if (urlStr.includes('mistral.ai') || urlStr.includes('openrouter.ai') || urlStr.includes('cohere.com')) {
+      called.push(`FORBIDDEN:${urlStr}`);
+      return new Response('{}', { status: 500 });
+    }
     return new Response('{}', { status: 404 });
   }) as typeof fetch;
-
-  let cfSeenMaxTokens = 0;
-  const cfAi = {
-    async run(model: string, input: { messages?: Array<{ role: string; content: string }>; max_tokens?: number; text?: string; speaker?: string }) {
-      called.push(`cloudflare-ai:${model}`);
-      cfSeenMaxTokens = input.max_tokens ?? 0;
-      throw new Error('CF_BUSY');
-    },
-  };
 
   try {
     const twelveMessages = Array.from({ length: 12 }, (_, idx) => ({
@@ -176,7 +155,6 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
         GEMINI_API_KEY: 'gk',
         GROQ_API_KEY: 'qk',
         MISTRAL_API_KEY: 'mk',
-        AI: cfAi,
         OPENROUTER_API_KEY: 'ok',
         COHERE_API_KEY: 'ck',
       },
@@ -184,113 +162,29 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
       twelveMessages
     );
 
-    assert.equal(res.provider, 'cohere');
-    assert.equal(res.text, 'Привет! Всё получилось через Cohere.');
+    assert.equal(res.provider, 'groq');
+    assert.equal(res.text, 'Привет! Всё получилось через Groq.');
+    assert.equal(called.some((c) => c.startsWith('FORBIDDEN')), false);
     const uniqueOrdered = called.filter((p, idx) => idx === 0 || called[idx - 1] !== p);
-    assert.deepEqual(uniqueOrdered, [
-      'groq',
-      'gemini',
-      'mistral',
-      'openrouter',
-      'cohere',
-    ]);
-    assert.ok(called.length >= 5);
-    assert.equal(cfSeenMaxTokens, 0);
-    assert.equal(cohereMessagesCount, 7);
+    assert.deepEqual(uniqueOrdered, ['gemini', 'groq']);
+    assert.equal(groqMessagesCount, 7); // 1 system + 6 recent messages
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('Cloudflare Workers AI uses @cf/meta/llama-3.1-8b-instruct-fast with max_tokens<=180 and strips think tags cleanly', async () => {
-  const cfAi = {
-    async run(
-      model: string,
-      input: { messages?: Array<{ role: string; content: string }>; max_tokens?: number; text?: string; speaker?: string }
-    ) {
-      assert.equal(model, '@cf/meta/llama-3.1-8b-instruct-fast');
-      assert.equal(input.max_tokens, 180);
-      return {
-        response: '<think>brief reasoning</think>\nПривет! Я здесь, расскажи как проходит твой день.',
-      };
-    },
-  };
-
-  const res = await askNovaCascade(
-    { AI: cfAi },
-    { native_language: 'ru', active_language: 'ru', user_name: 'Амир' },
-    [{ role: 'user', content: 'Привет!' }],
-    null,
-    'image/jpeg',
-    { maxTokens: 500 }
-  );
-
-  assert.equal(res.provider, 'cloudflare-ai');
-  assert.equal(res.model, '@cf/meta/llama-3.1-8b-instruct-fast');
-  assert.equal(res.text, 'Привет! Я здесь, расскажи как проходит твой день.');
-});
-
-test('askNovaCascade times out stalled Cloudflare Workers AI fast and falls back to OpenRouter', async () => {
-  const originalFetch = globalThis.fetch;
-  let openRouterCalled = false;
-
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (urlStr.includes('openrouter.ai')) {
-      openRouterCalled = true;
-      return new Response(
-        JSON.stringify({ choices: [{ message: { content: 'Fast fallback reply!' } }] }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    return new Response('{}', { status: 404 });
-  }) as typeof fetch;
-
-  const stalledCfAi = {
-    async run() {
-      return await new Promise<{ response?: string }>(() => {});
-    },
-  };
-
-  try {
-    const started = Date.now();
-    const res = await askNovaCascade(
-      { AI: stalledCfAi, OPENROUTER_API_KEY: 'or-key' },
-      { native_language: 'en-US', active_language: 'en-US' },
-      [{ role: 'user', content: 'Hey Nova' }],
-      null,
-      'image/jpeg',
-      { timeoutMs: 1050 }
-    );
-    const elapsedMs = Date.now() - started;
-    assert.equal(openRouterCalled, true);
-    assert.equal(res.provider, 'openrouter');
-    assert.equal(res.text, 'Fast fallback reply!');
-    assert.ok(elapsedMs < 2000, `Expected fast failover under 2000ms, got ${elapsedMs}ms`);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge /api/chat keeps practice_language locked', async () => {
+test('askNovaCascade routes imageBase64 through 2-key Gemini -> Groq vision pipeline and keeps practice_language locked', async () => {
   const originalFetch = globalThis.fetch;
   const visionCalls: string[] = [];
 
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = (async (input: string | URL | Request) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (urlStr.includes('generativelanguage.googleapis.com')) {
       visionCalls.push('gemini');
       return new Response('{}', { status: 503 });
     }
-    if (urlStr.includes('api.mistral.ai')) {
-      visionCalls.push('mistral');
-      const body = JSON.parse(String(init?.body || '{}')) as {
-        model?: string;
-        messages?: Array<{ role: string; content: unknown }>;
-      };
-      assert.equal(body.model, 'pixtral-12b-latest');
-      const lastContent = body.messages?.[body.messages.length - 1]?.content;
-      assert.ok(Array.isArray(lastContent));
+    if (urlStr.includes('api.groq.com')) {
+      visionCalls.push('groq');
       return new Response(
         JSON.stringify({
           choices: [
@@ -298,8 +192,7 @@ test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge
               message: {
                 content: JSON.stringify({
                   transcript: 'Food photo',
-                  reply:
-                    'На фото овсяная каша с ягодами (~280 г): примерно 310 ккал, Б: 9 г, Ж: 6 г, У: 54 г. Оценка приблизительная без точного веса.',
+                  reply: 'На фото овсяная каша (~280 г): примерно 310 ккал.',
                   emotionId: 'warmwelcome',
                   detectedLanguage: 'ru-RU',
                 }),
@@ -322,11 +215,10 @@ test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge
       NOVA_KV: kv,
       TELEGRAM_BOT_TOKEN: botToken,
       GEMINI_API_KEY: 'gem-key',
+      GROQ_API_KEY: 'groq-key',
       MISTRAL_API_KEY: 'mis-key',
-      OPENROUTER_API_KEY: 'or-key',
     };
 
-    // Set practice_language = en-US and native_language = ru
     await handleEdgeApiRequest(
       new Request('https://nova.example.workers.dev/api/settings', {
         method: 'POST',
@@ -367,32 +259,30 @@ test('askNovaCascade routes imageBase64 through 3-level vision pipeline and edge
     };
 
     assert.equal(json.ok, true);
-    assert.equal(json.provider, 'mistral');
+    assert.equal(json.provider, 'groq');
     assert.ok(json.reply.includes('ккал'));
     assert.equal(json.replyLanguage, 'ru-RU');
-    // Practice language MUST stay en-US even though food breakdown is in Russian
     assert.equal(json.lockedLanguage, 'en-US');
-    // Server history is strictly device-only (always empty from backend)
     assert.equal(json.history.length, 0);
     assert.ok(visionCalls.includes('gemini'));
-    assert.equal(visionCalls[visionCalls.length - 1], 'mistral');
+    assert.equal(visionCalls[visionCalls.length - 1], 'groq');
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('POST /api/chat fast-skips 401 Groq straight to Mistral without burning all 5 Groq models', async () => {
+test('POST /api/chat fast-skips 401 Gemini straight to Groq without burning remaining Gemini models', async () => {
   const originalFetch = globalThis.fetch;
   const calledProviders: string[] = [];
 
   globalThis.fetch = (async (input: string | URL | Request) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      calledProviders.push('gemini');
+      return new Response(JSON.stringify({ error: { message: 'API_KEY_INVALID' } }), { status: 401 });
+    }
     if (urlStr.includes('api.groq.com')) {
       calledProviders.push('groq');
-      return new Response(JSON.stringify({ error: { message: 'invalid_api_key' } }), { status: 401 });
-    }
-    if (urlStr.includes('api.mistral.ai')) {
-      calledProviders.push('mistral');
       return new Response(
         JSON.stringify({
           choices: [
@@ -400,7 +290,7 @@ test('POST /api/chat fast-skips 401 Groq straight to Mistral without burning all
               message: {
                 content: JSON.stringify({
                   transcript: 'Привет',
-                  reply: 'Привет! Быстро переключилась на резервный канал.',
+                  reply: 'Привет! Быстро переключилась на Groq.',
                   emotionId: 'friendlysmile',
                   detectedLanguage: 'ru-RU',
                 }),
@@ -432,36 +322,36 @@ test('POST /api/chat fast-skips 401 Groq straight to Mistral without burning all
       {
         NOVA_KV: kv,
         TELEGRAM_BOT_TOKEN: botToken,
-        GROQ_API_KEY: 'bad-groq-key',
-        MISTRAL_API_KEY: 'good-mistral-key',
+        GEMINI_API_KEY: 'bad-gem-key',
+        GROQ_API_KEY: 'good-groq-key',
       }
     );
 
     assert.equal(res?.status, 200);
     const json = (await res!.json()) as { ok: boolean; provider: string; reply: string };
     assert.equal(json.ok, true);
-    assert.equal(json.provider, 'mistral');
-    assert.deepEqual(calledProviders, ['groq', 'mistral']);
+    assert.equal(json.provider, 'groq');
+    assert.deepEqual(calledProviders, ['gemini', 'groq']);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('askNovaCascade enforces 60s cooldown so next immediate turn skips already-401 Groq and goes straight to Mistral', async () => {
+test('askNovaCascade enforces 60s cooldown so next immediate turn skips already-401 Gemini and goes straight to Groq', async () => {
   const originalFetch = globalThis.fetch;
   const calledProviders: string[] = [];
 
   globalThis.fetch = (async (input: string | URL | Request) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('generativelanguage.googleapis.com')) {
+      calledProviders.push('gemini');
+      return new Response(JSON.stringify({ error: { message: 'API_KEY_INVALID' } }), { status: 401 });
+    }
     if (urlStr.includes('api.groq.com')) {
       calledProviders.push('groq');
-      return new Response(JSON.stringify({ error: { message: 'invalid_api_key' } }), { status: 401 });
-    }
-    if (urlStr.includes('api.mistral.ai')) {
-      calledProviders.push('mistral');
       return new Response(
         JSON.stringify({
-          choices: [{ message: { content: 'Mistral reply with zero wasted Groq retries!' } }],
+          choices: [{ message: { content: 'Groq reply with zero wasted Gemini retries!' } }],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -470,17 +360,17 @@ test('askNovaCascade enforces 60s cooldown so next immediate turn skips already-
   }) as typeof fetch;
 
   try {
-    const env = { GROQ_API_KEY: 'bad-key-cooldown', MISTRAL_API_KEY: 'ok-mistral-key' };
+    const env = { GEMINI_API_KEY: 'bad-gem-cooldown', GROQ_API_KEY: 'ok-groq-key' };
     const profile = { native_language: 'en-US', active_language: 'en-US', user_name: 'Sam' };
 
     const turn1 = await askNovaCascade(env, profile, [{ role: 'user', content: 'Turn 1' }]);
-    assert.equal(turn1.provider, 'mistral');
-    assert.deepEqual(calledProviders, ['groq', 'mistral']);
+    assert.equal(turn1.provider, 'groq');
+    assert.deepEqual(calledProviders, ['gemini', 'groq']);
 
     calledProviders.length = 0;
     const turn2 = await askNovaCascade(env, profile, [{ role: 'user', content: 'Turn 2' }]);
-    assert.equal(turn2.provider, 'mistral');
-    assert.deepEqual(calledProviders, ['mistral']);
+    assert.equal(turn2.provider, 'groq');
+    assert.deepEqual(calledProviders, ['groq']);
   } finally {
     globalThis.fetch = originalFetch;
   }

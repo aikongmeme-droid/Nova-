@@ -23,6 +23,7 @@ import {
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveVoiceCallReplyLanguage,
+  toShortVoiceLang,
 } from './shared/languageLock';
 import {
   DEFAULT_PERSONALITY_TRAITS,
@@ -158,6 +159,7 @@ export default function App() {
   const purchaseHistoryRef = useRef<PurchaseLedgerItem[]>([]);
   const [firstSeenTimestamp, setFirstSeenTimestamp] = useState<number | null>(null);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(false);
+  const [turnLogs, setTurnLogs] = useState<string[]>([]);
   const kvBoundRef = useRef<boolean>(false);
   const liveWsSupportedRef = useRef<boolean>(false);
   const stateHydratedRef = useRef<boolean>(false);
@@ -1799,18 +1801,20 @@ export default function App() {
         data.replyLanguage || data.detectedLanguage || data.lockedLanguage,
         detectedUtteranceLang || lockedLanguageRef.current || 'en-US'
       );
-      if (data.diagnostics) {
-        console.info('[NOVA VOICE]', {
-          turnSeq: myTurnSeq,
-          detectedInputLanguage: data.diagnostics.detectedInputLanguage,
-          userText: data.diagnostics.userText,
-          provider: data.diagnostics.provider,
-          model: data.diagnostics.model,
-          skippedProviders: data.diagnostics.skippedProviders,
-          replyLanguage: replyLang,
-          serverTtsEngine: data.diagnostics.ttsEngine,
-        });
-      }
+      const sttLogLang = toShortVoiceLang(
+        detectedUtteranceLang || data.diagnostics?.detectedInputLanguage || replyLang
+      );
+      const sttLogRaw = (payload.textInput || data.diagnostics?.userText || '').trim().slice(0, 120);
+      const llmLogProvider =
+        data.diagnostics?.provider === 'groq' || data.provider === 'groq' ? 'groq' : 'gemini';
+      const llmLogMs =
+        typeof data.diagnostics?.llmLatencyMs === 'number' ? data.diagnostics.llmLatencyMs : 0;
+      const replyLogLang = toShortVoiceLang(replyLang);
+      const recordTurnLog = (voiceLabel: string) => {
+        const line = `[STT: ${sttLogLang}, ${sttLogRaw}] -> [LLM: ${llmLogProvider}, ${llmLogMs}ms, ${replyLogLang}] -> [TTS: ${voiceLabel}/${replyLogLang}]`;
+        console.info(line);
+        setTurnLogs((prev) => [line, ...prev].slice(0, 12));
+      };
       if (data.reply) {
         lastAiReplyRef.current = {
           text: data.reply,
@@ -1882,12 +1886,7 @@ export default function App() {
               handleSubtitleAndEmotionProgress
             );
             if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
-              console.info('[NOVA TTS PLAYBACK]', {
-                turnSeq: myTurnSeq,
-                engine: data.diagnostics?.ttsEngine || `server:${NOVA_TENDER_VOICE_NAME}`,
-                targetLang: replyLang,
-                mode: 'inline',
-              });
+              recordTurnLog(NOVA_TENDER_VOICE_NAME);
               lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
@@ -1904,12 +1903,7 @@ export default function App() {
               handleSubtitleAndEmotionProgress
             );
             if (playedServer && voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
-              console.info('[NOVA TTS PLAYBACK]', {
-                turnSeq: myTurnSeq,
-                engine: 'server:/api/tts',
-                targetLang: replyLang,
-                mode: 'fallback',
-              });
+              recordTurnLog(NOVA_TENDER_VOICE_NAME);
               lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
@@ -1951,14 +1945,13 @@ export default function App() {
                 errorMessage: 'No device voice installed',
                 resolvedLang: replyLang,
               };
-          console.info('[NOVA TTS PLAYBACK]', {
-            turnSeq: myTurnSeq,
-            engine: speakResult.didStart ? 'device' : 'none',
-            targetLang: replyLang,
-            voiceName: 'voiceName' in speakResult ? speakResult.voiceName : undefined,
-            voiceLang: 'voiceLang' in speakResult ? speakResult.voiceLang : undefined,
-            reason: speakResult.reason,
-          });
+          recordTurnLog(
+            'voiceName' in speakResult && speakResult.voiceName
+              ? speakResult.voiceName
+              : speakResult.didStart
+                ? 'device'
+                : 'none'
+          );
 
           if (
             !speakResult.completed &&
@@ -2921,6 +2914,7 @@ export default function App() {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);
         }}
+        turnLogs={turnLogs}
       />
 
       {/* Global tactile ripple animation on tap */}

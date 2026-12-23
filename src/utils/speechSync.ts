@@ -615,6 +615,7 @@ export class SpeechSyncController {
   private voicesListenerAttached = false;
   private lockedDeviceVoiceURI: string | null = null;
   private lockedDeviceVoiceLang: string | null = null;
+  private lockedDeviceVoicesByLang = new Map<string, string>();
 
   constructor(initialLang = 'en-US') {
     this.currentLang = initialLang || 'en-US';
@@ -622,6 +623,10 @@ export class SpeechSyncController {
     if (saved?.deviceVoiceURI) {
       this.lockedDeviceVoiceURI = saved.deviceVoiceURI;
       this.lockedDeviceVoiceLang = saved.lang;
+      const base = (saved.lang || '').toLowerCase().replace(/_/g, '-').split('-')[0];
+      if (base) {
+        this.lockedDeviceVoicesByLang.set(base, saved.deviceVoiceURI);
+      }
     }
     this.ensureVoicesPreloaded();
   }
@@ -1611,10 +1616,14 @@ export class SpeechSyncController {
               .toLowerCase()
               .replace(/_/g, '-')
               .split('-')[0];
+            const perLangUri = targetBase
+              ? this.lockedDeviceVoicesByLang.get(targetBase) ?? null
+              : null;
             const reusableUri =
-              this.lockedDeviceVoiceURI && (!lockedBase || lockedBase === targetBase)
+              perLangUri ||
+              (this.lockedDeviceVoiceURI && (!lockedBase || lockedBase === targetBase)
                 ? this.lockedDeviceVoiceURI
-                : null;
+                : null);
             const voice = selectNativeFemaleVoice(targetLang, voicesList, reusableUri);
             if (voice) {
               utterance.voice = voice;
@@ -1622,20 +1631,29 @@ export class SpeechSyncController {
               chosenVoiceName = voice.name || undefined;
               chosenVoiceLang = voice.lang || targetLang;
               const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
-              if (chosenUri && chosenUri !== this.lockedDeviceVoiceURI) {
-                this.lockedDeviceVoiceURI = chosenUri;
-                this.lockedDeviceVoiceLang = voice.lang || targetLang;
-                const existing = loadLockedVoiceProfile();
-                saveLockedVoiceProfile({
-                  engine: existing?.engine ?? 'device',
-                  serverVoiceId: NOVA_TENDER_VOICE_NAME,
-                  deviceVoiceURI: chosenUri,
-                  deviceVoiceName: voice.name || null,
-                  lang: voice.lang || targetLang,
-                  rate: NOVA_TENDER_VOICE_RATE,
-                  pitch: NOVA_TENDER_VOICE_PITCH,
-                  lockedAt: existing?.lockedAt ?? Date.now(),
-                });
+              const chosenBase = (voice.lang || targetLang)
+                .toLowerCase()
+                .replace(/_/g, '-')
+                .split('-')[0];
+              if (chosenUri) {
+                if (chosenBase) {
+                  this.lockedDeviceVoicesByLang.set(chosenBase, chosenUri);
+                }
+                if (chosenUri !== this.lockedDeviceVoiceURI) {
+                  this.lockedDeviceVoiceURI = chosenUri;
+                  this.lockedDeviceVoiceLang = voice.lang || targetLang;
+                  const existing = loadLockedVoiceProfile();
+                  saveLockedVoiceProfile({
+                    engine: existing?.engine ?? 'device',
+                    serverVoiceId: NOVA_TENDER_VOICE_NAME,
+                    deviceVoiceURI: chosenUri,
+                    deviceVoiceName: voice.name || null,
+                    lang: voice.lang || targetLang,
+                    rate: NOVA_TENDER_VOICE_RATE,
+                    pitch: NOVA_TENDER_VOICE_PITCH,
+                    lockedAt: existing?.lockedAt ?? Date.now(),
+                  });
+                }
               }
             }
           } catch {

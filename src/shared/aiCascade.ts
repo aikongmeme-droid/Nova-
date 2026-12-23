@@ -413,45 +413,17 @@ export async function askNovaCascade(
   const visionGeminiModel =
     (typeof env.GEMINI_MODEL === 'string' && env.GEMINI_MODEL.trim()) || GEMINI_CHAT_MODELS[0];
   const groqVisionModel = env.GROQ_VISION_MODEL || DEFAULT_GROQ_VISION_MODEL;
-  const mistralVisionModel = env.MISTRAL_VISION_MODEL || DEFAULT_MISTRAL_VISION_MODEL;
-  const openRouterModel = env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL;
-
-  const groqTextModels = Array.from(
-    new Set([
-      ...(env.GROQ_MODEL?.trim() ? [env.GROQ_MODEL.trim()] : []),
-      ...GROQ_CHAT_MODELS,
-      ...getCachedDynamicGroqModels(),
-    ])
-  );
   const geminiTextModels = Array.from(
     new Set([
       ...(env.GEMINI_MODEL?.trim() ? [env.GEMINI_MODEL.trim()] : []),
       ...GEMINI_CHAT_MODELS,
     ])
   );
-  const mistralTextModels = Array.from(
+  const groqTextModels = Array.from(
     new Set([
-      ...(env.MISTRAL_MODEL?.trim() ? [env.MISTRAL_MODEL.trim()] : []),
-      ...MISTRAL_CHAT_MODELS,
-    ])
-  );
-  const openRouterModels = Array.from(
-    new Set([
-      ...(env.OPENROUTER_MODEL?.trim() ? [env.OPENROUTER_MODEL.trim()] : []),
-      ...OPENROUTER_CHAT_MODELS,
-      ...getCachedDynamicOpenRouterModels(),
-    ])
-  );
-  const cohereModels = Array.from(
-    new Set([
-      ...(env.COHERE_MODEL?.trim() ? [env.COHERE_MODEL.trim()] : []),
-      ...COHERE_CHAT_MODELS,
-    ])
-  );
-  const cfModels = Array.from(
-    new Set([
-      ...(env.CLOUDFLARE_AI_MODEL?.trim() ? [env.CLOUDFLARE_AI_MODEL.trim()] : []),
-      ...CLOUDFLARE_AI_CHAT_MODELS,
+      ...(env.GROQ_MODEL?.trim() ? [env.GROQ_MODEL.trim()] : []),
+      ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels(),
     ])
   );
 
@@ -504,52 +476,26 @@ export async function askNovaCascade(
               },
             ]
           : []),
-        ...(env.MISTRAL_API_KEY?.trim()
-          ? [
-              {
-                provider: 'mistral' as const,
-                model: mistralVisionModel,
-                apiKey: env.MISTRAL_API_KEY,
-                run: () =>
-                  callOpenAICompat({
-                    name: 'mistral-vision',
-                    url: 'https://api.mistral.ai/v1/chat/completions',
-                    apiKey: env.MISTRAL_API_KEY,
-                    model: mistralVisionModel,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    imageBase64,
-                    mimeType,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-                  }),
-              },
-            ]
-          : []),
-        ...(env.OPENROUTER_API_KEY?.trim()
-          ? [
-              {
-                provider: 'openrouter' as const,
-                model: openRouterModel,
-                apiKey: env.OPENROUTER_API_KEY,
-                run: () =>
-                  callOpenAICompat({
-                    name: 'openrouter-vision',
-                    url: 'https://openrouter.ai/api/v1/chat/completions',
-                    apiKey: env.OPENROUTER_API_KEY,
-                    model: openRouterModel,
-                    systemPrompt,
-                    messages: boundedMessages,
-                    imageBase64,
-                    mimeType,
-                    maxTokens,
-                    timeoutMs: options?.timeoutMs ?? CASCADE_VISION_TIMEOUT_MS,
-                  }),
-              },
-            ]
-          : []),
       ]
     : [
+        // Step 1: Gemini fast flash-lite cascade FIRST (strict 2000ms)
+        ...(env.GEMINI_API_KEY?.trim()
+          ? geminiTextModels.map((model) => ({
+              provider: 'gemini' as const,
+              model,
+              apiKey: env.GEMINI_API_KEY,
+              run: () =>
+                callGeminiCascade({
+                  env,
+                  systemPrompt,
+                  messages: boundedMessages,
+                  model,
+                  maxOutputTokens: maxTokens,
+                  timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
+                }),
+            }))
+          : []),
+        // Step 2: Groq fallback cascade SECOND (strict 2000ms)
         ...(env.GROQ_API_KEY?.trim()
           ? groqTextModels.map((model) => ({
               provider: 'groq' as const,
@@ -568,89 +514,6 @@ export async function askNovaCascade(
                 }),
             }))
           : []),
-        ...(env.GEMINI_API_KEY?.trim()
-          ? geminiTextModels.map((model) => ({
-              provider: 'gemini' as const,
-              model,
-              apiKey: env.GEMINI_API_KEY,
-              run: () =>
-                callGeminiCascade({
-                  env,
-                  systemPrompt,
-                  messages: boundedMessages,
-                  model,
-                  maxOutputTokens: maxTokens,
-                  timeoutMs: options?.timeoutMs ?? PRIMARY_GEMINI_TIMEOUT_MS,
-                }),
-            }))
-          : []),
-        ...(env.MISTRAL_API_KEY?.trim()
-          ? mistralTextModels.map((model) => ({
-              provider: 'mistral' as const,
-              model,
-              apiKey: env.MISTRAL_API_KEY,
-              run: () =>
-                callOpenAICompat({
-                  name: 'mistral',
-                  url: 'https://api.mistral.ai/v1/chat/completions',
-                  apiKey: env.MISTRAL_API_KEY,
-                  model,
-                  systemPrompt,
-                  messages: boundedMessages,
-                  maxTokens,
-                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                }),
-            }))
-          : []),
-        ...(env.OPENROUTER_API_KEY?.trim()
-          ? openRouterModels.map((model) => ({
-              provider: 'openrouter' as const,
-              model,
-              apiKey: env.OPENROUTER_API_KEY,
-              run: () =>
-                callOpenAICompat({
-                  name: 'openrouter',
-                  url: 'https://openrouter.ai/api/v1/chat/completions',
-                  apiKey: env.OPENROUTER_API_KEY,
-                  model,
-                  systemPrompt,
-                  messages: boundedMessages,
-                  maxTokens,
-                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                }),
-            }))
-          : []),
-        ...(env.COHERE_API_KEY?.trim()
-          ? cohereModels.map((model) => ({
-              provider: 'cohere' as const,
-              model,
-              apiKey: env.COHERE_API_KEY,
-              run: () =>
-                callCohereChat({
-                  apiKey: env.COHERE_API_KEY,
-                  systemPrompt,
-                  messages: boundedMessages,
-                  model,
-                  maxTokens,
-                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                }),
-            }))
-          : []),
-        ...(env.AI && typeof env.AI.run === 'function'
-          ? cfModels.map((model) => ({
-              provider: 'cloudflare-ai' as const,
-              model,
-              run: () =>
-                callCloudflareAI({
-                  ai: env.AI,
-                  systemPrompt,
-                  messages: boundedMessages,
-                  model,
-                  maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
-                  timeoutMs: options?.timeoutMs ?? CASCADE_PROVIDER_TIMEOUT_MS,
-                }),
-            }))
-          : []),
       ];
 
   const estimatedInputTokens =
@@ -660,7 +523,7 @@ export async function askNovaCascade(
   const pipeline = routeAttemptsByQuotaAndTask(filterActiveAiAttempts(rawPipeline), {
     taskType,
     estimatedTokens: estimatedInputTokens + maxTokens,
-    rotateVoiceProviders: options?.rotateVoiceProviders,
+    rotateVoiceProviders: false,
   });
   const errors: string[] = [];
   const turnStartedAt = Date.now();

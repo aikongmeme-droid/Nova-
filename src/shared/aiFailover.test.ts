@@ -36,7 +36,7 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 single-key Gemini models second', () => {
+test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 single-key Groq models second at 2000ms', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
@@ -65,40 +65,39 @@ test('buildAiChatAttempts strictly runs 6 single-key Groq models first and 7 sin
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2500);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 2500);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 2500);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2000);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 2000);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 2000);
   assert.equal(attempts.length, 13);
 
-  // First 6 attempts: ultra-fast single-key Groq free-tier cascade
-  assert.equal(attempts[0].provider, 'groq');
+  // First 7 attempts: single-key Gemini fast flash-lite cascade
+  assert.equal(attempts[0].provider, 'gemini');
   assert.equal(attempts[0].usedKey, 'key1');
-  assert.equal(attempts[0].apiKey, 'single-groq-key');
-  assert.equal(attempts[0].label, 'groq_primary');
-  assert.equal(attempts[0].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[0].timeoutMs, 2500);
+  assert.equal(attempts[0].apiKey, 'single-gemini-key');
+  assert.equal(attempts[0].label, 'primary');
+  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[0].timeoutMs, 2000);
 
-  assert.equal(attempts[1].provider, 'groq');
-  assert.equal(attempts[1].model, 'llama-3.3-70b-versatile');
-  assert.equal(attempts[2].model, 'meta-llama/llama-4-scout-17b-16e-instruct');
-  assert.equal(attempts[3].model, 'openai/gpt-oss-20b');
-  assert.equal(attempts[4].model, 'openai/gpt-oss-120b');
-  assert.equal(attempts[5].model, 'qwen/qwen3-32b');
+  assert.equal(attempts[1].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[2].model, 'gemini-4-hydrogen');
+  assert.equal(attempts[3].model, 'gemini-3.8-flash');
+  assert.equal(attempts[4].model, 'gemini-3.6-flash');
+  assert.equal(attempts[5].model, 'gemma-4-26b-a4b-it');
+  assert.equal(attempts[6].model, 'gemma-4-31b-it');
 
-  // Next 7 attempts: single-key Gemini free-tier cascade
-  assert.equal(attempts[6].provider, 'gemini');
-  assert.equal(attempts[6].usedKey, 'key2');
-  assert.equal(attempts[6].apiKey, 'single-gemini-key');
-  assert.equal(attempts[6].label, 'primary');
-  assert.equal(attempts[6].model, 'gemini-3.5-flash-lite');
-  assert.equal(attempts[6].timeoutMs, 2500);
+  // Next 6 attempts: single-key Groq fallback cascade
+  assert.equal(attempts[7].provider, 'groq');
+  assert.equal(attempts[7].usedKey, 'key2');
+  assert.equal(attempts[7].apiKey, 'single-groq-key');
+  assert.equal(attempts[7].label, 'groq_primary');
+  assert.equal(attempts[7].model, 'llama-3.1-8b-instant');
+  assert.equal(attempts[7].timeoutMs, 2000);
 
-  assert.equal(attempts[7].model, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[8].model, 'gemini-4-hydrogen');
-  assert.equal(attempts[9].model, 'gemini-3.8-flash');
-  assert.equal(attempts[10].model, 'gemini-3.6-flash');
-  assert.equal(attempts[11].model, 'gemma-4-26b-a4b-it');
-  assert.equal(attempts[12].model, 'gemma-4-31b-it');
+  assert.equal(attempts[8].model, 'llama-3.3-70b-versatile');
+  assert.equal(attempts[9].model, 'meta-llama/llama-4-scout-17b-16e-instruct');
+  assert.equal(attempts[10].model, 'openai/gpt-oss-20b');
+  assert.equal(attempts[11].model, 'openai/gpt-oss-120b');
+  assert.equal(attempts[12].model, 'qwen/qwen3-32b');
 });
 
 test('buildAiChatAttempts supports single GROQ_API_KEY cleanly when GEMINI_API_KEY is absent', () => {
@@ -447,7 +446,7 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
       nowMs: t0,
     });
     const afterModel429 = filterActiveAiAttempts(attempts, t0 + 5000);
-    assert.equal(afterModel429[0].model, 'llama-3.1-8b-instant');
+    assert.equal(afterModel429[0].model, 'gemini-3.5-flash-lite');
     assert.equal(
       afterModel429.some((a) => a.model === 'gemini-4-hydrogen'),
       false
@@ -481,8 +480,12 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
       false
     );
     assert.equal(
-      afterGroq401.some((a) => a.provider === 'mistral'),
+      afterGroq401.some((a) => a.provider === 'gemini'),
       true
+    );
+    assert.equal(
+      afterGroq401.some((a) => a.provider === 'mistral'),
+      false
     );
 
     // After 60 seconds, cooldowns expire cleanly

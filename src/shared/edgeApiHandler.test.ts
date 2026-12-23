@@ -693,10 +693,13 @@ test('POST /api/chat returns structured diagnostics (skippedProviders, model, tt
         (s) => s.provider === 'groq' && s.reason === 'missing_key'
       )
     );
-    assert.ok(
-      json.diagnostics.skippedProviders.some(
-        (s) => s.provider === 'mistral' && s.reason === 'missing_key'
-      )
+    assert.equal(
+      json.diagnostics.skippedProviders.some((s) => s.provider === 'mistral' || s.provider === 'openrouter' || s.provider === 'cohere'),
+      false
+    );
+    assert.match(
+      (json.diagnostics as { turnLogLine?: string }).turnLogLine || '',
+      /^\[STT: ru, .*\] -> \[LLM: gemini, \d+ms, ru\] -> \[TTS: .+\/ru\]$/
     );
   } finally {
     globalThis.fetch = origFetch;

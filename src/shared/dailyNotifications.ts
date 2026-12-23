@@ -649,19 +649,9 @@ export async function generateDailyNotificationCaption(
           attempt.model
         );
         if (accepted) return accepted;
-      } else if (
-        attempt.provider === 'groq' ||
-        attempt.provider === 'mistral' ||
-        attempt.provider === 'openrouter'
-      ) {
-        const endpoint =
-          attempt.provider === 'groq'
-            ? 'https://api.groq.com/openai/v1/chat/completions'
-            : attempt.provider === 'mistral'
-              ? 'https://api.mistral.ai/v1/chat/completions'
-              : 'https://openrouter.ai/api/v1/chat/completions';
+      } else if (attempt.provider === 'groq') {
         const res = await fetchWithTimeout(
-          endpoint,
+          'https://api.groq.com/openai/v1/chat/completions',
           {
             method: 'POST',
             headers: {
@@ -688,56 +678,6 @@ export async function generateDailyNotificationCaption(
           data.choices?.[0]?.message?.content || '',
           attempt.model
         );
-        if (accepted) return accepted;
-      } else if (attempt.provider === 'cohere') {
-        const res = await fetchWithTimeout(
-          'https://api.cohere.com/v2/chat',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${attempt.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: attempt.model,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userPrompt },
-              ],
-              temperature,
-              max_tokens: AI_MAX_OUTPUT_TOKENS,
-            }),
-          },
-          attempt.timeoutMs
-        );
-        if (!res.ok) continue;
-        const data = (await res.json().catch(() => ({}))) as {
-          message?: { content?: Array<{ text?: string }> };
-        };
-        const accepted = acceptIfUnique(
-          data.message?.content?.[0]?.text || '',
-          attempt.model
-        );
-        if (accepted) return accepted;
-      } else if (attempt.provider === 'cloudflare-ai') {
-        const runResult = await Promise.race([
-          attempt.binding.run(attempt.model, {
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-            max_tokens: AI_MAX_OUTPUT_TOKENS,
-            temperature,
-          }),
-          new Promise<null>((_, reject) =>
-            setTimeout(() => reject(new Error('ai_timeout')), attempt.timeoutMs)
-          ),
-        ]);
-        const rawText =
-          runResult && typeof runResult === 'object' && 'response' in runResult
-            ? String((runResult as { response?: string }).response || '')
-            : '';
-        const accepted = acceptIfUnique(rawText, attempt.model);
         if (accepted) return accepted;
       }
     } catch {

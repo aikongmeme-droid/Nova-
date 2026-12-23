@@ -1278,11 +1278,11 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
       history: Array<{ role: string; content: string }>;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.usedKey, 'key2');
+    assert.equal(json.usedKey, 'key1');
     assert.equal(json.provider, 'gemini');
     assert.ok(json.reply.includes("I'm doing great"));
-    // Groq is attempted first (6 free models); when Groq fails, Gemini reserve succeeds seamlessly
-    assert.deepEqual(callSequence, ['groq', 'groq', 'groq', 'groq', 'groq', 'groq', 'gemini']);
+    // Gemini is attempted first (key1); succeeds immediately without calling Groq
+    assert.deepEqual(callSequence, ['gemini']);
     // System prompt includes only last 6 messages (HIST_07..HIST_12), NOT HIST_01..HIST_06
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
     assert.ok(!geminiPayloadSerialized.includes('HIST_06'));
@@ -1438,9 +1438,9 @@ test('edgeApiHandler /api/chat returns HTTP 200 { ok: false, minutesDeducted: fa
       balance: { totalSecondsRemaining: number };
     };
 
-    // Groq attempted first (fastest), then Gemini reserve attempts cleanly
-    assert.equal(sequence[0], 'groq');
-    assert.ok(sequence.includes('gemini'));
+    // Gemini attempted first, then Groq fallback attempts cleanly
+    assert.equal(sequence[0], 'gemini');
+    assert.ok(sequence.includes('groq'));
     assert.equal(errJson.ok, false);
     assert.equal(errJson.minutesDeducted, false);
     assert.equal(errJson.freeSeconds, 25800);
@@ -1557,11 +1557,16 @@ test('edgeApiHandler /api/chat fails over sequentially (not parallel) across 5 G
       provider: string;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.usedKey, 'key1');
+    assert.equal(json.usedKey, 'key2');
     assert.equal(json.provider, 'groq');
     assert.equal(json.reply, 'Привет! Я здесь, давай поболтаем!');
     assert.equal(maxConcurrentCalls, 1);
     assert.deepEqual(seenEvents, [
+      'key1:gemini:gemini-3.5-flash-lite',
+      'key1:gemini:gemini-3.1-flash-lite',
+      'key1:gemini:gemini-4-hydrogen',
+      'key1:gemini:gemma-4-26b-a4b-it',
+      'key1:gemini:gemma-4-31b-it',
       'key2:groq:llama-3.1-8b-instant',
     ]);
   } finally {

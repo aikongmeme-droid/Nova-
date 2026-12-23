@@ -1440,12 +1440,22 @@ export function resolveInitialSpeechHintLang(params: {
 }
 
 /**
- * Resolves the active reply/TTS language for a live RU+EN (and multilingual) phone-call turn.
+ * Compact 2-letter language tag for phone-call turn logs (`ru` / `en` / etc.).
+ */
+export function toShortVoiceLang(lang: string | null | undefined): string {
+  const base = getBaseLang(lang);
+  return base || 'en';
+}
+
+/**
+ * Resolves the active reply/TTS language for a live RU+EN phone-call turn.
  * Priority:
  * 1. Explicit user command to switch languages ("switch to English", "говори по-русски", etc.)
- * 2. Clear language of the user's actual spoken utterance in the current turn (Cyrillic -> ru-RU, Latin English -> en-US)
- * 3. Model-reported language when non-ambiguous
- * 4. Existing conversation language or browser hint (never blindly drops RU/EN speech)
+ * 2. Hard script rule on the actual spoken utterance in the current turn:
+ *    - Any Cyrillic character -> forced `ru-RU` (`lang="ru"`)
+ *    - Latin characters with NO Cyrillic -> forced `en-US` (`lang="en"`)
+ * 3. Model-reported language when no script text is available
+ * 4. Existing conversation language or browser hint
  */
 export function resolveVoiceCallReplyLanguage(params: {
   userText?: string | null;
@@ -1483,18 +1493,39 @@ export function resolveVoiceCallReplyLanguage(params: {
   }
 
   if (text && !isAmbiguousShortUtterance(text)) {
+    const hasCyrillic = /[\u0400-\u04FF]/.test(text);
+    const hasLatin = /[a-zA-Z]/.test(text);
+
+    // Hard user rule: ANY Cyrillic in live voice utterance -> forced ru-RU (`lang="ru"`)
+    if (hasCyrillic) {
+      return {
+        language: 'ru-RU',
+        didSwitch: Boolean(current && getBaseLang(current) !== 'ru'),
+        reason: 'current-utterance',
+      };
+    }
+
+    // Hard user rule: Latin without Cyrillic -> forced en-US (`lang="en"`)
+    if (hasLatin && !hasCyrillic) {
+      const detected = inferDominantLanguageWithConfidence(text);
+      const nextLang =
+        detected.confident && detected.language && getBaseLang(detected.language) !== 'en'
+          ? detected.language
+          : 'en-US';
+      return {
+        language: nextLang,
+        didSwitch: Boolean(current && getBaseLang(nextLang) !== getBaseLang(current)),
+        reason: 'current-utterance',
+      };
+    }
+
     const detected = inferDominantLanguageWithConfidence(text);
-    if (detected.language) {
-      const hasCyrillic = /[\u0400-\u04FF]/.test(text);
-      const hasLatin = /[a-zA-Z]/.test(text);
-      // Strong real-script detection for RU/EN live calls even on medium phrases
-      if (detected.confident || (hasCyrillic && !hasLatin) || (hasLatin && !hasCyrillic && text.length >= 6)) {
-        return {
-          language: detected.language,
-          didSwitch: Boolean(current && getBaseLang(detected.language) !== getBaseLang(current)),
-          reason: 'current-utterance',
-        };
-      }
+    if (detected.confident && detected.language) {
+      return {
+        language: detected.language,
+        didSwitch: Boolean(current && getBaseLang(detected.language) !== getBaseLang(current)),
+        reason: 'current-utterance',
+      };
     }
   }
 
@@ -1513,5 +1544,6 @@ export function resolveVoiceCallReplyLanguage(params: {
 
   return { language: fallback, didSwitch: false, reason: 'default' };
 }
+
 
 

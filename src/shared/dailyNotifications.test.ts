@@ -414,22 +414,30 @@ test('daily notification fallback and AI prompt guarantee unique non-repeating c
   assert.match(prompt.systemPrompt, /Привет, Анна! Как твой день\?/);
   assert.match(prompt.systemPrompt, /2026-12-06/);
 
-  // Verify Cloudflare AI fallback works and skips repeated caption from Gemini
+  // Verify Groq fallback works and skips repeated caption from Gemini
   const origFetch = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const urlStr = String(input);
+    if (urlStr.includes('api.groq.com')) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Hey Anna! Thinking of Rome today — got two minutes to catch up?' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
       JSON.stringify({
         candidates: [{ content: { parts: [{ text: 'Same repeated text from yesterday!' }] } }],
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
-    )) as typeof fetch;
+    );
+  }) as typeof fetch;
   try {
     const res = await generateDailyNotificationCaption(
       {
         GEMINI_API_KEY: 'gem-key',
-        AI: {
-          run: async () => ({ response: 'Hey Anna! Thinking of Rome today — got two minutes to catch up?' }),
-        },
+        GROQ_API_KEY: 'groq-key',
       },
       {
         firstName: 'Anna',

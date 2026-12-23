@@ -44,6 +44,7 @@ export function buildNovaSystemInstruction(params: {
   includeFullRecentContext?: boolean;
   hasImage?: boolean;
   omitHistoryBlock?: boolean;
+  strictTurnLanguage?: string | null;
 }): string {
   const memoryBlock =
     params.memories.length > 0
@@ -108,6 +109,14 @@ export function buildNovaSystemInstruction(params: {
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
 
+  const strictBase = (params.strictTurnLanguage || '').trim().toLowerCase().split(/[-_]/)[0];
+  const strictTurnLine =
+    strictBase === 'ru'
+      ? '\nHARD TURN OVERRIDE (lang="ru"): The user utterance contains Cyrillic. Reply ONLY in Russian — do NOT reply in English.'
+      : strictBase === 'en'
+        ? '\nHARD TURN OVERRIDE (lang="en"): The user utterance is Latin/English. Reply ONLY in English — do NOT reply in Russian.'
+        : '';
+
   const languageRuleBlock = lockedLabel
     ? `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: ${lockedLabel}):
 - By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; any other language -> that same language) unless the user explicitly asked to switch to English or another language or asked for translation/practice.
@@ -119,10 +128,10 @@ export function buildNovaSystemInstruction(params: {
         params.isLiveVoice
           ? ' Call `switch_language` when the user explicitly requests switching language.'
           : ' Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly requests changing language.'
-      }`
+      }${strictTurnLine}`
     : `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — AUTO-DETECT): By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; never default blindly to EN/RU) unless they explicitly ask to switch to English or translate (${
         params.isLiveVoice ? 'call `switch_language`' : 'set `detectedLanguage`'
-      }).`;
+      }).${strictTurnLine}`;
 
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const coachNote = checkTargetSpec

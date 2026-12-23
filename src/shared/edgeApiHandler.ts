@@ -31,6 +31,7 @@ import {
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
   resolveVoiceCallReplyLanguage,
+  toShortVoiceLang,
 } from './languageLock';
 import {
   extractExplicitRememberFact,
@@ -2526,11 +2527,13 @@ async function callAiChatWithFallbackEdge(params: {
   lastTopic?: string | null;
   includeFullRecentContext?: boolean;
   taskType?: AiTaskKind;
+  strictTurnLanguage?: string | null;
 }): Promise<{
   output: EdgeChatTurnOutput;
-  usedProvider: 'gemini' | 'groq' | 'mistral' | 'cloudflare-ai' | 'openrouter' | 'cohere';
+  usedProvider: 'gemini' | 'groq';
   usedModel?: string;
   usedKey: 'key1' | 'key2';
+  llmLatencyMs: number;
   skippedProviders?: Array<{ provider: string; model?: string; reason: string }>;
 }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
@@ -2559,6 +2562,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     moodProfile: params.moodProfile,
     isLiveVoice: false,
     hasImage,
+    strictTurnLanguage: params.strictTurnLanguage,
   };
 
   const sysPrompt = `${buildNovaSystemInstruction(baseInstructionParams)}${jsonFooter}`;
@@ -2616,13 +2620,9 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     );
   }
   const skippedProviders: Array<{ provider: string; model?: string; reason: string }> = [];
-  const providerKeyPresence: Array<{ provider: AiProviderId; present: boolean }> = [
-    { provider: 'groq', present: Boolean(params.env.GROQ_API_KEY?.trim()) },
+  const providerKeyPresence: Array<{ provider: 'gemini' | 'groq'; present: boolean }> = [
     { provider: 'gemini', present: Boolean(params.env.GEMINI_API_KEY?.trim()) },
-    { provider: 'mistral', present: Boolean(params.env.MISTRAL_API_KEY?.trim()) },
-    { provider: 'openrouter', present: Boolean(params.env.OPENROUTER_API_KEY?.trim()) },
-    { provider: 'cohere', present: Boolean(params.env.COHERE_API_KEY?.trim()) },
-    { provider: 'cloudflare-ai', present: Boolean(params.env.AI && typeof params.env.AI.run === 'function') },
+    { provider: 'groq', present: Boolean(params.env.GROQ_API_KEY?.trim()) },
   ];
   for (const entry of providerKeyPresence) {
     if (!entry.present) {
@@ -2663,7 +2663,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const attempts = routeAttemptsByQuotaAndTask(activeAttempts, {
     taskType: resolvedTaskType,
     estimatedTokens: estimatedInputTokens + (hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
-    rotateVoiceProviders: resolvedTaskType === 'voice_chat',
+    rotateVoiceProviders: false,
   });
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
@@ -2695,6 +2695,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           },
           usedProvider: 'groq',
           usedKey: 'key1',
+          llmLatencyMs: 0,
         };
       }
       groqPreText = stt.text;
@@ -2763,12 +2764,14 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
+        const llmLatencyMs = Date.now() - turnStartedAt;
         markEdgeTurnSuccess('gemini', attempt.model);
         return {
           output,
           usedProvider: 'gemini',
           usedModel: attempt.model,
           usedKey: attempt.usedKey,
+          llmLatencyMs,
           skippedProviders,
         };
       }
@@ -2792,6 +2795,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             model: attempt.model,
             estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
           });
+          const llmLatencyMs = Date.now() - turnStartedAt;
           markEdgeTurnSuccess('groq', attempt.model);
           return {
             output: buildStructuredCascadeTurnOutput(
@@ -2802,6 +2806,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
             usedProvider: 'groq',
             usedModel: attempt.model,
             usedKey: attempt.usedKey,
+            llmLatencyMs,
             skippedProviders,
           };
         }
@@ -2832,133 +2837,19 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           model: attempt.model,
           estimatedTokens: estimatedInputTokens + estimateTokensForText(output.reply),
         });
+        const llmLatencyMs = Date.now() - turnStartedAt;
         markEdgeTurnSuccess('groq', attempt.model);
         return {
           output,
           usedProvider: 'groq',
           usedModel: attempt.model,
           usedKey: attempt.usedKey,
+          llmLatencyMs,
           skippedProviders,
         };
       }
 
-      if (attempt.provider === 'mistral') {
-        const res = await callOpenAICompat({
-          name: attempt.label,
-          url: 'https://api.mistral.ai/v1/chat/completions',
-          apiKey: attempt.apiKey,
-          model: attempt.model,
-          systemPrompt: cascadeSysPrompt,
-          messages: cascadeMessages,
-          imageBase64: hasImage ? cleanImageBase64 : null,
-          mimeType: imageMimeType,
-          maxTokens: maxCascadeTokens,
-          timeoutMs: attempt.timeoutMs,
-        });
-        recordProviderSuccess({
-          provider: 'mistral',
-          model: attempt.model,
-          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
-        });
-        markEdgeTurnSuccess('mistral', attempt.model);
-        return {
-          output: buildStructuredCascadeTurnOutput(
-            res.text,
-            params.textInput || (hasImage ? 'Food photo' : ''),
-            fallbackLang
-          ),
-          usedProvider: 'mistral',
-          usedModel: attempt.model,
-          usedKey: attempt.usedKey,
-          skippedProviders,
-        };
-      }
-
-      if (attempt.provider === 'cloudflare-ai') {
-        const res = await callCloudflareAI({
-          ai: attempt.binding,
-          systemPrompt: cascadeSysPrompt,
-          messages: cascadeMessages,
-          model: attempt.model,
-          maxTokens: CLOUDFLARE_AI_MAX_TOKENS,
-          timeoutMs: attempt.timeoutMs,
-        });
-        recordProviderSuccess({
-          provider: 'cloudflare-ai',
-          model: attempt.model,
-          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
-        });
-        markEdgeTurnSuccess('cloudflare-ai', attempt.model);
-        return {
-          output: buildStructuredCascadeTurnOutput(
-            res.text,
-            params.textInput || '',
-            fallbackLang
-          ),
-          usedProvider: 'cloudflare-ai',
-          usedModel: attempt.model,
-          usedKey: attempt.usedKey,
-          skippedProviders,
-        };
-      }
-
-      if (attempt.provider === 'openrouter') {
-        const res = await callOpenAICompat({
-          name: attempt.label,
-          url: 'https://openrouter.ai/api/v1/chat/completions',
-          apiKey: attempt.apiKey,
-          model: attempt.model,
-          systemPrompt: cascadeSysPrompt,
-          messages: cascadeMessages,
-          imageBase64: hasImage ? cleanImageBase64 : null,
-          mimeType: imageMimeType,
-          maxTokens: maxCascadeTokens,
-          timeoutMs: attempt.timeoutMs,
-        });
-        recordProviderSuccess({
-          provider: 'openrouter',
-          model: attempt.model,
-          estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
-        });
-        markEdgeTurnSuccess('openrouter', attempt.model);
-        return {
-          output: buildStructuredCascadeTurnOutput(
-            res.text,
-            params.textInput || (hasImage ? 'Food photo' : ''),
-            fallbackLang
-          ),
-          usedProvider: 'openrouter',
-          usedModel: attempt.model,
-          usedKey: attempt.usedKey,
-          skippedProviders,
-        };
-      }
-
-      const res = await callCohereChat({
-        apiKey: attempt.apiKey,
-        systemPrompt: cascadeSysPrompt,
-        messages: cascadeMessages,
-        model: attempt.model,
-        maxTokens: maxCascadeTokens,
-        timeoutMs: attempt.timeoutMs,
-      });
-      recordProviderSuccess({
-        provider: 'cohere',
-        model: attempt.model,
-        estimatedTokens: estimatedInputTokens + estimateTokensForText(res.text),
-      });
-      markEdgeTurnSuccess('cohere', attempt.model);
-      return {
-        output: buildStructuredCascadeTurnOutput(
-          res.text,
-          params.textInput || '',
-          fallbackLang
-        ),
-        usedProvider: 'cohere',
-        usedModel: attempt.model,
-        usedKey: attempt.usedKey,
-        skippedProviders,
-      };
+      continue;
     } catch (err) {
       lastError = err;
       const errStatusNum =
@@ -3050,12 +2941,8 @@ export async function handleEdgeApiRequest(
   const botUsername = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || null;
 
   if (pathname === '/api/health') {
-    const groqConfigured = Boolean(env.GROQ_API_KEY?.trim());
     const geminiConfigured = Boolean(env.GEMINI_API_KEY?.trim());
-    const mistralConfigured = Boolean(env.MISTRAL_API_KEY?.trim());
-    const openrouterConfigured = Boolean(env.OPENROUTER_API_KEY?.trim());
-    const cohereConfigured = Boolean(env.COHERE_API_KEY?.trim());
-    const cloudflareAiConfigured = Boolean(env.AI && typeof env.AI.run === 'function');
+    const groqConfigured = Boolean(env.GROQ_API_KEY?.trim());
     const telegramConfigured = Boolean(botToken);
     const telemetry = kv.isCloudflareKv
       ? await loadTelemetryFromKv(kv)
@@ -3065,25 +2952,16 @@ export async function handleEdgeApiRequest(
       runtime: env.runtimeName || 'edge-worker',
       geminiConfigured,
       fallbackConfigured: groqConfigured,
-      mistralConfigured,
-      cloudflareAiConfigured,
-      openrouterConfigured,
-      cohereConfigured,
       aiConfigured: hasAnyAiProviderConfigured(env),
       telegramConfigured,
       providers: {
-        groq: groqConfigured,
         gemini: geminiConfigured,
-        mistral: mistralConfigured,
-        openrouter: openrouterConfigured,
-        cohere: cohereConfigured,
-        cloudflareAi: cloudflareAiConfigured,
+        groq: groqConfigured,
         telegram: telegramConfigured,
       },
       bindings: {
         db: kv.isD1,
         kv: kv.isCloudflareKv,
-        ai: cloudflareAiConfigured,
       },
       d1Bound: kv.isD1,
       d1BindingName: env.DB ? 'DB' : env.NOVA_DB ? 'NOVA_DB' : 'none',
@@ -4551,6 +4429,7 @@ export async function handleEdgeApiRequest(
 
   if ((pathname === '/api/chat' || pathname === '/api/chat/turn') && request.method === 'POST') {
     let recordForError: EdgeUserRecord | null = null;
+    let errorLangForCatch = 'en-US';
     try {
       const body = (await request.json().catch(() => ({}))) as {
         userId?: string;
@@ -4763,6 +4642,19 @@ export async function handleEdgeApiRequest(
         traits: body.personalityTraits || record.settings.personalityTraits,
       });
 
+      const preTurnVoiceLang =
+        isVoiceTurn && cleanText && !hasImage
+          ? resolveVoiceCallReplyLanguage({
+              userText: cleanText,
+              currentLanguage: effectiveLockedLang || null,
+              fallbackLanguage: effectiveNativeLang || 'en-US',
+            })
+          : null;
+      const lockedLangForTurn = preTurnVoiceLang ? preTurnVoiceLang.language : effectiveLockedLang;
+      errorLangForCatch = /[\u0400-\u04FF]/.test(cleanText)
+        ? 'ru-RU'
+        : lockedLangForTurn || effectiveNativeLang || 'en-US';
+
       const chatTurnResult = await callAiChatWithFallbackEdge({
         env,
         kv,
@@ -4771,8 +4663,8 @@ export async function handleEdgeApiRequest(
         audioMimeType: body.audioMimeType,
         imageBase64: hasImage ? rawImageBase64 : undefined,
         imageMimeType: hasImage ? imageMimeType : undefined,
-        lockedLanguage: effectiveLockedLang,
-        hintLanguage: effectiveLockedLang ? body.hintLanguage : undefined,
+        lockedLanguage: lockedLangForTurn,
+        hintLanguage: lockedLangForTurn ? body.hintLanguage : undefined,
         nativeCheckTargetLanguage,
         memories: memoriesList,
         moodProfile: preMoodProfile,
@@ -4782,9 +4674,10 @@ export async function handleEdgeApiRequest(
         nativeLanguage: effectiveNativeLang,
         practiceLanguage: isFirstTurnAutoDetect
           ? null
-          : effectiveLockedLang ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
+          : lockedLangForTurn ?? (kv.isD1 ? record.practice_language || 'en-US' : record.practice_language),
         lastTopic: incomingLastTopic,
         taskType: hasImage ? 'food_vision' : isVoiceTurn ? 'voice_chat' : 'text_chat',
+        strictTurnLanguage: preTurnVoiceLang ? preTurnVoiceLang.language : null,
       });
       const ai = chatTurnResult.output;
 
@@ -4947,16 +4840,11 @@ export async function handleEdgeApiRequest(
           })) || undefined;
       }
       const inlineTtsEngine = audioBase64 ? `server:${DEFAULT_NOVA_VOICE_NAME}` : 'device';
-      console.info('[NOVA TURN]', {
-        inputLang: voiceTurnLang?.language || ai.detectedLanguage || effectiveLang,
-        inputReason: voiceTurnLang?.reason || 'lock',
-        userTextPreview: userMsgText.slice(0, 120),
-        provider: chatTurnResult.usedProvider,
-        model: chatTurnResult.usedModel || null,
-        skippedProviders: chatTurnResult.skippedProviders || [],
-        ttsLanguage: replyLang,
-        ttsEngine: inlineTtsEngine,
-      });
+      const sttShort = toShortVoiceLang(voiceTurnLang?.language || ai.detectedLanguage || effectiveLang);
+      const replyShort = toShortVoiceLang(replyLang);
+      const voiceLabel = audioBase64 ? DEFAULT_NOVA_VOICE_NAME : 'device';
+      const turnLogLine = `[STT: ${sttShort}, ${userMsgText.slice(0, 120)}] -> [LLM: ${chatTurnResult.usedProvider}, ${chatTurnResult.llmLatencyMs}ms, ${replyShort}] -> [TTS: ${voiceLabel}/${replyShort}]`;
+      console.info(turnLogLine);
       if (isFirstTurnAutoDetect && effectiveLang && (!record.native_language || record.native_language === 'en')) {
         record.native_language = effectiveLang;
         record.nativeLanguage = effectiveLang;
@@ -5082,20 +4970,23 @@ export async function handleEdgeApiRequest(
             userText: userMsgText,
             provider: chatTurnResult.usedProvider,
             model: chatTurnResult.usedModel || null,
+            llmLatencyMs: chatTurnResult.llmLatencyMs,
             skippedProviders: chatTurnResult.skippedProviders || [],
             ttsLanguage: replyLang,
             ttsEngine: inlineTtsEngine,
+            turnLogLine,
           },
         },
         200
       );
     } catch (err) {
-      console.error('[NOVA /api/chat] Handler error:', formatFriendlyAiError(err));
+      const friendlyMsg = formatFriendlyAiError(err, errorLangForCatch);
+      console.error('[NOVA /api/chat] Handler error:', friendlyMsg);
       const currentBal = recordForError ? formatRecordBalance(recordForError) : undefined;
       return edgeJsonResponse(
         {
           ok: false,
-          error: formatFriendlyAiError(err),
+          error: friendlyMsg,
           minutesDeducted: false,
           ...(currentBal
             ? {

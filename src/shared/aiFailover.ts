@@ -52,9 +52,9 @@ export const CLOUDFLARE_AI_CHAT_MODELS = [
   '@cf/qwen/qwen2.5-7b-instruct',
 ] as const;
 
-export const GROQ_FAST_TIMEOUT_MS = 2500;
-export const PRIMARY_GEMINI_TIMEOUT_MS = 2500;
-export const FALLBACK_GEMINI_TIMEOUT_MS = 2500;
+export const GROQ_FAST_TIMEOUT_MS = 2000;
+export const PRIMARY_GEMINI_TIMEOUT_MS = 2000;
+export const FALLBACK_GEMINI_TIMEOUT_MS = 2000;
 export const PRIMARY_TTS_TIMEOUT_MS = 5500;
 export const FALLBACK_TTS_TIMEOUT_MS = 5500;
 export const HISTORY_CONTEXT_LIMIT = 6;
@@ -67,7 +67,7 @@ export const DEFAULT_GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instr
 export const DEFAULT_CLOUDFLARE_AI_MODEL = CLOUDFLARE_AI_CHAT_MODELS[0];
 export const DEFAULT_OPENROUTER_MODEL = OPENROUTER_CHAT_MODELS[0];
 export const DEFAULT_COHERE_MODEL = COHERE_CHAT_MODELS[0];
-export const CASCADE_PROVIDER_TIMEOUT_MS = 2500;
+export const CASCADE_PROVIDER_TIMEOUT_MS = 2000;
 export const CASCADE_VISION_TIMEOUT_MS = 8500;
 export const PROVIDER_COOLDOWN_MS = 60_000;
 export const MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 60_000;
@@ -204,11 +204,7 @@ function resolvePrimaryGeminiTimeoutMs(env: AiFailoverEnvConfig): number {
 export function hasAnyAiProviderConfigured(env: AiFailoverEnvConfig): boolean {
   return Boolean(
     cleanEnvValue(env.GEMINI_API_KEY) ||
-      cleanEnvValue(env.GROQ_API_KEY) ||
-      cleanEnvValue(env.MISTRAL_API_KEY) ||
-      (env.AI && typeof env.AI.run === 'function') ||
-      cleanEnvValue(env.OPENROUTER_API_KEY) ||
-      cleanEnvValue(env.COHERE_API_KEY)
+      cleanEnvValue(env.GROQ_API_KEY)
   );
 }
 
@@ -608,13 +604,10 @@ export function filterActiveAiAttempts<
 }
 
 /**
- * Builds the strict sequential failover chain ordered for ultra-low real-time voice latency:
- * 1. Groq cascade FIRST (`GROQ_API_KEY`) — all configured + cached dynamic free text models
- * 2. Gemini cascade SECOND (`GEMINI_API_KEY`) — full model list (auto-skip unavailable on 404/400)
- * 3. Mistral (`MISTRAL_API_KEY`) — all configured free-tier chat models
- * 4. OpenRouter (`OPENROUTER_API_KEY`) — `openrouter/free` + cached active `:free` models
- * 5. Cohere (`COHERE_API_KEY`) — all configured free/trial chat models
- * 6. Cloudflare Workers AI binding (`env.AI`) — lightweight edge text models
+ * Strict 2-key sequential failover chain for low-latency phone calls:
+ * 1. Gemini (`GEMINI_API_KEY`) FIRST — fast flash-lite model list (2000ms timeout)
+ * 2. Groq (`GROQ_API_KEY`) SECOND — fast free-tier model list (2000ms timeout)
+ * Never calls providers in parallel; never routes to any other provider.
  */
 export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget[] {
   const geminiKey = cleanEnvValue(env.GEMINI_API_KEY);
@@ -628,39 +621,7 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
 
   const attempts: ChatAttemptTarget[] = [];
 
-  // Step 1: Groq ultra-fast free-tier cascade FIRST (<0.8s voice target)
-  if (groqKey) {
-    const seenGroq = new Set<string>();
-    const groqModels = [
-      ...(explicitGroqModel ? [explicitGroqModel] : []),
-      ...GROQ_CHAT_MODELS,
-      ...getCachedDynamicGroqModels(),
-    ];
-    const groqLabels: Array<GroqAttemptTarget['label']> = [
-      'groq_primary',
-      'groq_secondary',
-      'groq_tertiary',
-      'groq_quaternary',
-      'groq_fallback',
-    ];
-    let groqIdx = 0;
-    for (const model of groqModels) {
-      if (!model || seenGroq.has(model)) continue;
-      seenGroq.add(model);
-      attempts.push({
-        provider: 'groq',
-        usedKey: 'key1',
-        label: groqLabels[groqIdx] ?? 'groq_fallback',
-        apiKey: groqKey,
-        model,
-        whisperModel: groqWhisperModel,
-        timeoutMs: GROQ_FAST_TIMEOUT_MS,
-      });
-      groqIdx += 1;
-    }
-  }
-
-  // Step 2: Gemini free-tier model cascade SECOND
+  // Step 1: Gemini fast flash-lite cascade FIRST (strict 2000ms timeout)
   if (geminiKey) {
     const seenGemini = new Set<string>();
     const geminiLabels: Array<GeminiAttemptTarget['label']> = [
@@ -675,14 +636,13 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
       ...GEMINI_CHAT_MODELS,
       ...(explicitFallbackModel ? [explicitFallbackModel] : []),
     ];
-    const geminiUsedKey: 'key1' | 'key2' = groqKey ? 'key2' : 'key1';
     let geminiIdx = 0;
     for (const model of geminiModels) {
       if (!model || seenGemini.has(model)) continue;
       seenGemini.add(model);
       attempts.push({
         provider: 'gemini',
-        usedKey: geminiUsedKey,
+        usedKey: 'key1',
         label: geminiLabels[geminiIdx] ?? 'gemini_fallback',
         apiKey: geminiKey,
         model,
@@ -692,95 +652,36 @@ export function buildAiChatAttempts(env: AiFailoverEnvConfig): ChatAttemptTarget
     }
   }
 
-  // Step 3: Mistral free-tier chat models
-  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
-  if (mistralKey) {
-    const seenMistral = new Set<string>();
-    const explicitMistral = cleanEnvValue(env.MISTRAL_MODEL);
-    const mistralModels = [
-      ...(explicitMistral ? [explicitMistral] : []),
-      ...MISTRAL_CHAT_MODELS,
+  // Step 2: Groq ultra-fast fallback cascade SECOND (strict 2000ms timeout)
+  if (groqKey) {
+    const seenGroq = new Set<string>();
+    const groqModels = [
+      ...(explicitGroqModel ? [explicitGroqModel] : []),
+      ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels(),
     ];
-    for (const model of mistralModels) {
-      if (!model || seenMistral.has(model)) continue;
-      seenMistral.add(model);
-      attempts.push({
-        provider: 'mistral',
-        usedKey: attempts.length > 0 ? 'key2' : 'key1',
-        label: 'mistral_primary',
-        apiKey: mistralKey,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-      });
-    }
-  }
-
-  // Step 4: OpenRouter free router + cached active `:free` models
-  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
-  if (openRouterKey) {
-    const seenOr = new Set<string>();
-    const explicitOr = cleanEnvValue(env.OPENROUTER_MODEL);
-    const orModels = [
-      ...(explicitOr ? [explicitOr] : []),
-      ...OPENROUTER_CHAT_MODELS,
-      ...getCachedDynamicOpenRouterModels(),
+    const groqLabels: Array<GroqAttemptTarget['label']> = [
+      'groq_primary',
+      'groq_secondary',
+      'groq_tertiary',
+      'groq_quaternary',
+      'groq_fallback',
     ];
-    for (const model of orModels) {
-      if (!model || seenOr.has(model)) continue;
-      seenOr.add(model);
+    const groqUsedKey: 'key1' | 'key2' = geminiKey ? 'key2' : 'key1';
+    let groqIdx = 0;
+    for (const model of groqModels) {
+      if (!model || seenGroq.has(model)) continue;
+      seenGroq.add(model);
       attempts.push({
-        provider: 'openrouter',
-        usedKey: attempts.length > 0 ? 'key2' : 'key1',
-        label: 'openrouter_free',
-        apiKey: openRouterKey,
+        provider: 'groq',
+        usedKey: groqUsedKey,
+        label: groqLabels[groqIdx] ?? 'groq_fallback',
+        apiKey: groqKey,
         model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
+        whisperModel: groqWhisperModel,
+        timeoutMs: GROQ_FAST_TIMEOUT_MS,
       });
-    }
-  }
-
-  // Step 5: Cohere v2 free/trial lightweight chat models
-  const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
-  if (cohereKey) {
-    const seenCohere = new Set<string>();
-    const explicitCohere = cleanEnvValue(env.COHERE_MODEL);
-    const cohereModels = [
-      ...(explicitCohere ? [explicitCohere] : []),
-      ...COHERE_CHAT_MODELS,
-    ];
-    for (const model of cohereModels) {
-      if (!model || seenCohere.has(model)) continue;
-      seenCohere.add(model);
-      attempts.push({
-        provider: 'cohere',
-        usedKey: attempts.length > 0 ? 'key2' : 'key1',
-        label: 'cohere_primary',
-        apiKey: cohereKey,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-      });
-    }
-  }
-
-  // Step 6: Cloudflare Workers AI binding (`env.AI`)
-  if (env.AI && typeof env.AI.run === 'function') {
-    const seenCf = new Set<string>();
-    const explicitCf = cleanEnvValue(env.CLOUDFLARE_AI_MODEL);
-    const cfModels = [
-      ...(explicitCf ? [explicitCf] : []),
-      ...CLOUDFLARE_AI_CHAT_MODELS,
-    ];
-    for (const model of cfModels) {
-      if (!model || seenCf.has(model)) continue;
-      seenCf.add(model);
-      attempts.push({
-        provider: 'cloudflare-ai',
-        usedKey: attempts.length > 0 ? 'key2' : 'key1',
-        label: 'cloudflare_ai',
-        binding: env.AI,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS,
-      });
+      groqIdx += 1;
     }
   }
 
@@ -845,30 +746,6 @@ export function buildAiVisionAttempts(
       apiKey: groqKey,
       model: cleanEnvValue(env.GROQ_VISION_MODEL) || DEFAULT_GROQ_VISION_MODEL,
       whisperModel: cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL,
-      timeoutMs: CASCADE_VISION_TIMEOUT_MS,
-    });
-  }
-
-  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
-  if (mistralKey) {
-    attempts.push({
-      provider: 'mistral',
-      usedKey: geminiKey || groqKey ? 'key2' : 'key1',
-      label: 'mistral_vision',
-      apiKey: mistralKey,
-      model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
-      timeoutMs: CASCADE_VISION_TIMEOUT_MS,
-    });
-  }
-
-  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
-  if (openRouterKey) {
-    attempts.push({
-      provider: 'openrouter',
-      usedKey: geminiKey || groqKey || mistralKey ? 'key2' : 'key1',
-      label: 'openrouter_vision',
-      apiKey: openRouterKey,
-      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
       timeoutMs: CASCADE_VISION_TIMEOUT_MS,
     });
   }
@@ -1040,12 +917,15 @@ export async function fetchWithTimeout(
  * Formats any upstream AI, HTTP, JSON, or timeout error into a calm, user-friendly
  * single sentence. Never leaks raw JSON payloads, stack traces, URLs, or API keys.
  */
-export function formatFriendlyAiError(err: unknown): string {
+export function formatFriendlyAiError(err: unknown, language?: string | null): string {
   const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
   const lower = raw.toLowerCase();
+  const isRu = (language || '').toLowerCase().startsWith('ru');
 
   if (!raw) {
-    return 'NOVA is temporarily busy. Please try again in a few seconds.';
+    return isRu
+      ? 'Связь временно перегружена. Повтори, пожалуйста, через секунду.'
+      : 'NOVA is temporarily busy. Please try again in a few seconds.';
   }
 
   if (
@@ -1055,7 +935,9 @@ export function formatFriendlyAiError(err: unknown): string {
     lower.includes('too many requests') ||
     lower.includes('quota')
   ) {
-    return 'NOVA is experiencing high demand right now. Your minutes were not deducted — please try again in a few seconds.';
+    return isRu
+      ? 'Сейчас высокая нагрузка на сервер. Повтори, пожалуйста, через пару секунд — минуты не списаны.'
+      : 'NOVA is experiencing high demand right now. Your minutes were not deducted — please try again in a few seconds.';
   }
 
   if (
@@ -1074,7 +956,9 @@ export function formatFriendlyAiError(err: unknown): string {
     lower.includes('networkerror') ||
     lower.includes('econnreset')
   ) {
-    return 'NOVA is taking a little longer due to temporary server load. Your minutes were not deducted — please try again.';
+    return isRu
+      ? 'Ответ задержался из-за нагрузки. Повтори, пожалуйста — минуты не списаны.'
+      : 'NOVA is taking a little longer due to temporary server load. Your minutes were not deducted — please try again.';
   }
 
   if (
@@ -1084,7 +968,9 @@ export function formatFriendlyAiError(err: unknown): string {
     lower.includes('401') ||
     lower.includes('403')
   ) {
-    return 'NOVA voice service is temporarily unavailable due to server configuration. Please try again later.';
+    return isRu
+      ? 'Голосовой сервис временно недоступен. Попробуй позже.'
+      : 'NOVA voice service is temporarily unavailable due to server configuration. Please try again later.';
   }
 
   const looksTechnicalOrRawJson =
@@ -1103,7 +989,9 @@ export function formatFriendlyAiError(err: unknown): string {
     raw.includes('\n    at ');
 
   if (looksTechnicalOrRawJson) {
-    return 'NOVA could not complete this request right now. Your minutes were not deducted — please try again.';
+    return isRu
+      ? 'Не удалось получить ответ прямо сейчас. Повтори, пожалуйста — минуты не списаны.'
+      : 'NOVA could not complete this request right now. Your minutes were not deducted — please try again.';
   }
 
   return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
