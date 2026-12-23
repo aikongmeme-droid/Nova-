@@ -146,7 +146,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(sessData.telegram_user_id, String(tgUserId));
     assert.equal(sessData.kvKey, `user:${tgUserId}`);
     assert.equal(kv.map.has(`user:${tgUserId}`), true);
-    assert.equal(sessData.balance.totalSecondsRemaining, 1200);
+    assert.equal(sessData.balance.totalSecondsRemaining, 25800);
 
     // 1b. GET /api/user-state returns unified profile & starter ledger entry
     const initialStateRes = await handleEdgeApiRequest(
@@ -165,7 +165,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
     assert.equal(initialStateJson.kvBound, true);
     assert.equal(initialStateJson.telegram_user_id, String(tgUserId));
     assert.equal(initialStateJson.minuteLedger[0].type, 'daily_free_grant');
-    assert.equal(initialStateJson.minuteLedger[0].deltaSeconds, 1200);
+    assert.equal(initialStateJson.minuteLedger[0].deltaSeconds, 25800);
 
     // 1c. POST /api/user-state records timer usage & settings & offline history, while ignoring forged paid balance/payments
     const postStateRes = await handleEdgeApiRequest(
@@ -193,7 +193,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
       minuteLedger: Array<{ type: string; deltaSeconds: number }>;
       settings: { subtitlesEnabled: boolean };
     };
-    assert.equal(postStateJson.balance.freeSecondsRemaining, 1190);
+    assert.equal(postStateJson.balance.freeSecondsRemaining, 25790);
     assert.equal(postStateJson.balance.paidSecondsRemaining, 0);
     assert.equal(postStateJson.payments.length, 0);
     assert.equal(postStateJson.settings.subtitlesEnabled, false);
@@ -341,7 +341,7 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
       minuteLedger: Array<{ type: string; deltaSeconds: number }>;
     };
     assert.equal(stateAfterJson.balance.paidSecondsRemaining, 3000);
-    assert.equal(stateAfterJson.balance.totalSecondsRemaining, 4190);
+    assert.equal(stateAfterJson.balance.totalSecondsRemaining, 28790);
     assert.ok(stateAfterJson.balance.nextFreeResetAt > Date.now());
     assert.ok(stateAfterJson.balance.secondsUntilDailyReset > 86000);
     assert.equal(stateAfterJson.payments.length, 1);
@@ -381,9 +381,9 @@ test('edgeApiHandler supports create-invoice, webhook (/start, pre_checkout_quer
       };
       minuteLedger: Array<{ type: string; deltaSeconds: number }>;
     };
-    assert.equal(renewedJson.balance.freeSecondsRemaining, 1200);
+    assert.equal(renewedJson.balance.freeSecondsRemaining, 25800);
     assert.equal(renewedJson.balance.paidSecondsRemaining, 3000);
-    assert.equal(renewedJson.balance.totalSecondsRemaining, 4200);
+    assert.equal(renewedJson.balance.totalSecondsRemaining, 28800);
     assert.ok(renewedJson.balance.nextFreeResetAt > Date.now() + 86_000_000);
     assert.equal(renewedJson.minuteLedger[0].type, 'daily_free_grant');
 
@@ -435,11 +435,11 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
   };
   assert.equal(firstJson.isNewUser, true);
   assert.equal(firstJson.didDailyReset, false);
-  assert.equal(firstJson.remainingSeconds, 1200);
-  assert.equal(firstJson.remainingMinutes, 20);
+  assert.equal(firstJson.remainingSeconds, 25800);
+  assert.equal(firstJson.remainingMinutes, 430);
   assert.ok(firstJson.sessionToken);
 
-  // 2. User talks and remainingSeconds drops to 1185 via POST /api/user-state
+  // 2. User talks and remainingSeconds drops to 25785 via POST /api/user-state
   const postDrop = await handleEdgeApiRequest(
     new Request('https://nova.example.workers.dev/api/user-state', {
       method: 'POST',
@@ -449,7 +449,7 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
       },
       body: JSON.stringify({
         telegram_user_id: String(tgUserId),
-        remainingSeconds: 1185,
+        remainingSeconds: 25785,
       }),
     }),
     env
@@ -459,8 +459,8 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
     remainingSeconds: number;
     balance: { freeSecondsRemaining: number; totalSecondsRemaining: number };
   };
-  assert.equal(dropJson.remainingSeconds, 1185);
-  assert.equal(dropJson.balance.freeSecondsRemaining, 1185);
+  assert.equal(dropJson.remainingSeconds, 25785);
+  assert.equal(dropJson.balance.freeSecondsRemaining, 25785);
 
   // 3. Repeat same remainingSeconds (idempotent Stop + visibilitychange + pagehide) does NOT double-deduct
   const postRepeat = await handleEdgeApiRequest(
@@ -472,15 +472,15 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
       },
       body: JSON.stringify({
         telegram_user_id: String(tgUserId),
-        remainingSeconds: 1185,
+        remainingSeconds: 25785,
       }),
     }),
     env
   );
   const repeatJson = (await postRepeat!.json()) as { remainingSeconds: number };
-  assert.equal(repeatJson.remainingSeconds, 1185);
+  assert.equal(repeatJson.remainingSeconds, 25785);
 
-  // 4. Stale client trying to write remainingSeconds: 1200 NEVER overwrites NOVA_KV back to 1200
+  // 4. Stale client trying to write remainingSeconds: 25800 NEVER overwrites NOVA_KV back to 25800
   const postStale = await handleEdgeApiRequest(
     new Request('https://nova.example.workers.dev/api/user-state', {
       method: 'POST',
@@ -490,15 +490,15 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
       },
       body: JSON.stringify({
         telegram_user_id: String(tgUserId),
-        remainingSeconds: 1200,
+        remainingSeconds: 25800,
       }),
     }),
     env
   );
   const staleJson = (await postStale!.json()) as { remainingSeconds: number };
-  assert.equal(staleJson.remainingSeconds, 1185);
+  assert.equal(staleJson.remainingSeconds, 25785);
 
-  // 5. Simulate Telegram cache clear: NO x-nova-session token, only tgInitData -> returns 1185 (NOT 1200) and isNewUser: false
+  // 5. Simulate Telegram cache clear: NO x-nova-session token, only tgInitData -> returns 25785 (NOT 25800) and isNewUser: false
   const afterClearGet = await handleEdgeApiRequest(
     new Request(
       `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
@@ -517,7 +517,7 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
   };
   assert.equal(afterClearJson.isNewUser, false);
   assert.equal(afterClearJson.didDailyReset, false);
-  assert.equal(afterClearJson.remainingSeconds, 1185);
+  assert.equal(afterClearJson.remainingSeconds, 25785);
   assert.ok(afterClearJson.sessionToken);
 
   // 6. Security: when botToken IS set, bare telegram_user_id without HMAC initData or sessionToken is rejected with 401
@@ -541,7 +541,7 @@ test('cache-clear recovery: GET /api/user-state returns exact KV remainingSecond
   assert.equal(previewGet!.status, 200);
   const previewJson = (await previewGet!.json()) as { remainingSeconds: number; isNewUser: boolean };
   assert.equal(previewJson.isNewUser, false);
-  assert.equal(previewJson.remainingSeconds, 1185);
+  assert.equal(previewJson.remainingSeconds, 25785);
 });
 
 test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and minute ledger across cache clear', async () => {
@@ -597,7 +597,7 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
       },
       body: JSON.stringify({
         telegram_user_id: String(tgUserId),
-        remainingSeconds: 1155,
+        remainingSeconds: 25755,
         elapsedSeconds: 45,
         history: manyMessages,
       }),
@@ -610,7 +610,7 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
     history: Array<{ content: string }>;
     minuteLedger: Array<{ type: string; deltaSeconds: number }>;
   };
-  assert.equal(saveJson.remainingSeconds, 1155);
+  assert.equal(saveJson.remainingSeconds, 25755);
   assert.equal(saveJson.history.length, 0);
   assert.ok(saveJson.minuteLedger.some((e) => e.type === 'voice_usage' && e.deltaSeconds === -45));
 
@@ -676,9 +676,9 @@ test('NOVA_KV full cloud profile stores >250 chat messages, Stars payments, and 
   assert.equal(recovered.kvKey, `user:${tgUserId}`);
   assert.equal(recovered.isNewUser, false);
   assert.equal(recovered.didDailyReset, true);
-  assert.equal(recovered.balance.freeSecondsRemaining, 1200);
+  assert.equal(recovered.balance.freeSecondsRemaining, 25800);
   assert.equal(recovered.balance.paidSecondsRemaining, 3000);
-  assert.equal(recovered.remainingSeconds, 4200);
+  assert.equal(recovered.remainingSeconds, 28800);
   // Regular chat history lives on the user's phone (IndexedDB), NOT in Cloudflare KV
   assert.equal(recovered.history.length, 0);
   const storedRawAfterClear = JSON.parse(kvStore.get(`user:${tgUserId}`)!) as { history: unknown[] };
@@ -942,7 +942,7 @@ test('NOVA_KV credits 100m Stars package, splits boundary free->paid usage in ba
       lastFreeResetAt: number;
       balanceHistory: unknown[];
     };
-    assert.equal(sessJson.freeSeconds, 1200);
+    assert.equal(sessJson.freeSeconds, 25800);
     assert.equal(sessJson.paidSeconds, 0);
     assert.ok(sessJson.lastFreeResetAt > 0);
     assert.ok(Array.isArray(sessJson.balanceHistory));
@@ -1001,9 +1001,9 @@ test('NOVA_KV credits 100m Stars package, splits boundary free->paid usage in ba
       balance: { totalSecondsRemaining: number };
     };
     assert.equal(hookJson.action, 'credited');
-    assert.equal(hookJson.freeSeconds, 1200);
+    assert.equal(hookJson.freeSeconds, 25800);
     assert.equal(hookJson.paidSeconds, 6000);
-    assert.equal(hookJson.balance.totalSecondsRemaining, 7200);
+    assert.equal(hookJson.balance.totalSecondsRemaining, 31800);
 
     // 4. Lower freeSeconds to 4s in KV and run 10s usage tick -> must deduct 4s from free and 6s from paid separately
     const kvRaw = JSON.parse(kv.map.get(`user:${tgUserId}`)!) as {
@@ -1075,9 +1075,9 @@ test('NOVA_KV credits 100m Stars package, splits boundary free->paid usage in ba
       didDailyReset: boolean;
     };
     assert.equal(recoverJson.didDailyReset, true);
-    assert.equal(recoverJson.freeSeconds, 1200);
+    assert.equal(recoverJson.freeSeconds, 25800);
     assert.equal(recoverJson.paidSeconds, 5994);
-    assert.equal(recoverJson.remainingSeconds, 7194);
+    assert.equal(recoverJson.remainingSeconds, 31794);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1169,7 +1169,7 @@ test('edgeApiHandler uses single GEMINI_API_KEY and auto-fails over across free-
     assert.equal(json.usedKey, 'key1');
     assert.equal(seenKeyModelPairs[0], 'single-gemini-key::gemini-4-hydrogen');
     assert.equal(seenKeyModelPairs[1], 'single-gemini-key::gemini-3.8-flash');
-    assert.equal(json.freeSeconds, 1195);
+    assert.equal(json.freeSeconds, 25795);
     assert.equal(json.history.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1443,14 +1443,14 @@ test('edgeApiHandler /api/chat returns HTTP 200 { ok: false, minutesDeducted: fa
     assert.ok(sequence.includes('gemini'));
     assert.equal(errJson.ok, false);
     assert.equal(errJson.minutesDeducted, false);
-    assert.equal(errJson.freeSeconds, 1200);
-    assert.equal(errJson.balance.totalSecondsRemaining, 1200);
+    assert.equal(errJson.freeSeconds, 25800);
+    assert.equal(errJson.balance.totalSecondsRemaining, 25800);
     assert.ok(errJson.error.length > 0);
     assert.ok(!errJson.error.includes('{'));
     assert.ok(!errJson.error.includes('}'));
     assert.ok(!errJson.error.includes('"code"'));
 
-    // Verify NOVA_KV still holds untouched 1200 seconds and zero deduction entries
+    // Verify NOVA_KV still holds untouched 25800 seconds and zero deduction entries
     const checkState = await handleEdgeApiRequest(
       new Request(
         `https://nova.example.workers.dev/api/user-state?telegram_user_id=${tgUserId}&tgInitData=${encodeURIComponent(
@@ -1464,8 +1464,8 @@ test('edgeApiHandler /api/chat returns HTTP 200 { ok: false, minutesDeducted: fa
       remainingSeconds: number;
       minuteLedger: Array<{ deltaSeconds: number }>;
     };
-    assert.equal(stateJson.freeSeconds, 1200);
-    assert.equal(stateJson.remainingSeconds, 1200);
+    assert.equal(stateJson.freeSeconds, 25800);
+    assert.equal(stateJson.remainingSeconds, 25800);
     assert.equal(
       stateJson.minuteLedger.filter((item) => item.deltaSeconds < 0).length,
       0
@@ -1682,9 +1682,9 @@ test('tiered NOVA_KV billing (Days 1-3 15m -> Day 4+ 5m), pack_ payload, purchas
       dayNumber: number;
     };
     assert.ok(sJson.firstSeenTimestamp > 0);
-    assert.equal(sJson.freeSecondsLeft, 1200);
+    assert.equal(sJson.freeSecondsLeft, 25800);
     assert.equal(sJson.paidSecondsLeft, 0);
-    assert.equal(sJson.dailyFreeMinutes, 20);
+    assert.equal(sJson.dailyFreeMinutes, 430);
     assert.equal(sJson.dayNumber, 1);
 
     // 2. 30-second batch sync deducts full 30s without clipping
@@ -1698,7 +1698,7 @@ test('tiered NOVA_KV billing (Days 1-3 15m -> Day 4+ 5m), pack_ payload, purchas
         body: JSON.stringify({
           telegram_user_id: String(tgUserId),
           elapsedSeconds: 30,
-          remainingSeconds: 1170,
+          remainingSeconds: 25770,
         }),
       }),
       env
@@ -1707,8 +1707,8 @@ test('tiered NOVA_KV billing (Days 1-3 15m -> Day 4+ 5m), pack_ payload, purchas
       freeSecondsLeft: number;
       remainingSeconds: number;
     };
-    assert.equal(batchJson.freeSecondsLeft, 1170);
-    assert.equal(batchJson.remainingSeconds, 1170);
+    assert.equal(batchJson.freeSecondsLeft, 25770);
+    assert.equal(batchJson.remainingSeconds, 25770);
 
     // 3. Create Stars invoice -> returns invoiceLink and uses pack_50m_<id>_<ts> payload
     const invRes = await handleEdgeApiRequest(
@@ -1782,10 +1782,10 @@ test('tiered NOVA_KV billing (Days 1-3 15m -> Day 4+ 5m), pack_ payload, purchas
     };
     assert.equal(day4Json.firstSeenTimestamp, fourDaysAgo);
     assert.equal(day4Json.dayNumber, 5);
-    assert.equal(day4Json.dailyFreeMinutes, 5);
-    assert.equal(day4Json.freeSecondsLeft, 300); // 5 minutes!
+    assert.equal(day4Json.dailyFreeMinutes, 430);
+    assert.equal(day4Json.freeSecondsLeft, 25800); // Unified 430 minutes every 24h!
     assert.equal(day4Json.paidSecondsLeft, 3000); // Never cleared!
-    assert.equal(day4Json.remainingSeconds, 3300); // Unified total 55m
+    assert.equal(day4Json.remainingSeconds, 28800); // Unified total 480m
     assert.equal(day4Json.purchases.length, 1);
     assert.equal(day4Json.purchases[0].chargeId, 'chg_pack50_kv_01');
     assert.equal(day4Json.purchases[0].stars, 50);
@@ -1918,8 +1918,8 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
       memories: Array<{ fact: string }>;
     };
     assert.equal(kvPutCount, 2); // Strictly 2 KV writes for entire voice call (Start + Stop)
-    assert.equal(stopJson.freeSecondsLeft, 900);
-    assert.equal(stopJson.remainingSeconds, 900);
+    assert.equal(stopJson.freeSecondsLeft, 25500);
+    assert.equal(stopJson.remainingSeconds, 25500);
     assert.equal(stopJson.activeSessionStartTimestamp, null);
     assert.equal(stopJson.history.length, 0);
     assert.ok(stopJson.memories.some((m) => m.fact.includes('Тимур')));
@@ -1935,7 +1935,7 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
         body: JSON.stringify({
           sessionAction: 'stop',
           elapsedSeconds: 300,
-          remainingSeconds: 900,
+          remainingSeconds: 25500,
         }),
       }),
       env
@@ -1944,7 +1944,7 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
       freeSecondsLeft: number;
       activeSessionStartTimestamp: number | null;
     };
-    assert.equal(dupStopJson.freeSecondsLeft, 900);
+    assert.equal(dupStopJson.freeSecondsLeft, 25500);
     assert.equal(dupStopJson.activeSessionStartTimestamp, null);
 
     // Crash/reload protection: leave an unclosed session active for 90 seconds, then start next call
@@ -1968,9 +1968,9 @@ test('max-2-KV-writes voice call lifecycle: 0 writes on returning GET, Write #1 
       balance: { freeSecondsRemaining: number; totalSecondsRemaining: number };
       activeSessionStartTimestamp: number | null;
     };
-    // 900 - 90 = 810 automatically settled before starting new call
-    assert.equal(nextCallJson.balance.freeSecondsRemaining, 810);
-    assert.equal(nextCallJson.balance.totalSecondsRemaining, 810);
+    // 25500 - 90 = 25410 automatically settled before starting new call
+    assert.equal(nextCallJson.balance.freeSecondsRemaining, 25410);
+    assert.equal(nextCallJson.balance.totalSecondsRemaining, 25410);
     assert.ok((nextCallJson.activeSessionStartTimestamp ?? 0) > Date.now() - 5000);
   } finally {
     globalThis.fetch = originalFetch;

@@ -1,8 +1,6 @@
 import {
-  AFTER_3_DAYS_FREE_MINUTES,
-  AFTER_3_DAYS_FREE_SECONDS,
-  FIRST_3_DAYS_FREE_MINUTES,
-  FIRST_3_DAYS_FREE_SECONDS,
+  DAILY_FREE_MINUTES,
+  DAILY_FREE_SECONDS,
 } from './billing';
 import { deriveLastTopicFromHistory } from './dailyNotifications';
 
@@ -189,10 +187,9 @@ export function parseRegisteredAtMs(
 }
 
 /**
- * Calculates 1-based day number from `registered_at` to `todayDateKey` (YYYY-MM-DD):
- * - Days 1..3:  900 seconds (15 minutes) per day
- * - Days 4..30: 300 seconds (5 minutes) per day
- * - Day 31+:    0 seconds (free daily allowance ends; purchased_seconds never expire)
+ * Calculates 1-based day number from `registered_at` to `todayDateKey` (YYYY-MM-DD)
+ * and grants the unified 430-minute (25800s) daily free allowance every 24h.
+ * Purchased seconds never expire or reset.
  */
 export function resolveD1DailyFreeAllowance(
   registeredAt: string | number | null | undefined,
@@ -217,27 +214,11 @@ export function resolveD1DailyFreeAllowance(
     dayNumber = Math.max(1, Math.floor(Math.max(0, nowMs - regMs) / 86_400_000) + 1);
   }
 
-  if (dayNumber <= 3) {
-    return {
-      registeredAtMs: regMs,
-      dayNumber,
-      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS,
-    };
-  }
-  if (dayNumber <= 30) {
-    return {
-      registeredAtMs: regMs,
-      dayNumber,
-      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS,
-    };
-  }
   return {
     registeredAtMs: regMs,
     dayNumber,
-    dailyFreeMinutes: 0,
-    dailyFreeSeconds: 0,
+    dailyFreeMinutes: DAILY_FREE_MINUTES,
+    dailyFreeSeconds: DAILY_FREE_SECONDS,
   };
 }
 

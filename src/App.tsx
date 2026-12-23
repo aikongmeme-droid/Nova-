@@ -98,15 +98,6 @@ import {
   mapVoiceStateToUiStatus,
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
-import {
-  type TestMode430State,
-  createDisabledTestMode430State,
-  createTestMode430State,
-  isTestMode430Active,
-  loadTestMode430State,
-  saveTestMode430State,
-  tickTestMode430Seconds,
-} from './utils/testMode430';
 
 const ACTIVE_CALL_SYNC_INTERVAL_MS = 18_000;
 const BUFFER_SYNC_INTERVAL_MS = 240_000;
@@ -213,17 +204,6 @@ export default function App() {
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
-  const [testMode430, setTestMode430] = useState<TestMode430State | null>(() =>
-    loadTestMode430State()
-  );
-  const testMode430Ref = useRef<TestMode430State | null>(testMode430);
-  const getEffectiveRemainingSeconds = useCallback(
-    () =>
-      isTestMode430Active(testMode430Ref.current)
-        ? testMode430Ref.current?.remainingSeconds ?? 0
-        : balanceRef.current.totalSecondsRemaining,
-    []
-  );
 
   // Web Speech API controller, single fallback MediaRecorder, & buffered D1 sync refs
   const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
@@ -232,6 +212,7 @@ export default function App() {
   );
   const voiceModeRef = useRef<'speech_recognition' | 'manual_fallback'>('speech_recognition');
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fallbackAudioObjectUrlRef = useRef<string | null>(null);
   const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const webViewTtsNeedsServerRef = useRef<boolean>(
     loadLockedVoiceProfile()?.engine === 'server'
@@ -271,32 +252,6 @@ export default function App() {
   useEffect(() => {
     balanceRef.current = balance;
   }, [balance]);
-
-  useEffect(() => {
-    testMode430Ref.current = testMode430;
-  }, [testMode430]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetch('/api/health', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { testMode430?: boolean } | null) => {
-        if (cancelled || !data?.testMode430) return;
-        setTestMode430((prev) => {
-          if (prev && (prev.userDisabled || isTestMode430Active(prev))) {
-            return prev;
-          }
-          const created = createTestMode430State();
-          saveTestMode430State(created);
-          testMode430Ref.current = created;
-          return created;
-        });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     currentEmotionRef.current = emotionId;
@@ -427,13 +382,6 @@ export default function App() {
         return;
       }
 
-      if (isTestMode430Active(testMode430Ref.current)) {
-        // Test Mode 430m is strictly local-only: never deduct or overwrite real DB/Stars balance
-        callElapsedSecondsRef.current = 0;
-        hasUnsyncedStateRef.current = false;
-        return;
-      }
-
       const pendingSec = Math.max(0, Math.floor(callElapsedSecondsRef.current));
       const hadUnsynced = hasUnsyncedStateRef.current;
       if (!options?.force && !options?.sessionAction && !hadUnsynced && pendingSec === 0) {
@@ -534,14 +482,25 @@ export default function App() {
       }
       fallbackAudioBufferSourceRef.current = null;
     }
-    if (!audio) return;
-    try {
-      audio.onended = null;
-      audio.onerror = null;
-      audio.pause();
-      audio.src = '';
-    } catch {
-      // ignore audio stop errors
+    if (audio) {
+      try {
+        audio.removeAttribute('data-unlocking');
+        audio.onended = null;
+        audio.onerror = null;
+        audio.ontimeupdate = null;
+        audio.pause();
+        audio.src = '';
+      } catch {
+        // ignore audio stop errors
+      }
+    }
+    if (fallbackAudioObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(fallbackAudioObjectUrlRef.current);
+      } catch {
+        // ignore revoke errors
+      }
+      fallbackAudioObjectUrlRef.current = null;
     }
   }, []);
 
@@ -670,7 +629,7 @@ export default function App() {
   const dispatchVoiceEvent = useCallback(
     (event: VoiceLoopEvent) => {
       const nextState = transitionVoiceLoopState(voiceStateRef.current, event, {
-        totalSecondsRemaining: getEffectiveRemainingSeconds(),
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
         stopRequested: !isActiveRef.current && event.type !== 'START_SESSION' && event.type !== 'REQUEST_PERMISSION',
         fallbackActive: voiceModeRef.current === 'manual_fallback',
       });
@@ -685,7 +644,7 @@ export default function App() {
       setStatus(nextStatus);
       return nextState;
     },
-    [getEffectiveRemainingSeconds]
+    []
   );
 
   // Initialize Telegram WebApp + persistent server session
@@ -1101,16 +1060,6 @@ export default function App() {
     if (!isMicBillingActive) return;
 
     const tick = window.setInterval(() => {
-      if (isTestMode430Active(testMode430Ref.current)) {
-        setTestMode430((prev) => {
-          if (!prev || !isTestMode430Active(prev)) return prev;
-          const next = tickTestMode430Seconds(prev, 1);
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          return next;
-        });
-        return;
-      }
       if (inFlightTurnCountRef.current > 0) {
         heldTurnSecondsRef.current += 1;
       } else {
@@ -1144,10 +1093,7 @@ export default function App() {
     return () => window.clearInterval(tick);
   }, [isMicBillingActive]);
 
-  const testMode430Active = isTestMode430Active(testMode430);
-  const displayedTotalSeconds = testMode430Active
-    ? testMode430?.remainingSeconds ?? 0
-    : balance.totalSecondsRemaining;
+  const displayedTotalSeconds = balance.totalSecondsRemaining;
 
   useEffect(() => {
     if (!balanceLoaded || displayedTotalSeconds > 0) return;
@@ -1175,11 +1121,14 @@ export default function App() {
         })
       ) {
         stopAllAudioPipeline();
+        showMicPermissionToast(
+          'Microphone paused after 30s of silence — tap Mic to continue.'
+        );
       }
     }, 500);
 
     return () => window.clearInterval(silenceCheckInterval);
-  }, [isMicBillingActive, stopAllAudioPipeline]);
+  }, [isMicBillingActive, showMicPermissionToast, stopAllAudioPipeline]);
 
   const refreshHistoryFromServer = useCallback(async () => {
     if (!stateHydratedRef.current) return;
@@ -1250,15 +1199,25 @@ export default function App() {
       try {
         stopFallbackAudio();
         speechSyncRef.current.setExternalSpeaking(true);
-        const dataUrl = `data:${mimeType || 'audio/wav'};base64,${audioBase64}`;
+        const resolvedMime = mimeType || 'audio/wav';
+        const binary = window.atob(audioBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: resolvedMime });
+        const blobUrl = URL.createObjectURL(blob);
+        fallbackAudioObjectUrlRef.current = blobUrl;
+
         const sharedEl = getSharedFallbackAudioElement();
         if (sharedEl) {
           fallbackAudioRef.current = sharedEl;
           try {
+            sharedEl.removeAttribute('data-unlocking');
             sharedEl.muted = false;
             sharedEl.volume = 1;
             sharedEl.preload = 'auto';
-            sharedEl.src = dataUrl;
+            sharedEl.src = blobUrl;
             await new Promise<void>((resolve, reject) => {
               let settled = false;
               const safetyTimer = window.setTimeout(() => {
@@ -1306,10 +1265,8 @@ export default function App() {
         if (ctx.state === 'suspended') {
           await ctx.resume().catch(() => {});
         }
-        const binary = window.atob(audioBase64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+        if (ctx.state !== 'running') {
+          return false;
         }
         const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
         if (shouldContinue && !shouldContinue()) {
@@ -1378,7 +1335,7 @@ export default function App() {
             'Content-Type': 'application/json',
             ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
           },
-          signal: AbortSignal.timeout(4200),
+          signal: AbortSignal.timeout(8500),
           body: JSON.stringify({
             userId,
             telegram_user_id: telegramUserId,
@@ -1389,7 +1346,10 @@ export default function App() {
             voiceName: NOVA_TENDER_VOICE_NAME,
           }),
         });
-        if (!res.ok) return false;
+        if (!res.ok) {
+          setSubtitleTtsError(`Voice synthesis unavailable (HTTP ${res.status})`);
+          return false;
+        }
         const data = (await res.json().catch(() => null)) as {
           audioBase64?: string;
           mimeType?: string;
@@ -1399,6 +1359,7 @@ export default function App() {
         }
         return await playServerAudioBase64(data.audioBase64, data.mimeType, shouldContinue, onProgress);
       } catch {
+        setSubtitleTtsError('Voice synthesis timed out — tap to hear');
         return false;
       }
     },
@@ -1451,15 +1412,12 @@ export default function App() {
         });
       const hintLanguage = requestLockedLang || fallbackSpeakLang;
       // Fast path: request inline server TTS on the SAME /api/chat round-trip whenever
-      // server voice is locked/needed so Nova starts speaking immediately without a 2nd HTTP wait.
-      const test430Active = isTestMode430Active(testMode430Ref.current);
+      // voice is active and not explicitly locked to device-only synthesis.
       const shouldGenerateServerVoice =
         Boolean(payload.fromVoiceSession) &&
-        getEffectiveRemainingSeconds() > 0 &&
-        (!isSpeechSynthesisSupported() ||
-          webViewTtsNeedsServerRef.current ||
-          lockedVoiceEngineRef.current === 'server');
-      const trackVoiceBilling = Boolean(payload.fromVoiceSession) && !test430Active;
+        balanceRef.current.totalSecondsRemaining > 0 &&
+        lockedVoiceEngineRef.current !== 'device';
+      const trackVoiceBilling = Boolean(payload.fromVoiceSession);
       const preTurnBalanceSnapshot = trackVoiceBilling ? { ...balanceRef.current } : null;
 
       if (trackVoiceBilling) {
@@ -1536,10 +1494,12 @@ export default function App() {
                 ? 'Kechirasiz, aloqa bir soniya uzildi. Yana bir bor aytib bering?'
                 : 'Sorry, connection glitched for a second. Could you say that again?';
           setSubtitleText(fallbackLine);
+          setSubtitleTtsError(fallbackLine);
+          showMicPermissionToast(fallbackLine);
           if (
             payload.fromVoiceSession &&
             isActiveRef.current &&
-            getEffectiveRemainingSeconds() > 0
+            balanceRef.current.totalSecondsRemaining > 0
           ) {
             if (isSpeechSynthesisSupported()) {
               await speechSyncRef.current
@@ -1565,14 +1525,12 @@ export default function App() {
           data = {};
         }
 
-        if (
-          !isTestMode430Active(testMode430Ref.current) &&
-          (res.status === 402 || data.code === 'TIME_EXHAUSTED')
-        ) {
+        if (res.status === 402 || data.code === 'TIME_EXHAUSTED') {
           heldTurnSecondsRef.current = 0;
           if (data.balance) setBalance(data.balance as BalanceState);
           dispatchVoiceEvent({ type: 'TIME_EXHAUSTED' });
           stopAllAudioPipeline();
+          showMicPermissionToast('Daily 430-minute free limit reached — add minutes to continue.');
           return null;
         }
 
@@ -1580,18 +1538,22 @@ export default function App() {
           refundFailedHeldTurnSeconds();
           const baseLang = (fallbackSpeakLang || 'en').toLowerCase().split(/[-_]/)[0];
           const fallbackLine =
-            typeof data.error === 'string' && data.error.trim()
-              ? data.error.trim()
-              : baseLang === 'ru'
-                ? 'Извини, не расслышала из-за сбоя сети. Повтори, пожалуйста!'
-                : baseLang === 'uz'
-                  ? 'Kechirasiz, tarmoq uzilib qoldi. Yana bir bor aytib bering!'
-                  : 'Sorry, I missed that due to a brief connection hiccup. Say that again?';
+            res.status === 401
+              ? 'Session expired — tap Stop then Mic to reconnect.'
+              : typeof data.error === 'string' && data.error.trim()
+                ? data.error.trim()
+                : baseLang === 'ru'
+                  ? 'Извини, не расслышала из-за сбоя сети. Повтори, пожалуйста!'
+                  : baseLang === 'uz'
+                    ? 'Kechirasiz, tarmoq uzilib qoldi. Yana bir bor aytib bering!'
+                    : `AI request failed (${res.status || 'network'}). Please try again.`;
           setSubtitleText(fallbackLine);
+          setSubtitleTtsError(fallbackLine);
+          showMicPermissionToast(fallbackLine);
           if (
             payload.fromVoiceSession &&
             isActiveRef.current &&
-            getEffectiveRemainingSeconds() > 0
+            balanceRef.current.totalSecondsRemaining > 0
           ) {
             if (isSpeechSynthesisSupported()) {
               await speechSyncRef.current
@@ -1805,7 +1767,7 @@ export default function App() {
 
       const shouldAwaitPlayback = payload.awaitPlayback !== false;
       const shouldSpeakOutLoud =
-        Boolean(payload.fromVoiceSession) && getEffectiveRemainingSeconds() > 0;
+        Boolean(payload.fromVoiceSession) && balanceRef.current.totalSecondsRemaining > 0;
 
       if (
         data.reply &&
@@ -1978,6 +1940,7 @@ export default function App() {
       applyEmotionState,
       dispatchVoiceEvent,
       playServerAudioBase64,
+      showMicPermissionToast,
       stopAllAudioPipeline,
       stopFallbackAudio,
       tryPlayServerTtsFallback,
@@ -1985,9 +1948,6 @@ export default function App() {
   );
 
   const startServerBillingSession = useCallback(async (mySeq: number) => {
-    if (isTestMode430Active(testMode430Ref.current)) {
-      return;
-    }
     if (
       !identityRef.current.sessionToken &&
       !identityRef.current.tgInitData &&
@@ -2047,10 +2007,7 @@ export default function App() {
 
   const startVoiceConversation = useCallback(async () => {
     dismissMicToast();
-    const canStartInTest =
-      isTestMode430Active(testMode430Ref.current) &&
-      getEffectiveRemainingSeconds() > 0;
-    if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
+    if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline({ skipServerStop: true });
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2210,6 +2167,9 @@ export default function App() {
             userText: cleanText,
           });
           if (langCheck.shouldIgnoreForeignSpeech) {
+            showMicPermissionToast(
+              `Listening in ${lockedLanguageRef.current} — say "switch language" to change.`
+            );
             return;
           }
         }
@@ -2236,13 +2196,13 @@ export default function App() {
               awaitPlayback: true,
             });
           } catch {
-            // Keep voice session listening seamlessly even after transient errors
+            showMicPermissionToast('Voice turn failed — please try speaking again.');
           } finally {
             inFlightVoiceTurnRef.current = false;
             if (
               isActiveRef.current &&
               voiceSessionSeqRef.current === mySeq &&
-              getEffectiveRemainingSeconds() > 0 &&
+              balanceRef.current.totalSecondsRemaining > 0 &&
               statusRef.current !== 'muted' &&
               statusRef.current !== 'paused' &&
               statusRef.current !== 'microphone_busy'
@@ -2350,7 +2310,7 @@ export default function App() {
       silenceTrackerRef.current.onVoiceActivity();
       dispatchVoiceEvent({
         type: 'RESUME_MIC',
-        totalSecondsRemaining: getEffectiveRemainingSeconds(),
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
       });
       applyEmotionState('activelistening');
       speechSyncRef.current.resumeRecognition(
@@ -2436,7 +2396,7 @@ export default function App() {
         if (
           isActiveRef.current &&
           voiceSessionSeqRef.current === mySeq &&
-          getEffectiveRemainingSeconds() > 0
+          balanceRef.current.totalSecondsRemaining > 0
         ) {
           syncStatus('manual_fallback');
           applyEmotionState('activelistening');
@@ -2478,7 +2438,7 @@ export default function App() {
     if (!isActiveRef.current) return;
     const cur = statusRef.current;
     if (cur === 'muted' || cur === 'paused' || cur === 'microphone_busy') {
-      if (getEffectiveRemainingSeconds() <= 0) {
+      if (balanceRef.current.totalSecondsRemaining <= 0) {
         stopAllAudioPipeline();
         setAutoCheckoutPackageId(null);
         setStarsModalOpen(true);
@@ -2491,7 +2451,7 @@ export default function App() {
       silenceTrackerRef.current.onVoiceActivity();
       dispatchVoiceEvent({
         type: cur === 'muted' ? 'UNMUTE_MIC' : 'RESUME_MIC',
-        totalSecondsRemaining: getEffectiveRemainingSeconds(),
+        totalSecondsRemaining: balanceRef.current.totalSecondsRemaining,
       });
       applyEmotionState('activelistening');
       speechSyncRef.current.resumeRecognition(
@@ -2531,12 +2491,9 @@ export default function App() {
 
   const handleToggleMic = useCallback(() => {
     if (!balanceLoaded || !stateHydratedRef.current) return;
-    const canStartInTest =
-      isTestMode430Active(testMode430Ref.current) &&
-      getEffectiveRemainingSeconds() > 0;
     if (isMicActive || isActiveRef.current) {
       stopAllAudioPipeline();
-    } else if (!canStartInTest && !canActivateMicrophone(balanceRef.current)) {
+    } else if (!canActivateMicrophone(balanceRef.current)) {
       stopAllAudioPipeline();
       syncStatus('idle');
       setAutoCheckoutPackageId(null);
@@ -2666,9 +2623,7 @@ export default function App() {
   ]);
 
   const mode: NovaMode = resolveNovaMode(balance);
-  const timeExhausted =
-    balanceLoaded &&
-    (testMode430Active ? displayedTotalSeconds <= 0 : mode === 'TEXT_ONLY');
+  const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
   const handleClearDeviceHistory = useCallback(() => {
     historyRef.current = [];
@@ -2746,7 +2701,6 @@ export default function App() {
         nextFreeResetAt={balance.nextFreeResetAt}
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
-        testMode430Active={testMode430Active}
         onDailyResetReached={() => void refreshHistoryFromServer()}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
@@ -2846,22 +2800,6 @@ export default function App() {
         freeSecondsRemaining={balance.freeSecondsRemaining}
         paidSecondsRemaining={balance.paidSecondsRemaining}
         purchaseHistory={purchaseHistory}
-        testMode430Enabled={testMode430Active}
-        testMode430RemainingSeconds={testMode430?.remainingSeconds ?? 0}
-        onToggleTestMode430={(enabled) => {
-          const next = enabled
-            ? createTestMode430State()
-            : createDisabledTestMode430State();
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          setTestMode430(next);
-        }}
-        onResetTestMode430={() => {
-          const next = createTestMode430State();
-          saveTestMode430State(next);
-          testMode430Ref.current = next;
-          setTestMode430(next);
-        }}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
           setStarsModalOpen(true);

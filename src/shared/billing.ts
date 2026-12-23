@@ -1,9 +1,9 @@
-export const DAILY_FREE_MINUTES = 20;
-export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 1200 seconds (Days 1-3)
-export const FIRST_3_DAYS_FREE_MINUTES = 20;
-export const FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60; // 1200 seconds
-export const AFTER_3_DAYS_FREE_MINUTES = 5;
-export const AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60; // 300 seconds
+export const DAILY_FREE_MINUTES = 430;
+export const DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60; // 25800 seconds
+export const FIRST_3_DAYS_FREE_MINUTES = DAILY_FREE_MINUTES;
+export const FIRST_3_DAYS_FREE_SECONDS = DAILY_FREE_SECONDS; // 25800 seconds
+export const AFTER_3_DAYS_FREE_MINUTES = DAILY_FREE_MINUTES;
+export const AFTER_3_DAYS_FREE_SECONDS = DAILY_FREE_SECONDS; // 25800 seconds
 export const DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export type StarPackageId = 'pack_50' | 'pack_100';
@@ -42,9 +42,8 @@ export const FREE_TRIAL_MAX_DAYS = 30;
 
 /**
  * Calculates the user's current day number since first entry and their 24h free minute allowance:
- * - Days 1–3 (`dayNumber <= 3`): 20 free minutes (1200s) every 24h
- * - Days 4–30 (`dayNumber <= 30`): 5 free minutes (300s) every 24h
- * - Day 31+ (`dayNumber > 30`): 0 free minutes (free daily allowance ends; purchased minutes never expire)
+ * - Every 24h: 430 free minutes (25800s). Unused daily free minutes expire on reset.
+ * - Free minutes are always deducted before purchased Stars minutes; paid minutes never expire.
  */
 export function resolveDailyFreePlan(
   firstSeenTimestamp?: number | null,
@@ -63,27 +62,11 @@ export function resolveDailyFreePlan(
       : nowMs;
   const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
   const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
-  if (dayNumber <= 3) {
-    return {
-      firstSeenTimestamp: effectiveFirstSeen,
-      dayNumber,
-      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS,
-    };
-  }
-  if (dayNumber <= FREE_TRIAL_MAX_DAYS) {
-    return {
-      firstSeenTimestamp: effectiveFirstSeen,
-      dayNumber,
-      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS,
-    };
-  }
   return {
     firstSeenTimestamp: effectiveFirstSeen,
     dayNumber,
-    dailyFreeMinutes: 0,
-    dailyFreeSeconds: 0,
+    dailyFreeMinutes: DAILY_FREE_MINUTES,
+    dailyFreeSeconds: DAILY_FREE_SECONDS,
   };
 }
 

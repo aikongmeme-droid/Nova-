@@ -81,8 +81,10 @@ export function MicController({
   const trimmedNova = subtitleText.trim();
   const trimmedUser = userSubtitleText.trim();
   const showSubtitleStage =
-    (showSubtitles || needsTapToHear) &&
-    (trimmedNova.length > 0 || (trimmedUser.length > 0 && status === 'listening'));
+    (showSubtitles || needsTapToHear || Boolean(ttsError)) &&
+    (trimmedNova.length > 0 ||
+      Boolean(ttsError) ||
+      (trimmedUser.length > 0 && status === 'listening'));
   const showReplayAction =
     Boolean(onReplaySubtitle) &&
     trimmedNova.length > 0 &&

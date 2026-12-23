@@ -298,25 +298,28 @@ function unlockSharedFallbackAudioOnTap(): void {
   try {
     const el = getSharedFallbackAudioElement();
     if (!el) return;
+    el.setAttribute('data-unlocking', 'true');
     el.muted = true;
     el.volume = 0;
     el.src = SILENT_WAV_DATA_URI;
     const playPromise = el.play();
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise
-        .then(() => {
-          el.pause();
-          el.currentTime = 0;
-          el.muted = false;
-          el.volume = 1;
-        })
-        .catch(() => {
-          el.muted = false;
-          el.volume = 1;
-        });
-    } else {
+    const finishUnlock = (shouldPause: boolean) => {
+      if (el.getAttribute('data-unlocking') !== 'true') {
+        // Real reply audio has already taken over this element — never pause or mute it.
+        return;
+      }
+      el.removeAttribute('data-unlocking');
+      if (shouldPause) {
+        el.pause();
+        el.currentTime = 0;
+      }
       el.muted = false;
       el.volume = 1;
+    };
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise.then(() => finishUnlock(true)).catch(() => finishUnlock(false));
+    } else {
+      finishUnlock(false);
     }
   } catch {
     // ignore HTMLAudioElement unlock failures on restricted WebViews
