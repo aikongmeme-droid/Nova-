@@ -4,7 +4,7 @@ import {
   runDailyNotificationsEdge,
 } from './src/shared/edgeApiHandler';
 import type { EdgeD1Database } from './src/shared/d1Store';
-import { formatFriendlyAiError } from './src/shared/aiFailover';
+import { type CloudflareAiBinding, formatFriendlyAiError } from './src/shared/aiFailover';
 
 interface CfAssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -40,16 +40,7 @@ export interface Env {
   MISTRAL_API_KEY?: string;
   MISTRAL_MODEL?: string;
   MISTRAL_VISION_MODEL?: string;
-  AI?: {
-    run: (
-      model: string,
-      input: {
-        messages: Array<{ role: string; content: string }>;
-        max_tokens?: number;
-        temperature?: number;
-      }
-    ) => Promise<{ response?: string }>;
-  };
+  AI?: CloudflareAiBinding;
   CLOUDFLARE_AI_MODEL?: string;
   OPENROUTER_API_KEY?: string;
   OPENROUTER_MODEL?: string;

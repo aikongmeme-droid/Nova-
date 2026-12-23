@@ -562,3 +562,42 @@ test('POST /api/stt enforces 401 auth, transcribes audio via Groq whisper, and f
   }
 });
 
+test('POST /api/tts falls back to Cloudflare Workers AI @cf/deepgram/aura-1 with fixed speaker asteria when GEMINI_API_KEY is unset', async () => {
+  const seenCalls: Array<{ model: string; input: unknown }> = [];
+  const fakeMp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00]); // ID3 header
+  const env: EdgeApiEnv = {
+    NOVA: createMemoryKv(),
+    SESSION_SECRET: 'test-secret-cf-tts',
+    AI: {
+      async run(model, input) {
+        seenCalls.push({ model, input });
+        return fakeMp3Bytes;
+      },
+    },
+  };
+  const sess = await createAuthedSession(env);
+
+  const res = await handleEdgeApiRequest(
+    new Request('https://nova.example.com/api/tts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nova-session': sess.sessionToken,
+      },
+      body: JSON.stringify({
+        text: 'Привет! Я рядом.',
+        language: 'ru-RU',
+      }),
+    }),
+    env
+  );
+  assert.ok(res);
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as { audioBase64: string; mimeType: string; voiceId: string };
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].model, '@cf/deepgram/aura-1');
+  assert.deepEqual(seenCalls[0].input, { text: 'Привет! Я рядом.', speaker: 'asteria' });
+  assert.equal(data.mimeType, 'audio/mpeg');
+  assert.equal(data.voiceId, 'asteria');
+  assert.ok(data.audioBase64.length > 0);
+});

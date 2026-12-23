@@ -157,7 +157,7 @@ test('askNovaCascade fails over sequentially across all 6 free providers down to
 
   let cfSeenMaxTokens = 0;
   const cfAi = {
-    async run(model: string, input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }) {
+    async run(model: string, input: { messages?: Array<{ role: string; content: string }>; max_tokens?: number; text?: string; speaker?: string }) {
       called.push(`cloudflare-ai:${model}`);
       cfSeenMaxTokens = input.max_tokens ?? 0;
       throw new Error('CF_BUSY');
@@ -204,7 +204,7 @@ test('Cloudflare Workers AI uses @cf/meta/llama-3.1-8b-instruct-fast with max_to
   const cfAi = {
     async run(
       model: string,
-      input: { messages: Array<{ role: string; content: string }>; max_tokens?: number }
+      input: { messages?: Array<{ role: string; content: string }>; max_tokens?: number; text?: string; speaker?: string }
     ) {
       assert.equal(model, '@cf/meta/llama-3.1-8b-instruct-fast');
       assert.equal(input.max_tokens, 180);

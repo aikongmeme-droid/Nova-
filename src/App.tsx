@@ -1786,7 +1786,13 @@ export default function App() {
               setSubtitleProgress(progress);
             }
           };
-          const lockVoiceEngine = (engine: 'server' | 'device') => {
+          const lockVoiceEngine = (
+            engine: 'server' | 'device',
+            options?: { allowOverride?: boolean }
+          ) => {
+            if (!options?.allowOverride && lockedVoiceEngineRef.current !== null) {
+              return;
+            }
             lockedVoiceEngineRef.current = engine;
             if (engine === 'server') {
               webViewTtsNeedsServerRef.current = true;
@@ -1813,7 +1819,7 @@ export default function App() {
               handleSubtitleAndEmotionProgress
             );
             if (playedDirect && voiceSessionSeqRef.current === turnSessionSeq) {
-              lockVoiceEngine('server');
+              lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
               return;
@@ -1829,7 +1835,7 @@ export default function App() {
               handleSubtitleAndEmotionProgress
             );
             if (playedServer && voiceSessionSeqRef.current === turnSessionSeq) {
-              lockVoiceEngine('server');
+              lockVoiceEngine('server', { allowOverride: true });
               setSubtitleNeedsTapToHear(false);
               setSubtitleTtsError(null);
               return;
@@ -1845,12 +1851,13 @@ export default function App() {
                 startTimeoutMs: 800,
                 onStart: () => {
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
+                    // Only lock device engine on initial selection; never flip away from an already-locked server voice
                     lockVoiceEngine('device');
                     setSubtitleTtsError(null);
                   }
                 },
                 onStartTimeout: (errMsg) => {
-                  lockVoiceEngine('server');
+                  lockVoiceEngine('server', { allowOverride: true });
                   if (voiceSessionSeqRef.current === turnSessionSeq) {
                     setSubtitleTtsError(errMsg);
                   }
@@ -2524,13 +2531,9 @@ export default function App() {
       lastAiReplyRef.current?.lang || lockedLanguageRef.current || 'en-US';
     const replayEmotionId =
       lastAiReplyRef.current?.emotionId || currentEmotionRef.current;
-    const replayProsody = resolveVoiceProsody({
-      emotionId: replayEmotionId,
-      archetypeId: personalityArchetypeRef.current,
-      traits: personalityTraitsRef.current,
-    });
-    const rate = lastAiReplyRef.current?.rate ?? replayProsody.speakingRate;
-    const pitch = lastAiReplyRef.current?.pitch ?? replayProsody.pitchShift;
+    // Keep locked tender 18yo voice pitch and rate constant even on replay
+    const rate = NOVA_TENDER_VOICE_RATE;
+    const pitch = NOVA_TENDER_VOICE_PITCH;
 
     const mySeq = voiceSessionSeqRef.current;
     const wasInCall = isActiveRef.current;

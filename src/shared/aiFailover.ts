@@ -18,6 +18,8 @@ export const GEMINI_LIVE_VOICE_NAME = 'Aoede';
 
 // Single locked tender 18-year-old female voice identity (never alternates per reply)
 export const DEFAULT_NOVA_VOICE_NAME = 'Aoede' as const;
+export const CLOUDFLARE_AI_TTS_MODEL = '@cf/deepgram/aura-1' as const;
+export const CLOUDFLARE_AI_TTS_SPEAKER = 'asteria' as const;
 export const NOVA_LOCKED_VOICE_RATE = 0.94;
 export const NOVA_LOCKED_VOICE_PITCH = 1.07;
 
@@ -73,12 +75,22 @@ export const MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 60_000;
 export interface CloudflareAiBinding {
   run: (
     model: string,
-    input: {
-      messages: Array<{ role: string; content: string }>;
-      max_tokens?: number;
-      temperature?: number;
-    }
-  ) => Promise<{ response?: string }>;
+    input:
+      | {
+          messages: Array<{ role: string; content: string }>;
+          max_tokens?: number;
+          temperature?: number;
+        }
+      | {
+          text: string;
+          speaker?: string;
+        }
+  ) => Promise<
+    | { response?: string; audio?: string }
+    | ArrayBuffer
+    | Uint8Array
+    | ReadableStream<Uint8Array>
+  >;
 }
 
 export interface AiFailoverEnvConfig {

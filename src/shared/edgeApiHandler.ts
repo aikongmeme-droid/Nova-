@@ -57,6 +57,8 @@ import {
 import {
   AI_MAX_OUTPUT_TOKENS,
   CLOUDFLARE_AI_MAX_TOKENS,
+  CLOUDFLARE_AI_TTS_MODEL,
+  CLOUDFLARE_AI_TTS_SPEAKER,
   type CloudflareAiBinding,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
@@ -2240,6 +2242,60 @@ async function callGeminiTtsEdge(params: {
   return isAlreadyWav ? audioB64 : pcm16ToWavBase64(audioB64, 24000);
 }
 
+async function callCloudflareTtsEdge(params: {
+  env: EdgeApiEnv;
+  text: string;
+}): Promise<{ audioBase64: string; mimeType: string; voiceId: string } | null> {
+  const ai = params.env.AI;
+  if (!ai || typeof ai.run !== 'function') return null;
+  const cleanText = params.text.trim();
+  if (!cleanText) return null;
+
+  try {
+    const raw = await ai.run(CLOUDFLARE_AI_TTS_MODEL, {
+      text: cleanText,
+      speaker: CLOUDFLARE_AI_TTS_SPEAKER,
+    });
+    if (!raw) return null;
+
+    if (typeof (raw as { audio?: unknown }).audio === 'string') {
+      const b64 = (raw as { audio: string }).audio.trim();
+      if (!b64) return null;
+      return {
+        audioBase64: b64,
+        mimeType: b64.startsWith('UklGR') ? 'audio/wav' : 'audio/mpeg',
+        voiceId: CLOUDFLARE_AI_TTS_SPEAKER,
+      };
+    }
+
+    let bytes: Uint8Array | null = null;
+    if (raw instanceof Uint8Array) {
+      bytes = raw;
+    } else if (raw instanceof ArrayBuffer) {
+      bytes = new Uint8Array(raw);
+    } else if (typeof (raw as ReadableStream<Uint8Array>).getReader === 'function') {
+      const buf = await new Response(raw as ReadableStream<Uint8Array>).arrayBuffer();
+      bytes = new Uint8Array(buf);
+    }
+
+    if (!bytes || bytes.byteLength === 0) return null;
+    const audioBase64 = bytesToBase64(bytes);
+    const isWav =
+      bytes.byteLength >= 4 &&
+      bytes[0] === 0x52 && // R
+      bytes[1] === 0x49 && // I
+      bytes[2] === 0x46 && // F
+      bytes[3] === 0x46;   // F
+    return {
+      audioBase64,
+      mimeType: isWav ? 'audio/wav' : 'audio/mpeg',
+      voiceId: CLOUDFLARE_AI_TTS_SPEAKER,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function callSingleGeminiChatEdge(params: {
   apiKey: string;
   model: string;
@@ -4284,6 +4340,8 @@ export async function handleEdgeApiRequest(
     });
 
     let audioBase64 = '';
+    let mimeType = '';
+    let voiceId: string = DEFAULT_NOVA_VOICE_NAME;
     if (env.GEMINI_API_KEY) {
       try {
         audioBase64 = await callGeminiTtsEdge({
@@ -4293,14 +4351,28 @@ export async function handleEdgeApiRequest(
           styleDirective: prosody.ttsStyleDirective,
           voiceName: DEFAULT_NOVA_VOICE_NAME,
         });
+        if (audioBase64) {
+          mimeType = 'audio/wav';
+          voiceId = DEFAULT_NOVA_VOICE_NAME;
+        }
       } catch {
         audioBase64 = '';
       }
     }
 
+    if (!audioBase64 && env.AI) {
+      const cfAudio = await callCloudflareTtsEdge({ env, text });
+      if (cfAudio?.audioBase64) {
+        audioBase64 = cfAudio.audioBase64;
+        mimeType = cfAudio.mimeType;
+        voiceId = cfAudio.voiceId;
+      }
+    }
+
     return edgeJsonResponse({
       audioBase64,
-      mimeType: audioBase64 ? 'audio/wav' : '',
+      mimeType,
+      voiceId: audioBase64 ? voiceId : DEFAULT_NOVA_VOICE_NAME,
       language,
       voiceProsody: prosody,
       emotionTimeline,
