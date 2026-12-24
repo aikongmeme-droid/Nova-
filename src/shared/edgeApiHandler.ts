@@ -17,6 +17,7 @@ import {
   inferEmotionFromText,
 } from './emotions';
 import {
+  MAX_CHAT_MESSAGE_LENGTH,
   MAX_USER_MESSAGE_LENGTH,
   MAX_VOICE_MESSAGE_LENGTH,
   sanitizeUserMessage,
@@ -72,6 +73,7 @@ import {
   FOOD_PHOTO_MAX_OUTPUT_TOKENS,
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
+  CHAT_HISTORY_CONTEXT_LIMIT,
   HISTORY_CONTEXT_LIMIT,
   buildAiChatAttempts,
   buildAiTtsAttempts,
@@ -2528,6 +2530,7 @@ async function callAiChatWithFallbackEdge(params: {
   includeFullRecentContext?: boolean;
   taskType?: AiTaskKind;
   strictTurnLanguage?: string | null;
+  contextLimit?: number;
 }): Promise<{
   output: EdgeChatTurnOutput;
   usedProvider: 'gemini' | 'groq';
@@ -2537,7 +2540,11 @@ async function callAiChatWithFallbackEdge(params: {
   skippedProviders?: Array<{ provider: string; model?: string; reason: string }>;
 }> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
-  const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
+  const effectiveContextLimit =
+    typeof params.contextLimit === 'number' && params.contextLimit > 0
+      ? Math.floor(params.contextLimit)
+      : HISTORY_CONTEXT_LIMIT;
+  const recentList = (params.recentMessages || []).slice(-effectiveContextLimit);
   const memoriesList = params.memories || [];
   const cleanImageBase64 = params.imageBase64
     ? params.imageBase64.replace(/^data:[^;]+;base64,/, '').trim()
@@ -2552,6 +2559,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const baseInstructionParams = {
     memories: memoriesList,
     recentMessages: recentList,
+    contextLimit: effectiveContextLimit,
     firstName: params.firstName,
     nativeLanguage: params.nativeLanguage,
     practiceLanguage: params.practiceLanguage,
@@ -4466,6 +4474,7 @@ export async function handleEdgeApiRequest(
         lastTopic?: string | null;
         isFirstTurn?: boolean;
         isVoiceSession?: boolean;
+        isChatDrawer?: boolean;
         isChatVoiceNote?: boolean;
         isRegenerate?: boolean;
       };
@@ -4534,7 +4543,12 @@ export async function handleEdgeApiRequest(
         );
       }
 
-      const maxAllowedLength = isVoiceTurn ? MAX_VOICE_MESSAGE_LENGTH : MAX_USER_MESSAGE_LENGTH;
+      const isChatDrawer = Boolean(body.isChatDrawer);
+      const maxAllowedLength = isVoiceTurn
+        ? MAX_VOICE_MESSAGE_LENGTH
+        : isChatDrawer
+          ? MAX_CHAT_MESSAGE_LENGTH
+          : MAX_USER_MESSAGE_LENGTH;
       const sanitizedInput = rawText
         ? sanitizeUserMessage(rawText, { maxLength: maxAllowedLength })
         : null;
@@ -4578,11 +4592,12 @@ export async function handleEdgeApiRequest(
         }
       }
 
+      const contextLimit = isChatDrawer ? CHAT_HISTORY_CONTEXT_LIMIT : HISTORY_CONTEXT_LIMIT;
       const clientHist = Array.isArray(body.clientHistory) ? body.clientHistory : [];
       const priorHistory =
         clientHist.length >= record.history.length
-          ? clientHist.slice(-HISTORY_CONTEXT_LIMIT)
-          : record.history.slice(-HISTORY_CONTEXT_LIMIT);
+          ? clientHist.slice(-contextLimit)
+          : record.history.slice(-contextLimit);
       const incomingLastTopic =
         typeof body.lastTopic === 'string' && body.lastTopic.trim()
           ? body.lastTopic.trim().slice(0, 240)
@@ -4678,6 +4693,7 @@ export async function handleEdgeApiRequest(
         lastTopic: incomingLastTopic,
         taskType: hasImage ? 'food_vision' : isVoiceTurn ? 'voice_chat' : 'text_chat',
         strictTurnLanguage: preTurnVoiceLang ? preTurnVoiceLang.language : null,
+        contextLimit,
       });
       const ai = chatTurnResult.output;
 
@@ -4844,7 +4860,11 @@ export async function handleEdgeApiRequest(
       const replyShort = toShortVoiceLang(replyLang);
       const voiceLabel = audioBase64 ? DEFAULT_NOVA_VOICE_NAME : 'device';
       const turnLogLine = `[STT: ${sttShort}, ${userMsgText.slice(0, 120)}] -> [LLM: ${chatTurnResult.usedProvider}, ${chatTurnResult.llmLatencyMs}ms, ${replyShort}] -> [TTS: ${voiceLabel}/${replyShort}]`;
-      console.info(turnLogLine);
+      console.info(turnLogLine, {
+        providerUsed: chatTurnResult.usedProvider,
+        latencyMs: chatTurnResult.llmLatencyMs,
+        detectedLang: replyShort,
+      });
       if (isFirstTurnAutoDetect && effectiveLang && (!record.native_language || record.native_language === 'en')) {
         record.native_language = effectiveLang;
         record.nativeLanguage = effectiveLang;

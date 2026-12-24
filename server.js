@@ -212,16 +212,16 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
 
 // src/shared/aiFailover.ts
 var GEMINI_CHAT_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
-  "gemma-4-31b-it",
-  "gemma-4-26b-a4b-it"
+  "gemma-4-26b-a4b-it",
+  "gemma-4-31b-it"
 ];
 var DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
-var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[3];
+var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.1-flash-tts-preview";
 var GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
@@ -254,9 +254,9 @@ var CLOUDFLARE_AI_CHAT_MODELS = [
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "@cf/qwen/qwen2.5-7b-instruct"
 ];
-var GROQ_FAST_TIMEOUT_MS = 2500;
-var PRIMARY_GEMINI_TIMEOUT_MS = 2500;
-var FALLBACK_GEMINI_TIMEOUT_MS = 2500;
+var GROQ_FAST_TIMEOUT_MS = 2e3;
+var PRIMARY_GEMINI_TIMEOUT_MS = 2e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 2e3;
 var PRIMARY_TTS_TIMEOUT_MS = 5500;
 var FALLBACK_TTS_TIMEOUT_MS = 5500;
 var HISTORY_CONTEXT_LIMIT = 6;
@@ -264,12 +264,11 @@ var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 180;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
 var DEFAULT_MISTRAL_CHAT_MODEL = MISTRAL_CHAT_MODELS[0];
-var DEFAULT_MISTRAL_VISION_MODEL = "pixtral-12b-latest";
 var DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 var DEFAULT_CLOUDFLARE_AI_MODEL = CLOUDFLARE_AI_CHAT_MODELS[0];
 var DEFAULT_OPENROUTER_MODEL = OPENROUTER_CHAT_MODELS[0];
 var DEFAULT_COHERE_MODEL = COHERE_CHAT_MODELS[0];
-var CASCADE_PROVIDER_TIMEOUT_MS = 2500;
+var CASCADE_PROVIDER_TIMEOUT_MS = 2e3;
 var CASCADE_VISION_TIMEOUT_MS = 8500;
 var PROVIDER_COOLDOWN_MS = 6e4;
 var MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 6e4;
@@ -285,7 +284,7 @@ function resolvePrimaryGeminiTimeoutMs(env) {
 }
 function hasAnyAiProviderConfigured(env) {
   return Boolean(
-    cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY) || cleanEnvValue(env.MISTRAL_API_KEY) || env.AI && typeof env.AI.run === "function" || cleanEnvValue(env.OPENROUTER_API_KEY) || cleanEnvValue(env.COHERE_API_KEY)
+    cleanEnvValue(env.GEMINI_API_KEY) || cleanEnvValue(env.GROQ_API_KEY)
   );
 }
 function isRetryableAiStatus(status) {
@@ -339,18 +338,11 @@ var providerCooldownMeta = /* @__PURE__ */ new Map();
 var lastUsedAiTelemetry = null;
 var DYNAMIC_MODELS_CACHE_TTL_MS = 10 * 6e4;
 var cachedGroqDynamicModels = null;
-var cachedOpenRouterFreeModels = null;
 function getCachedDynamicGroqModels(nowMs = Date.now()) {
   if (!cachedGroqDynamicModels || nowMs - cachedGroqDynamicModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
     return [];
   }
   return cachedGroqDynamicModels.models;
-}
-function getCachedDynamicOpenRouterModels(nowMs = Date.now()) {
-  if (!cachedOpenRouterFreeModels || nowMs - cachedOpenRouterFreeModels.fetchedAt > DYNAMIC_MODELS_CACHE_TTL_MS) {
-    return [];
-  }
-  return cachedOpenRouterFreeModels.models;
 }
 function recordLastUsedAiModel(provider, model, nowMs = Date.now()) {
   const cleanProvider = String(provider || "").trim();
@@ -455,36 +447,6 @@ function buildAiChatAttempts(env) {
   const groqWhisperModel = cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL;
   const primaryTimeoutMs = resolvePrimaryGeminiTimeoutMs(env);
   const attempts = [];
-  if (groqKey) {
-    const seenGroq = /* @__PURE__ */ new Set();
-    const groqModels = [
-      ...explicitGroqModel ? [explicitGroqModel] : [],
-      ...GROQ_CHAT_MODELS,
-      ...getCachedDynamicGroqModels()
-    ];
-    const groqLabels = [
-      "groq_primary",
-      "groq_secondary",
-      "groq_tertiary",
-      "groq_quaternary",
-      "groq_fallback"
-    ];
-    let groqIdx = 0;
-    for (const model of groqModels) {
-      if (!model || seenGroq.has(model)) continue;
-      seenGroq.add(model);
-      attempts.push({
-        provider: "groq",
-        usedKey: "key1",
-        label: groqLabels[groqIdx] ?? "groq_fallback",
-        apiKey: groqKey,
-        model,
-        whisperModel: groqWhisperModel,
-        timeoutMs: GROQ_FAST_TIMEOUT_MS
-      });
-      groqIdx += 1;
-    }
-  }
   if (geminiKey) {
     const seenGemini = /* @__PURE__ */ new Set();
     const geminiLabels = [
@@ -499,14 +461,13 @@ function buildAiChatAttempts(env) {
       ...GEMINI_CHAT_MODELS,
       ...explicitFallbackModel ? [explicitFallbackModel] : []
     ];
-    const geminiUsedKey = groqKey ? "key2" : "key1";
     let geminiIdx = 0;
     for (const model of geminiModels) {
       if (!model || seenGemini.has(model)) continue;
       seenGemini.add(model);
       attempts.push({
         provider: "gemini",
-        usedKey: geminiUsedKey,
+        usedKey: "key1",
         label: geminiLabels[geminiIdx] ?? "gemini_fallback",
         apiKey: geminiKey,
         model,
@@ -515,88 +476,35 @@ function buildAiChatAttempts(env) {
       geminiIdx += 1;
     }
   }
-  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
-  if (mistralKey) {
-    const seenMistral = /* @__PURE__ */ new Set();
-    const explicitMistral = cleanEnvValue(env.MISTRAL_MODEL);
-    const mistralModels = [
-      ...explicitMistral ? [explicitMistral] : [],
-      ...MISTRAL_CHAT_MODELS
+  if (groqKey) {
+    const seenGroq = /* @__PURE__ */ new Set();
+    const groqModels = [
+      ...explicitGroqModel ? [explicitGroqModel] : [],
+      ...GROQ_CHAT_MODELS,
+      ...getCachedDynamicGroqModels()
     ];
-    for (const model of mistralModels) {
-      if (!model || seenMistral.has(model)) continue;
-      seenMistral.add(model);
-      attempts.push({
-        provider: "mistral",
-        usedKey: attempts.length > 0 ? "key2" : "key1",
-        label: "mistral_primary",
-        apiKey: mistralKey,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-      });
-    }
-  }
-  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
-  if (openRouterKey) {
-    const seenOr = /* @__PURE__ */ new Set();
-    const explicitOr = cleanEnvValue(env.OPENROUTER_MODEL);
-    const orModels = [
-      ...explicitOr ? [explicitOr] : [],
-      ...OPENROUTER_CHAT_MODELS,
-      ...getCachedDynamicOpenRouterModels()
+    const groqLabels = [
+      "groq_primary",
+      "groq_secondary",
+      "groq_tertiary",
+      "groq_quaternary",
+      "groq_fallback"
     ];
-    for (const model of orModels) {
-      if (!model || seenOr.has(model)) continue;
-      seenOr.add(model);
+    const groqUsedKey = geminiKey ? "key2" : "key1";
+    let groqIdx = 0;
+    for (const model of groqModels) {
+      if (!model || seenGroq.has(model)) continue;
+      seenGroq.add(model);
       attempts.push({
-        provider: "openrouter",
-        usedKey: attempts.length > 0 ? "key2" : "key1",
-        label: "openrouter_free",
-        apiKey: openRouterKey,
+        provider: "groq",
+        usedKey: groqUsedKey,
+        label: groqLabels[groqIdx] ?? "groq_fallback",
+        apiKey: groqKey,
         model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
+        whisperModel: groqWhisperModel,
+        timeoutMs: GROQ_FAST_TIMEOUT_MS
       });
-    }
-  }
-  const cohereKey = cleanEnvValue(env.COHERE_API_KEY);
-  if (cohereKey) {
-    const seenCohere = /* @__PURE__ */ new Set();
-    const explicitCohere = cleanEnvValue(env.COHERE_MODEL);
-    const cohereModels = [
-      ...explicitCohere ? [explicitCohere] : [],
-      ...COHERE_CHAT_MODELS
-    ];
-    for (const model of cohereModels) {
-      if (!model || seenCohere.has(model)) continue;
-      seenCohere.add(model);
-      attempts.push({
-        provider: "cohere",
-        usedKey: attempts.length > 0 ? "key2" : "key1",
-        label: "cohere_primary",
-        apiKey: cohereKey,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-      });
-    }
-  }
-  if (env.AI && typeof env.AI.run === "function") {
-    const seenCf = /* @__PURE__ */ new Set();
-    const explicitCf = cleanEnvValue(env.CLOUDFLARE_AI_MODEL);
-    const cfModels = [
-      ...explicitCf ? [explicitCf] : [],
-      ...CLOUDFLARE_AI_CHAT_MODELS
-    ];
-    for (const model of cfModels) {
-      if (!model || seenCf.has(model)) continue;
-      seenCf.add(model);
-      attempts.push({
-        provider: "cloudflare-ai",
-        usedKey: attempts.length > 0 ? "key2" : "key1",
-        label: "cloudflare_ai",
-        binding: env.AI,
-        model,
-        timeoutMs: CASCADE_PROVIDER_TIMEOUT_MS
-      });
+      groqIdx += 1;
     }
   }
   return attempts;
@@ -644,28 +552,6 @@ function buildAiVisionAttempts(env) {
       apiKey: groqKey,
       model: cleanEnvValue(env.GROQ_VISION_MODEL) || DEFAULT_GROQ_VISION_MODEL,
       whisperModel: cleanEnvValue(env.GROQ_WHISPER_MODEL) || DEFAULT_GROQ_WHISPER_MODEL,
-      timeoutMs: CASCADE_VISION_TIMEOUT_MS
-    });
-  }
-  const mistralKey = cleanEnvValue(env.MISTRAL_API_KEY);
-  if (mistralKey) {
-    attempts.push({
-      provider: "mistral",
-      usedKey: geminiKey || groqKey ? "key2" : "key1",
-      label: "mistral_vision",
-      apiKey: mistralKey,
-      model: cleanEnvValue(env.MISTRAL_VISION_MODEL) || DEFAULT_MISTRAL_VISION_MODEL,
-      timeoutMs: CASCADE_VISION_TIMEOUT_MS
-    });
-  }
-  const openRouterKey = cleanEnvValue(env.OPENROUTER_API_KEY);
-  if (openRouterKey) {
-    attempts.push({
-      provider: "openrouter",
-      usedKey: geminiKey || groqKey || mistralKey ? "key2" : "key1",
-      label: "openrouter_vision",
-      apiKey: openRouterKey,
-      model: cleanEnvValue(env.OPENROUTER_MODEL) || DEFAULT_OPENROUTER_MODEL,
       timeoutMs: CASCADE_VISION_TIMEOUT_MS
     });
   }
@@ -789,24 +675,25 @@ async function fetchWithTimeout(url, init, timeoutMs) {
     }
   }
 }
-function formatFriendlyAiError(err) {
+function formatFriendlyAiError(err, language) {
   const raw = (err instanceof Error ? err.message : String(err ?? "")).trim();
   const lower = raw.toLowerCase();
+  const isRu = (language || "").toLowerCase().startsWith("ru");
   if (!raw) {
-    return "NOVA is temporarily busy. Please try again in a few seconds.";
+    return isRu ? "\u0421\u0432\u044F\u0437\u044C \u0432\u0440\u0435\u043C\u0435\u043D\u043D\u043E \u043F\u0435\u0440\u0435\u0433\u0440\u0443\u0436\u0435\u043D\u0430. \u041F\u043E\u0432\u0442\u043E\u0440\u0438, \u043F\u043E\u0436\u0430\u043B\u0443\u0439\u0441\u0442\u0430, \u0447\u0435\u0440\u0435\u0437 \u0441\u0435\u043A\u0443\u043D\u0434\u0443." : "NOVA is temporarily busy. Please try again in a few seconds.";
   }
   if (lower.includes("429") || lower.includes("resource_exhausted") || lower.includes("rate limit") || lower.includes("too many requests") || lower.includes("quota")) {
-    return "NOVA is experiencing high demand right now. Your minutes were not deducted \u2014 please try again in a few seconds.";
+    return isRu ? "\u0421\u0435\u0439\u0447\u0430\u0441 \u0432\u044B\u0441\u043E\u043A\u0430\u044F \u043D\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440. \u041F\u043E\u0432\u0442\u043E\u0440\u0438, \u043F\u043E\u0436\u0430\u043B\u0443\u0439\u0441\u0442\u0430, \u0447\u0435\u0440\u0435\u0437 \u043F\u0430\u0440\u0443 \u0441\u0435\u043A\u0443\u043D\u0434 \u2014 \u043C\u0438\u043D\u0443\u0442\u044B \u043D\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u044B." : "NOVA is experiencing high demand right now. Your minutes were not deducted \u2014 please try again in a few seconds.";
   }
   if (lower.includes("503") || lower.includes("504") || lower.includes("502") || lower.includes("ai_timeout") || lower.includes("timeout") || lower.includes("timed out") || lower.includes("deadline_exceeded") || lower.includes("unavailable") || lower.includes("overloaded") || lower.includes("high demand") || lower.includes("aborted") || lower.includes("fetch failed") || lower.includes("networkerror") || lower.includes("econnreset")) {
-    return "NOVA is taking a little longer due to temporary server load. Your minutes were not deducted \u2014 please try again.";
+    return isRu ? "\u041E\u0442\u0432\u0435\u0442 \u0437\u0430\u0434\u0435\u0440\u0436\u0430\u043B\u0441\u044F \u0438\u0437-\u0437\u0430 \u043D\u0430\u0433\u0440\u0443\u0437\u043A\u0438. \u041F\u043E\u0432\u0442\u043E\u0440\u0438, \u043F\u043E\u0436\u0430\u043B\u0443\u0439\u0441\u0442\u0430 \u2014 \u043C\u0438\u043D\u0443\u0442\u044B \u043D\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u044B." : "NOVA is taking a little longer due to temporary server load. Your minutes were not deducted \u2014 please try again.";
   }
   if (lower.includes("api_key") || lower.includes("api key") || lower.includes("permission_denied") || lower.includes("401") || lower.includes("403")) {
-    return "NOVA voice service is temporarily unavailable due to server configuration. Please try again later.";
+    return isRu ? "\u0413\u043E\u043B\u043E\u0441\u043E\u0432\u043E\u0439 \u0441\u0435\u0440\u0432\u0438\u0441 \u0432\u0440\u0435\u043C\u0435\u043D\u043D\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439 \u043F\u043E\u0437\u0436\u0435." : "NOVA voice service is temporarily unavailable due to server configuration. Please try again later.";
   }
   const looksTechnicalOrRawJson = raw.includes("{") || raw.includes("}") || raw.includes("[") || raw.includes("]") || raw.includes("<html") || raw.includes("<!doctype") || lower.includes("gemini api error") || lower.includes("groq api error") || lower.includes("googleapis.com") || lower.includes("api.groq.com") || lower.includes("syntaxerror") || lower.includes("typeerror") || raw.includes("\n    at ");
   if (looksTechnicalOrRawJson) {
-    return "NOVA could not complete this request right now. Your minutes were not deducted \u2014 please try again.";
+    return isRu ? "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043E\u0442\u0432\u0435\u0442 \u043F\u0440\u044F\u043C\u043E \u0441\u0435\u0439\u0447\u0430\u0441. \u041F\u043E\u0432\u0442\u043E\u0440\u0438, \u043F\u043E\u0436\u0430\u043B\u0443\u0439\u0441\u0442\u0430 \u2014 \u043C\u0438\u043D\u0443\u0442\u044B \u043D\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u044B." : "NOVA could not complete this request right now. Your minutes were not deducted \u2014 please try again.";
   }
   return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
 }
@@ -1114,12 +1001,8 @@ function getProviderTelemetrySnapshot(nowMs = Date.now()) {
 }
 
 // src/shared/billing.ts
-var DAILY_FREE_MINUTES = 15;
+var DAILY_FREE_MINUTES = 430;
 var DAILY_FREE_SECONDS = DAILY_FREE_MINUTES * 60;
-var FIRST_3_DAYS_FREE_MINUTES = 15;
-var FIRST_3_DAYS_FREE_SECONDS = FIRST_3_DAYS_FREE_MINUTES * 60;
-var AFTER_3_DAYS_FREE_MINUTES = 5;
-var AFTER_3_DAYS_FREE_SECONDS = AFTER_3_DAYS_FREE_MINUTES * 60;
 var DAILY_FREE_RESET_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var STAR_PACKAGES = [
   {
@@ -1141,32 +1024,15 @@ function getStarPackage(packageId) {
   if (!packageId) return null;
   return STAR_PACKAGES.find((pkg) => pkg.id === packageId) ?? null;
 }
-var FREE_TRIAL_MAX_DAYS = 30;
 function resolveDailyFreePlan(firstSeenTimestamp, nowMs = Date.now()) {
   const effectiveFirstSeen = typeof firstSeenTimestamp === "number" && Number.isFinite(firstSeenTimestamp) && firstSeenTimestamp > 0 ? Math.min(firstSeenTimestamp, nowMs) : nowMs;
   const elapsedMs = Math.max(0, nowMs - effectiveFirstSeen);
   const dayNumber = Math.floor(elapsedMs / DAILY_FREE_RESET_INTERVAL_MS) + 1;
-  if (dayNumber <= 3) {
-    return {
-      firstSeenTimestamp: effectiveFirstSeen,
-      dayNumber,
-      dailyFreeMinutes: FIRST_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: FIRST_3_DAYS_FREE_SECONDS
-    };
-  }
-  if (dayNumber <= FREE_TRIAL_MAX_DAYS) {
-    return {
-      firstSeenTimestamp: effectiveFirstSeen,
-      dayNumber,
-      dailyFreeMinutes: AFTER_3_DAYS_FREE_MINUTES,
-      dailyFreeSeconds: AFTER_3_DAYS_FREE_SECONDS
-    };
-  }
   return {
     firstSeenTimestamp: effectiveFirstSeen,
     dayNumber,
-    dailyFreeMinutes: 0,
-    dailyFreeSeconds: 0
+    dailyFreeMinutes: DAILY_FREE_MINUTES,
+    dailyFreeSeconds: DAILY_FREE_SECONDS
   };
 }
 function resolveNovaMode(balance) {
@@ -2214,7 +2080,7 @@ function hasExplicitLanguageSwitchIntent(text) {
 function detectExplicitLanguageSwitch(text) {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  if (!SWITCH_INTENT_REGEX.test(trimmed) && !SWITCH_COMMAND_WORDS_REGEX.test(trimmed)) {
+  if (!SWITCH_INTENT_REGEX.test(trimmed)) {
     return null;
   }
   for (const entry of TARGET_LANGUAGE_PATTERNS) {
@@ -3836,12 +3702,13 @@ function inferEmotionFromText(text, role = "assistant") {
 // src/shared/inputFilter.ts
 var MIN_USER_MESSAGE_LENGTH = 2;
 var MAX_USER_MESSAGE_LENGTH = 600;
-function sanitizeUserMessage(text) {
+function sanitizeUserMessage(text, options) {
   const cleanText = (text ?? "").trim();
   if (cleanText.length < MIN_USER_MESSAGE_LENGTH) {
     return { valid: false, cleanText };
   }
-  if (cleanText.length > MAX_USER_MESSAGE_LENGTH) {
+  const maxLen = typeof options?.maxLength === "number" && options.maxLength > 0 ? options.maxLength : MAX_USER_MESSAGE_LENGTH;
+  if (cleanText.length > maxLen) {
     return { valid: false, cleanText, tooLong: true };
   }
   return { valid: true, cleanText };
@@ -5375,7 +5242,8 @@ ${params.memories.slice(0, 8).map((m) => `- ${m.fact}`).join("\n")}` : "";
   const cleanProfileName = params.firstName?.trim() || "";
   const lastTopicLine = params.lastTopic?.trim() ? `
 LAST TOPIC: ${params.lastTopic.trim()}` : "";
-  const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
+  const effectiveContextLimit = typeof params.contextLimit === "number" && params.contextLimit > 0 ? Math.floor(params.contextLimit) : HISTORY_CONTEXT_LIMIT;
+  const contextMessages = params.recentMessages.slice(-effectiveContextLimit);
   const historyBlock = !params.omitHistoryBlock && contextMessages.length > 0 ? `
 RECENT CONVERSATION (last ${contextMessages.length}):
 ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.content}`).join("\n")}` : "";
@@ -5401,8 +5269,11 @@ NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
-  const languageRuleBlock = lockedLabel ? `STRICT LOCKED LANGUAGE (${lockedLabel} \u2014 COMMAND-ONLY SWITCH):
-- Always speak strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` \u2014 even if NATIVE LANGUAGE is "${nativeLangRaw}", NEVER switch replies into their native language unless explicitly commanded` : ""}. Ignore unrelated foreign speech without an explicit switch command.${params.isLiveVoice ? " Call `switch_language` ONLY on explicit switch command." : " Set `explicitLanguageSwitch` (BCP-47) ONLY on explicit switch command."}` : `AUTO-DETECT & LOCK: Detect the exact first spoken language (never default to RU/EN), reply natively and culturally in it, lock it immediately, ignore unrelated foreign speech, and switch ONLY on explicit user command (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).`;
+  const strictBase = (params.strictTurnLanguage || "").trim().toLowerCase().split(/[-_]/)[0];
+  const strictTurnLine = strictBase === "ru" ? '\nHARD TURN OVERRIDE (lang="ru"): The user utterance contains Cyrillic. Reply ONLY in Russian \u2014 do NOT reply in English.' : strictBase === "en" ? '\nHARD TURN OVERRIDE (lang="en"): The user utterance is Latin/English. Reply ONLY in English \u2014 do NOT reply in Russian.' : "";
+  const languageRuleBlock = lockedLabel ? `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY \u2014 ACTIVE: ${lockedLabel}):
+- By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; any other language -> that same language) unless the user explicitly asked to switch to English or another language or asked for translation/practice.
+- Current session preference is ${lockedLabel}${nativeDiffersFromPractice ? ` (user's native language is "${nativeLangRaw}")` : ""}; follow explicit commands to switch or translate immediately.${params.isLiveVoice ? " Call `switch_language` when the user explicitly requests switching language." : " Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly requests changing language."}${strictTurnLine}` : `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY \u2014 AUTO-DETECT): By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; never default blindly to EN/RU) unless they explicitly ask to switch to English or translate (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).${strictTurnLine}`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const coachNote = checkTargetSpec ? ` Gentle language coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, model the natural native phrasing, and keep the conversation flowing.` : " Language coaching: whenever the user makes a grammar, phrasing, or word choice mistake, gently show the natural native way to say it and seamlessly keep the conversation going.";
   const personalityLine = params.moodProfile ? `
@@ -8325,7 +8196,6 @@ async function startServer() {
       lastUsed: getLastUsedAiModel(),
       activeCooldowns: getActiveAiCooldowns(),
       telemetry: getProviderTelemetrySnapshot(),
-      testMode430: process.env.TEST_MODE_430 === "true",
       videosCount: NOVA_EMOTION_CATALOG.length
     });
   });

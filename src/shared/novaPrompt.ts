@@ -32,6 +32,7 @@ RULES:
 export function buildNovaSystemInstruction(params: {
   memories: Array<{ fact: string }>;
   recentMessages: Array<{ role: string; content: string }>;
+  contextLimit?: number;
   firstName?: string | null;
   nativeLanguage?: string | null;
   practiceLanguage?: string | null;
@@ -56,7 +57,11 @@ export function buildNovaSystemInstruction(params: {
     ? `\nLAST TOPIC: ${params.lastTopic.trim()}`
     : '';
 
-  const contextMessages = params.recentMessages.slice(-HISTORY_CONTEXT_LIMIT);
+  const effectiveContextLimit =
+    typeof params.contextLimit === 'number' && params.contextLimit > 0
+      ? Math.floor(params.contextLimit)
+      : HISTORY_CONTEXT_LIMIT;
+  const contextMessages = params.recentMessages.slice(-effectiveContextLimit);
 
   const historyBlock =
     !params.omitHistoryBlock && contextMessages.length > 0

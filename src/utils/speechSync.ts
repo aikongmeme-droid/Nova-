@@ -198,6 +198,67 @@ export function selectBestCompatibleVoice<T extends VoiceLike>(
   return best;
 }
 
+export function resolveStrictTtsLanguageFromText(text: string): 'ru-RU' | 'en-US' {
+  const safe = sanitizeSpeechText(text) || String(text || '');
+  return /[\u0400-\u04FF]/.test(safe) ? 'ru-RU' : 'en-US';
+}
+
+export function normalizeVoiceBaseLang(lang?: string | null): string {
+  const normalized = String(lang || '')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '-');
+  if (!normalized || normalized === 'auto') return '';
+  return normalized.split('-')[0] || '';
+}
+
+export function selectStrictVoiceForTextLang<T extends VoiceLike>(
+  voices: readonly T[],
+  textLang: 'ru-RU' | 'en-US',
+  lockedVoiceURI?: string | null
+): T | null {
+  if (!voices.length) return null;
+  const requiredBase = textLang === 'ru-RU' ? 'ru' : 'en';
+  const strictMatches = voices.filter((v) => {
+    const vLang = String(v.lang || '')
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, '-');
+    return vLang === requiredBase || vLang.startsWith(`${requiredBase}-`);
+  });
+
+  if (strictMatches.length === 0) {
+    return null;
+  }
+
+  if (lockedVoiceURI) {
+    const lockedMatch = strictMatches.find((v) => {
+      const vUri = v.voiceURI || v.name;
+      return vUri === lockedVoiceURI || v.name === lockedVoiceURI;
+    });
+    if (lockedMatch) {
+      return lockedMatch;
+    }
+  }
+
+  const targetLower = textLang.toLowerCase();
+  let best = strictMatches[0];
+  let bestScore =
+    (best.lang.toLowerCase().replace(/_/g, '-') === targetLower ? 60 : 30) +
+    scoreVoiceQuality(best);
+  for (let i = 1; i < strictMatches.length; i++) {
+    const candidate = strictMatches[i];
+    const exactBonus =
+      candidate.lang.toLowerCase().replace(/_/g, '-') === targetLower ? 60 : 30;
+    const score = exactBonus + scoreVoiceQuality(candidate);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 export function selectNativeFemaleVoice(
   bcp47: string,
   preloadedVoices?: readonly SpeechSynthesisVoice[],
@@ -208,12 +269,19 @@ export function selectNativeFemaleVoice(
   }
   const liveVoices = window.speechSynthesis.getVoices();
   const voices = liveVoices.length > 0 ? liveVoices : (preloadedVoices ?? []);
+  const targetBase = normalizeVoiceBaseLang(bcp47);
+  if (targetBase === 'ru' || targetBase === 'en') {
+    return selectStrictVoiceForTextLang(
+      voices,
+      targetBase === 'ru' ? 'ru-RU' : 'en-US',
+      lockedVoiceURI
+    );
+  }
   if (lockedVoiceURI && voices.length > 0) {
-    const targetBase = bcp47.toLowerCase().replace(/_/g, '-').split('-')[0];
     const exactLocked = voices.find((v) => {
       const vUri = (v as { voiceURI?: string }).voiceURI || v.name;
       if (vUri !== lockedVoiceURI && v.name !== lockedVoiceURI) return false;
-      const vBase = v.lang.toLowerCase().replace(/_/g, '-').split('-')[0];
+      const vBase = normalizeVoiceBaseLang(v.lang);
       return !targetBase || !vBase || vBase === targetBase;
     });
     if (exactLocked) {
@@ -1471,7 +1539,10 @@ export class SpeechSyncController {
     }
 
     let availableVoices = this.getAvailableVoices();
-    const targetLang = langOverride || this.currentLang || 'en-US';
+    // Strict TTS language lock: always derive playback language directly from the actual text.
+    // Never pass "auto", empty lang, or a mismatched language override to speechSynthesis.
+    const ttsTextLang: 'ru-RU' | 'en-US' = resolveStrictTtsLanguageFromText(cleanSpeech);
+    const targetLang = ttsTextLang;
     this.isSpeakingNow = true;
     if (this.recognitionActive) {
       this.pauseRecognition('SPEAKING');
@@ -1610,55 +1681,70 @@ export class SpeechSyncController {
       const startSpeakingWithVoices = (voicesList: SpeechSynthesisVoice[]) => {
         if (settled) return;
         try {
-          try {
-            const targetBase = targetLang.toLowerCase().replace(/_/g, '-').split('-')[0];
-            const lockedBase = (this.lockedDeviceVoiceLang || '')
-              .toLowerCase()
-              .replace(/_/g, '-')
-              .split('-')[0];
-            const perLangUri = targetBase
-              ? this.lockedDeviceVoicesByLang.get(targetBase) ?? null
-              : null;
-            const reusableUri =
-              perLangUri ||
-              (this.lockedDeviceVoiceURI && (!lockedBase || lockedBase === targetBase)
-                ? this.lockedDeviceVoiceURI
-                : null);
-            const voice = selectNativeFemaleVoice(targetLang, voicesList, reusableUri);
-            if (voice) {
-              utterance.voice = voice;
-              utterance.lang = voice.lang || targetLang;
-              chosenVoiceName = voice.name || undefined;
-              chosenVoiceLang = voice.lang || targetLang;
-              const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
-              const chosenBase = (voice.lang || targetLang)
-                .toLowerCase()
-                .replace(/_/g, '-')
-                .split('-')[0];
-              if (chosenUri) {
-                if (chosenBase) {
-                  this.lockedDeviceVoicesByLang.set(chosenBase, chosenUri);
-                }
-                if (chosenUri !== this.lockedDeviceVoiceURI) {
-                  this.lockedDeviceVoiceURI = chosenUri;
-                  this.lockedDeviceVoiceLang = voice.lang || targetLang;
-                  const existing = loadLockedVoiceProfile();
-                  saveLockedVoiceProfile({
-                    engine: existing?.engine ?? 'device',
-                    serverVoiceId: NOVA_TENDER_VOICE_NAME,
-                    deviceVoiceURI: chosenUri,
-                    deviceVoiceName: voice.name || null,
-                    lang: voice.lang || targetLang,
-                    rate: NOVA_TENDER_VOICE_RATE,
-                    pitch: NOVA_TENDER_VOICE_PITCH,
-                    lockedAt: existing?.lockedAt ?? Date.now(),
-                  });
-                }
+          const liveVoices = (() => {
+            try {
+              const v = window.speechSynthesis.getVoices();
+              return Array.isArray(v) && v.length > 0 ? v : voicesList;
+            } catch {
+              return voicesList;
+            }
+          })();
+          const targetBase = targetLang === 'ru-RU' ? 'ru' : 'en';
+          const lockedBase = normalizeVoiceBaseLang(this.lockedDeviceVoiceLang);
+          const perLangUri = this.lockedDeviceVoicesByLang.get(targetBase) ?? null;
+          const reusableUri =
+            perLangUri ||
+            (this.lockedDeviceVoiceURI && lockedBase === targetBase
+              ? this.lockedDeviceVoiceURI
+              : null);
+          const voice = selectStrictVoiceForTextLang(liveVoices, targetLang, reusableUri);
+
+          console.info('[NOVA TTS]', {
+            ttsTextLang: targetLang,
+            selectedVoiceName: voice?.name ?? null,
+            selectedVoiceLang: voice?.lang ?? null,
+            ttsEngine: 'speechSynthesis',
+          });
+
+          if (!voice && liveVoices.length > 0) {
+            const errorMessage =
+              targetLang === 'ru-RU'
+                ? 'На устройстве не установлен русский голос для озвучки'
+                : 'No English device voice installed';
+            options?.onError?.(errorMessage, 'no-matching-voice');
+            finish(false, 'error', 'no-matching-voice', errorMessage);
+            return;
+          }
+
+          if (voice) {
+            utterance.voice = voice;
+            utterance.lang = voice.lang || targetLang;
+            chosenVoiceName = voice.name || undefined;
+            chosenVoiceLang = voice.lang || targetLang;
+            const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
+            const chosenBase = normalizeVoiceBaseLang(voice.lang || targetLang);
+            if (chosenUri && chosenBase === targetBase) {
+              this.lockedDeviceVoicesByLang.set(targetBase, chosenUri);
+              if (chosenUri !== this.lockedDeviceVoiceURI) {
+                this.lockedDeviceVoiceURI = chosenUri;
+                this.lockedDeviceVoiceLang = voice.lang || targetLang;
+                const existing = loadLockedVoiceProfile();
+                saveLockedVoiceProfile({
+                  engine: existing?.engine ?? 'device',
+                  serverVoiceId: NOVA_TENDER_VOICE_NAME,
+                  deviceVoiceURI: chosenUri,
+                  deviceVoiceName: voice.name || null,
+                  lang: voice.lang || targetLang,
+                  rate: NOVA_TENDER_VOICE_RATE,
+                  pitch: NOVA_TENDER_VOICE_PITCH,
+                  lockedAt: existing?.lockedAt ?? Date.now(),
+                });
               }
             }
-          } catch {
-            // fall back to utterance.lang default voice
+          } else {
+            utterance.lang = targetLang;
           }
+
           if (hadPreviousUtterance || window.speechSynthesis.speaking || window.speechSynthesis.pending) {
             window.speechSynthesis.cancel();
           }
@@ -1666,7 +1752,7 @@ export class SpeechSyncController {
             window.speechSynthesis.resume();
           }
           const effectiveStartTimeoutMs =
-            voicesList.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
+            liveVoices.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
           startWatchdogTimer = window.setTimeout(() => {
             if (settled || didStart) return;
             try {
@@ -1684,7 +1770,9 @@ export class SpeechSyncController {
             const noVoice = liveCount === 0;
             const timeoutErrorCode = noVoice ? 'no-voice' : 'start-timeout';
             const timeoutMessage = noVoice
-              ? 'No device voice installed'
+              ? targetLang === 'ru-RU'
+                ? 'На устройстве не установлен русский голос для озвучки'
+                : 'No device voice installed'
               : 'TTS unavailable: audio engine did not start';
             options?.onStartTimeout?.(timeoutMessage);
             finish(false, 'start-timeout', timeoutErrorCode, timeoutMessage);
@@ -1730,3 +1818,253 @@ export class SpeechSyncController {
     }
   }
 }
+
+const chatLockedVoiceByLang = new Map<'ru' | 'en', string>();
+let activeChatTtsCleanup: (() => void) | null = null;
+
+export function cancelChatMessageTts(): void {
+  const cleanup = activeChatTtsCleanup;
+  activeChatTtsCleanup = null;
+  cleanup?.();
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+  }
+}
+
+/**
+ * Plays an assistant chat message using free browser speechSynthesis ONLY:
+ * - Zero paid API calls, zero microphone activation.
+ * - Strict text-based language lock (Cyrillic -> ru-RU, else en-US).
+ * - Never reads Cyrillic with a foreign/English voice.
+ * - Locks one stable voice URI per language (RU / EN).
+ */
+export function speakChatMessageWithStrictTts(
+  text: string,
+  callbacks?: {
+    onStart?: () => void;
+    onEnd?: () => void;
+    onError?: (message: string, code: string) => void;
+  }
+): Promise<SpeechSpeakResult> {
+  const cleanSpeech = sanitizeSpeechText(text) || String(text || '').trim();
+  const ttsTextLang = resolveStrictTtsLanguageFromText(cleanSpeech);
+  const targetBase: 'ru' | 'en' = ttsTextLang === 'ru-RU' ? 'ru' : 'en';
+
+  if (
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window) ||
+    typeof SpeechSynthesisUtterance === 'undefined' ||
+    !cleanSpeech
+  ) {
+    const msg =
+      ttsTextLang === 'ru-RU'
+        ? 'Озвучка недоступна на этом устройстве'
+        : 'Speech playback is unavailable on this device';
+    callbacks?.onError?.(msg, 'unsupported');
+    return Promise.resolve({
+      completed: false,
+      didStart: false,
+      reason: 'unsupported',
+      errorCode: 'unsupported',
+      errorMessage: msg,
+      resolvedLang: ttsTextLang,
+    });
+  }
+
+  cancelChatMessageTts();
+
+  return new Promise<SpeechSpeakResult>((resolve) => {
+    let settled = false;
+    let didStart = false;
+    let startTimer = 0;
+
+    const finish = (result: SpeechSpeakResult) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(startTimer);
+      if (activeChatTtsCleanup === cancelFn) {
+        activeChatTtsCleanup = null;
+      }
+      resolve(result);
+    };
+
+    const cancelFn = () => {
+      finish({
+        completed: false,
+        didStart,
+        reason: 'cancelled',
+        resolvedLang: ttsTextLang,
+      });
+    };
+    activeChatTtsCleanup = cancelFn;
+
+    const startWithVoices = (initialVoices: SpeechSynthesisVoice[]) => {
+      if (settled) return;
+      let voices: SpeechSynthesisVoice[] = initialVoices;
+      try {
+        const live = window.speechSynthesis.getVoices();
+        if (Array.isArray(live) && live.length > 0) {
+          voices = live;
+        }
+      } catch {
+        // use initialVoices
+      }
+
+      const savedProfile = loadLockedVoiceProfile();
+      const savedBase = savedProfile ? normalizeVoiceBaseLang(savedProfile.lang) : '';
+      const lockedUri =
+        chatLockedVoiceByLang.get(targetBase) ||
+        (savedProfile?.deviceVoiceURI && savedBase === targetBase
+          ? savedProfile.deviceVoiceURI
+          : null);
+
+      const voice = selectStrictVoiceForTextLang(voices, ttsTextLang, lockedUri);
+      console.info('[NOVA TTS]', {
+        ttsTextLang,
+        selectedVoiceName: voice?.name ?? null,
+        selectedVoiceLang: voice?.lang ?? null,
+        ttsEngine: 'speechSynthesis-chat',
+      });
+
+      if (!voice && voices.length > 0) {
+        const msg =
+          ttsTextLang === 'ru-RU'
+            ? 'На устройстве не установлен русский голос для озвучки'
+            : 'No English voice is installed on this device';
+        callbacks?.onError?.(msg, 'no-matching-voice');
+        finish({
+          completed: false,
+          didStart: false,
+          reason: 'error',
+          errorCode: 'no-matching-voice',
+          errorMessage: msg,
+          resolvedLang: ttsTextLang,
+        });
+        return;
+      }
+
+      if (voice) {
+        const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
+        if (chosenUri) {
+          chatLockedVoiceByLang.set(targetBase, chosenUri);
+        }
+      }
+
+      const utterance = new SpeechSynthesisUtterance(cleanSpeech);
+      utterance.lang = voice?.lang || ttsTextLang;
+      if (voice) {
+        utterance.voice = voice;
+      }
+      utterance.rate = NOVA_TENDER_VOICE_RATE;
+      utterance.pitch = NOVA_TENDER_VOICE_PITCH;
+      utterance.volume = 1;
+
+      utterance.onstart = () => {
+        if (settled) return;
+        didStart = true;
+        window.clearTimeout(startTimer);
+        callbacks?.onStart?.();
+      };
+      utterance.onend = () => {
+        if (settled) return;
+        callbacks?.onEnd?.();
+        finish({
+          completed: true,
+          didStart: true,
+          reason: 'ended',
+          resolvedLang: ttsTextLang,
+          ...(voice?.name ? { voiceName: voice.name } : {}),
+          ...(voice?.lang ? { voiceLang: voice.lang } : {}),
+        });
+      };
+      utterance.onerror = (ev) => {
+        if (settled) return;
+        const code =
+          ev && typeof ev === 'object' && 'error' in ev && typeof (ev as { error?: unknown }).error === 'string'
+            ? (ev as { error: string }).error
+            : 'synthesis-failed';
+        if (code === 'canceled' || code === 'interrupted') {
+          finish({
+            completed: false,
+            didStart,
+            reason: 'cancelled',
+            errorCode: code,
+            resolvedLang: ttsTextLang,
+          });
+          return;
+        }
+        const msg =
+          ttsTextLang === 'ru-RU'
+            ? 'Не удалось озвучить сообщение'
+            : 'Could not play voice on this device';
+        callbacks?.onError?.(msg, code);
+        finish({
+          completed: false,
+          didStart,
+          reason: 'error',
+          errorCode: code,
+          errorMessage: msg,
+          resolvedLang: ttsTextLang,
+        });
+      };
+
+      try {
+        if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
+          window.speechSynthesis.resume();
+        }
+        startTimer = window.setTimeout(() => {
+          if (settled || didStart) return;
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // ignore
+          }
+          const msg =
+            ttsTextLang === 'ru-RU'
+              ? 'На устройстве не установлен русский голос для озвучки'
+              : 'No device voice available to play audio';
+          callbacks?.onError?.(msg, 'start-timeout');
+          finish({
+            completed: false,
+            didStart: false,
+            reason: 'start-timeout',
+            errorCode: 'start-timeout',
+            errorMessage: msg,
+            resolvedLang: ttsTextLang,
+          });
+        }, 1200);
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        const msg =
+          ttsTextLang === 'ru-RU'
+            ? 'Не удалось запустить озвучку'
+            : 'Could not start speech playback';
+        callbacks?.onError?.(msg, 'throw');
+        finish({
+          completed: false,
+          didStart: false,
+          reason: 'error',
+          errorCode: 'throw',
+          errorMessage: msg,
+          resolvedLang: ttsTextLang,
+        });
+      }
+    };
+
+    try {
+      const initial = window.speechSynthesis.getVoices();
+      if (Array.isArray(initial) && initial.length > 0) {
+        startWithVoices(initial);
+      } else {
+        void waitForVoicesReady(DEFAULT_VOICES_WAIT_TIMEOUT_MS).then(startWithVoices);
+      }
+    } catch {
+      startWithVoices([]);
+    }
+  });
+}
+

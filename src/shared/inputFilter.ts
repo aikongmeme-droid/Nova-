@@ -1,5 +1,6 @@
 export const MIN_USER_MESSAGE_LENGTH = 2;
 export const MAX_USER_MESSAGE_LENGTH = 600;
+export const MAX_CHAT_MESSAGE_LENGTH = 800;
 export const MAX_VOICE_MESSAGE_LENGTH = 2400;
 
 export interface SanitizedUserMessage {

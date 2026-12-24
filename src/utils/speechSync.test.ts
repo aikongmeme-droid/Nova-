@@ -6,7 +6,10 @@ import {
   SPEECH_CONFLICT_BACKOFF_MS,
   SpeechSyncController,
   classifySpeechRecognitionError,
+  resolveStrictTtsLanguageFromText,
   sanitizeSpeechText,
+  selectStrictVoiceForTextLang,
+  speakChatMessageWithStrictTts,
   unlockMobileSpeechSynthesis,
 } from './speechSync';
 
@@ -209,7 +212,7 @@ test('SpeechSyncController onstart watchdog cancels stuck mobile TTS and resolve
   }
 });
 
-test('SpeechSyncController captures utterance.onerror with error code and falls back to first available voice', async () => {
+test('SpeechSyncController NEVER reads Cyrillic text with an English or foreign voice when no Russian voice is installed', async () => {
   const env = setupMockSpeechEnvironment({
     autoStartDelayMs: null,
     voices: [
@@ -220,18 +223,66 @@ test('SpeechSyncController captures utterance.onerror with error code and falls 
         default: true,
         voiceURI: 'en-us',
       },
+      {
+        name: 'Ukrainian Female',
+        lang: 'uk-UA',
+        localService: true,
+        default: false,
+        voiceURI: 'uk-ua',
+      },
     ],
   });
   try {
-    const controller = new SpeechSyncController('ru-RU');
+    const controller = new SpeechSyncController('en-US');
     let capturedErr = '';
-    const speakPromise = controller.speakWithSynthesis('Привет, как дела?', 'ru-RU', {
+    const res = await controller.speakWithSynthesis('Привет, как дела?', 'en-US', {
       startTimeoutMs: 500,
       onError: (msg) => {
         capturedErr = msg;
       },
     });
-    assert.equal(env.spoken[0].voice?.lang, 'en-US');
+    assert.equal(env.spoken.length, 0);
+    assert.equal(res.completed, false);
+    assert.equal(res.reason, 'error');
+    assert.equal(res.errorCode, 'no-matching-voice');
+    assert.equal(res.resolvedLang, 'ru-RU');
+    assert.ok(capturedErr.length > 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test('SpeechSyncController captures utterance.onerror with error code when matching voice fails', async () => {
+  const env = setupMockSpeechEnvironment({
+    autoStartDelayMs: null,
+    voices: [
+      {
+        name: 'Milena',
+        lang: 'ru-RU',
+        localService: true,
+        default: false,
+        voiceURI: 'ru-ru-milena',
+      },
+      {
+        name: 'Google US English',
+        lang: 'en-US',
+        localService: false,
+        default: true,
+        voiceURI: 'en-us',
+      },
+    ],
+  });
+  try {
+    const controller = new SpeechSyncController('en-US');
+    let capturedErr = '';
+    const speakPromise = controller.speakWithSynthesis('Привет, как дела?', 'auto', {
+      startTimeoutMs: 500,
+      onError: (msg) => {
+        capturedErr = msg;
+      },
+    });
+    assert.equal(env.spoken.length, 1);
+    assert.equal(env.spoken[0].voice?.lang, 'ru-RU');
     (env.spoken[0].onerror as ((ev: { error?: string }) => void) | null)?.({
       error: 'not-allowed',
     });
@@ -241,6 +292,44 @@ test('SpeechSyncController captures utterance.onerror with error code and falls 
     assert.equal(res.errorCode, 'not-allowed');
     assert.equal(res.errorMessage, 'TTS unavailable: not-allowed');
     assert.equal(capturedErr, 'TTS unavailable: not-allowed');
+  } finally {
+    env.restore();
+  }
+});
+
+test('resolveStrictTtsLanguageFromText and selectStrictVoiceForTextLang strictly lock RU and EN voices', async () => {
+  assert.equal(resolveStrictTtsLanguageFromText('Привет, друг!'), 'ru-RU');
+  assert.equal(resolveStrictTtsLanguageFromText('Hello my friend!'), 'en-US');
+  assert.equal(resolveStrictTtsLanguageFromText('Let us say Привет!'), 'ru-RU');
+
+  const voices: SpeechSynthesisVoice[] = [
+    { name: 'English US', lang: 'en-US', localService: true, default: true, voiceURI: 'en-1' },
+    { name: 'Ukrainian', lang: 'uk-UA', localService: true, default: false, voiceURI: 'uk-1' },
+    { name: 'Irina', lang: 'ru-RU', localService: true, default: false, voiceURI: 'ru-1' },
+    { name: 'Milena', lang: 'ru-RU', localService: true, default: false, voiceURI: 'ru-2' },
+  ];
+
+  // Never picks en-1 or uk-1 for ru-RU even if passed as locked URI
+  const ruPick = selectStrictVoiceForTextLang(voices, 'ru-RU', 'en-1');
+  assert.ok(ruPick?.lang.startsWith('ru'));
+  assert.equal(
+    selectStrictVoiceForTextLang(voices.filter((v) => !v.lang.startsWith('ru')), 'ru-RU'),
+    null
+  );
+  // Honors locked ru voice when language matches
+  assert.equal(selectStrictVoiceForTextLang(voices, 'ru-RU', 'ru-1')?.voiceURI, 'ru-1');
+  // Honors strict en match and never uses ru voice for English
+  assert.equal(selectStrictVoiceForTextLang(voices, 'en-US', 'ru-1')?.voiceURI, 'en-1');
+
+  const env = setupMockSpeechEnvironment({
+    autoStartDelayMs: null,
+    voices: [{ name: 'English US', lang: 'en-US', localService: true, default: true, voiceURI: 'en-1' }],
+  });
+  try {
+    const chatRes = await speakChatMessageWithStrictTts('Привет из чата!');
+    assert.equal(env.spoken.length, 0);
+    assert.equal(chatRes.errorCode, 'no-matching-voice');
+    assert.equal(chatRes.resolvedLang, 'ru-RU');
   } finally {
     env.restore();
   }

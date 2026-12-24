@@ -18,7 +18,11 @@ import {
   selectPostSpeechListeningEmotion,
 } from './shared/emotions';
 import { MAX_VOICE_MESSAGE_LENGTH, sanitizeUserMessage } from './shared/inputFilter';
-import { HISTORY_CONTEXT_LIMIT, restoreFailedTurnSeconds } from './shared/aiFailover';
+import {
+  CHAT_HISTORY_CONTEXT_LIMIT,
+  HISTORY_CONTEXT_LIMIT,
+  restoreFailedTurnSeconds,
+} from './shared/aiFailover';
 import {
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
@@ -38,6 +42,7 @@ import {
   type EmotionTimelineCue,
   type VoiceProsodyProfile,
 } from './shared/voiceProsody';
+import { ChatDrawer } from './components/ChatDrawer';
 import { DeviceHistoryDrawer } from './components/DeviceHistoryDrawer';
 import { MicController, NovaVoiceStatus } from './components/MicController';
 import { NovaVideoStage } from './components/NovaVideoStage';
@@ -58,12 +63,14 @@ import {
   NOVA_TENDER_VOICE_PITCH,
   NOVA_TENDER_VOICE_RATE,
   SpeechSyncController,
+  cancelChatMessageTts,
   getSharedAudioContext,
   getSharedFallbackAudioElement,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
   loadLockedVoiceProfile,
   queryMicPermissionState,
+  resolveStrictTtsLanguageFromText,
   saveLockedVoiceProfile,
 } from './utils/speechSync';
 import {
@@ -89,6 +96,12 @@ import {
   mergeChatHistoryLocally,
   saveLocalUserState,
 } from './utils/userStateStorage';
+import {
+  NOVA_CHAT_INDEXEDDB_MAX_MESSAGES,
+  clearChatMessagesInDb,
+  migrateLegacyLocalStorageHistory,
+  saveChatMessagesToDb,
+} from './utils/chatIndexedDb';
 import { SILENCE_AUTO_STOP_MS, SilenceAutoStopTracker } from './utils/silenceTimeout';
 import {
   buildKeepaliveUserStateBody,
@@ -201,6 +214,11 @@ export default function App() {
   const [subtitleTtsError, setSubtitleTtsError] = useState<string | null>(null);
 
   const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
+  const [chatDrawerOpen, setChatDrawerOpen] = useState<boolean>(false);
+  const [chatSending, setChatSending] = useState<boolean>(false);
+  const [chatCooldownSec, setChatCooldownSec] = useState<number>(0);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const chatCooldownTimerRef = useRef<number | null>(null);
   const [autoCheckoutPackageId, setAutoCheckoutPackageId] = useState<StarPackageId | null>(null);
   const [nativeLanguage, setNativeLanguage] = useState<string | null>(null);
   const nativeLanguageRef = useRef<string | null>(null);
@@ -706,10 +724,25 @@ export default function App() {
       const resolvedUid = identityRef.current.userId;
       const localSnap = loadLocalUserState(resolvedUid) ?? cachedLocal;
 
-      // Device-only history rule: load transcripts strictly from this device's localStorage.
-      const localHistory = localSnap?.history ?? [];
-      historyRef.current = localHistory;
-      setHistory(localHistory);
+      // Permanent device-only storage: losslessly merge legacy localStorage history into IndexedDB.
+      const legacyLocalHistory = localSnap?.history ?? [];
+      const initialMerged = mergeChatHistoryLocally(
+        historyRef.current,
+        legacyLocalHistory,
+        NOVA_CHAT_INDEXEDDB_MAX_MESSAGES
+      );
+      historyRef.current = initialMerged;
+      setHistory(initialMerged);
+      void migrateLegacyLocalStorageHistory(legacyLocalHistory).then((allFromDb) => {
+        if (allFromDb.length === 0 && historyRef.current.length === 0) return;
+        const combined = mergeChatHistoryLocally(
+          allFromDb,
+          historyRef.current,
+          NOVA_CHAT_INDEXEDDB_MAX_MESSAGES
+        );
+        historyRef.current = combined;
+        setHistory(combined);
+      });
 
       const serverMemories = Array.isArray(data.memories) ? (data.memories as MemoryFact[]) : [];
       const nextMemories = serverMemories.length > 0 ? serverMemories : (localSnap?.memories ?? []);
@@ -781,7 +814,7 @@ export default function App() {
           nativeLanguageRef.current = serverNativeLang;
           setNativeLanguage(serverNativeLang);
         }
-        const hasPriorHistory = localHistory.length > 0;
+        const hasPriorHistory = initialMerged.length > 0;
         const rawServerLocked =
           serverLockedLang === 'en-US' && !hasPriorHistory && !localSnap?.settings?.lockedLanguage
             ? null
@@ -795,7 +828,7 @@ export default function App() {
             lockedLanguage: effectiveLocked,
             nativeLanguage: nativeLanguageRef.current,
             browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-            historyCount: localHistory.length,
+            historyCount: initialMerged.length,
           })
         );
         const rawArchetype =
@@ -824,7 +857,7 @@ export default function App() {
         setMemoryEnabled(Boolean(localSnap.settings.memoryEnabled));
         setSubtitlesEnabled(Boolean(localSnap.settings.subtitlesEnabled));
         const localLocked =
-          localHistory.length > 0 ? (localSnap.settings.lockedLanguage ?? null) : localSnap.settings.lockedLanguage ?? null;
+          initialMerged.length > 0 ? (localSnap.settings.lockedLanguage ?? null) : localSnap.settings.lockedLanguage ?? null;
         lockedLanguageRef.current = localLocked;
         setLockedLanguage(localLocked);
         speechSyncRef.current.setLanguage(
@@ -832,7 +865,7 @@ export default function App() {
             lockedLanguage: localLocked,
             nativeLanguage: nativeLanguageRef.current,
             browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-            historyCount: localHistory.length,
+            historyCount: initialMerged.length,
           })
         );
       }
@@ -1349,7 +1382,7 @@ export default function App() {
             telegram_user_id: telegramUserId,
             tgInitData,
             text,
-            language,
+            language: resolveStrictTtsLanguageFromText(text),
             emotion: emotion || undefined,
             voiceName: NOVA_TENDER_VOICE_NAME,
           }),
@@ -1682,9 +1715,14 @@ export default function App() {
           });
         }
         if (turnAdditions.length > 0) {
-          const merged = mergeChatHistoryLocally(historyRef.current, turnAdditions);
+          const merged = mergeChatHistoryLocally(
+            historyRef.current,
+            turnAdditions,
+            NOVA_CHAT_INDEXEDDB_MAX_MESSAGES
+          );
           historyRef.current = merged;
           setHistory(merged);
+          void saveChatMessagesToDb(turnAdditions);
         }
       }
       if (Array.isArray(data.memories) && data.memories.length > 0) {
@@ -2735,10 +2773,180 @@ export default function App() {
   const mode: NovaMode = resolveNovaMode(balance);
   const timeExhausted = balanceLoaded && mode === 'TEXT_ONLY';
 
+  const startChatCooldown = useCallback((seconds = 2) => {
+    if (chatCooldownTimerRef.current !== null) {
+      window.clearInterval(chatCooldownTimerRef.current);
+      chatCooldownTimerRef.current = null;
+    }
+    let remaining = Math.max(0, Math.floor(seconds));
+    setChatCooldownSec(remaining);
+    if (remaining <= 0) return;
+    chatCooldownTimerRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        if (chatCooldownTimerRef.current !== null) {
+          window.clearInterval(chatCooldownTimerRef.current);
+          chatCooldownTimerRef.current = null;
+        }
+        setChatCooldownSec(0);
+      } else {
+        setChatCooldownSec(remaining);
+      }
+    }, 1000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (chatCooldownTimerRef.current !== null) {
+        window.clearInterval(chatCooldownTimerRef.current);
+        chatCooldownTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleSendChatMessage = useCallback(
+    async (rawText: string): Promise<boolean> => {
+      const clean = rawText.trim();
+      if (!clean || chatSending || chatCooldownSec > 0) return false;
+      setChatSending(true);
+      setChatError(null);
+      const turnTs = Date.now();
+      const userMsgLang = resolveStrictTtsLanguageFromText(clean);
+      const userEntry: HistoryMessage = {
+        id: turnTs,
+        role: 'user',
+        content: clean,
+        language: userMsgLang,
+        emotion: inferEmotionFromText(clean, 'user').id,
+        createdAt: turnTs,
+      };
+      const optimisticHistory = mergeChatHistoryLocally(
+        historyRef.current,
+        [userEntry],
+        NOVA_CHAT_INDEXEDDB_MAX_MESSAGES
+      );
+      historyRef.current = optimisticHistory;
+      setHistory(optimisticHistory);
+      void saveChatMessagesToDb([userEntry]);
+
+      try {
+        const { userId, telegramUserId, tgInitData, sessionToken, tzOffsetMinutes } =
+          identityRef.current;
+        const contextHistory = historyRef.current.slice(-CHAT_HISTORY_CONTEXT_LIMIT);
+        const t0 = Date.now();
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+          },
+          body: JSON.stringify({
+            userId,
+            telegram_user_id: telegramUserId,
+            tgInitData,
+            tzOffsetMinutes,
+            textInput: clean,
+            lockedLanguage: userMsgLang,
+            nativeLanguage: nativeLanguageRef.current,
+            personalityArchetype: personalityArchetypeRef.current,
+            personalityTraits: personalityTraitsRef.current,
+            clientHistory: contextHistory.slice(0, -1),
+            generateVoice: false,
+            isVoiceSession: false,
+            isChatDrawer: true,
+            lastTopic: lastTopicRef.current,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          reply?: string;
+          replyLanguage?: string;
+          emotionId?: string;
+          error?: string;
+          diagnostics?: {
+            providerUsed?: string;
+            llmLatencyMs?: number;
+            turnLogLine?: string;
+          };
+          balance?: BalanceState;
+          memories?: MemoryFact[];
+        } | null;
+
+        if (!res.ok || data?.ok === false || !data?.reply) {
+          const errText =
+            data?.error ||
+            (userMsgLang === 'ru-RU'
+              ? 'Не удалось получить ответ. Попробуйте ещё раз.'
+              : 'Could not reach NOVA right now. Please try again.');
+          setChatError(errText);
+          startChatCooldown(2);
+          return false;
+        }
+
+        const assistantTs = Math.max(turnTs + 1, Date.now());
+        const replyLang = resolveStrictTtsLanguageFromText(data.reply);
+        const assistantEntry: HistoryMessage = {
+          id: assistantTs,
+          role: 'assistant',
+          content: data.reply,
+          language: data.replyLanguage || replyLang,
+          emotion: data.emotionId || inferEmotionFromText(data.reply, 'assistant').id,
+          createdAt: assistantTs,
+        };
+        const merged = mergeChatHistoryLocally(
+          historyRef.current,
+          [assistantEntry],
+          NOVA_CHAT_INDEXEDDB_MAX_MESSAGES
+        );
+        historyRef.current = merged;
+        setHistory(merged);
+        void saveChatMessagesToDb([assistantEntry]);
+        if (data.balance) {
+          balanceRef.current = data.balance;
+          setBalance(data.balance);
+        }
+        if (Array.isArray(data.memories) && data.memories.length > 0) {
+          memoriesRef.current = data.memories;
+          setMemories(data.memories);
+        }
+        lockedLanguageRef.current = replyLang;
+        setLockedLanguage(replyLang);
+        persistLocalSnapshot();
+
+        const providerUsed = data.diagnostics?.providerUsed || 'gemini';
+        const latencyMs =
+          typeof data.diagnostics?.llmLatencyMs === 'number'
+            ? data.diagnostics.llmLatencyMs
+            : Date.now() - t0;
+        const detectedLang = toShortVoiceLang(replyLang);
+        console.info('[NOVA Chat Turn]', { providerUsed, latencyMs, detectedLang });
+        if (data.diagnostics?.turnLogLine) {
+          setTurnLogs((prev) => [...prev.slice(-11), data.diagnostics!.turnLogLine!]);
+        }
+
+        startChatCooldown(2);
+        return true;
+      } catch {
+        setChatError(
+          userMsgLang === 'ru-RU'
+            ? 'Проблема со связью. Попробуйте ещё раз.'
+            : 'Connection issue. Please try again.'
+        );
+        startChatCooldown(2);
+        return false;
+      } finally {
+        setChatSending(false);
+      }
+    },
+    [chatCooldownSec, chatSending, persistLocalSnapshot, startChatCooldown]
+  );
+
   const handleClearDeviceHistory = useCallback(() => {
+    cancelChatMessageTts();
     historyRef.current = [];
     setHistory([]);
     lastTopicRef.current = null;
+    void clearChatMessagesInDb();
     persistLocalSnapshot();
   }, [persistLocalSnapshot]);
 
@@ -2812,6 +3020,10 @@ export default function App() {
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
         onDailyResetReached={() => void refreshHistoryFromServer()}
+        onOpenChat={() => {
+          setChatError(null);
+          setChatDrawerOpen(true);
+        }}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
@@ -2915,6 +3127,23 @@ export default function App() {
           setStarsModalOpen(true);
         }}
         turnLogs={turnLogs}
+      />
+
+      {/* Premium minimalist text Chat drawer sharing history & strict free TTS */}
+      <ChatDrawer
+        open={chatDrawerOpen}
+        messages={history}
+        isSending={chatSending}
+        cooldownRemainingSec={chatCooldownSec}
+        errorMessage={chatError}
+        preferredLang={lockedLanguage ?? nativeLanguage}
+        onClose={() => {
+          cancelChatMessageTts();
+          setChatDrawerOpen(false);
+        }}
+        onSendMessage={handleSendChatMessage}
+        onClearHistory={handleClearDeviceHistory}
+        onDismissError={() => setChatError(null)}
       />
 
       {/* Global tactile ripple animation on tap */}
