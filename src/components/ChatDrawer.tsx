@@ -30,6 +30,8 @@ interface ChatDrawerProps {
   onSendMessage: (text: string) => Promise<boolean>;
   onClearHistory: () => void;
   onDismissError?: () => void;
+  onBeforeStartDictation?: () => void;
+  onAfterStopDictation?: () => void;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -110,6 +112,8 @@ export function ChatDrawer({
   onSendMessage,
   onClearHistory,
   onDismissError,
+  onBeforeStartDictation,
+  onAfterStopDictation,
 }: ChatDrawerProps) {
   const [draft, setDraft] = useState('');
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -130,25 +134,32 @@ export function ChatDrawer({
   const isSendDisabled =
     isSending || cooldownRemainingSec > 0 || draft.trim().length < 2 || charsRemaining < 0;
 
-  const stopDictation = useCallback(() => {
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
-    if (rec) {
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.stop();
-      } catch {
+  const stopDictation = useCallback(
+    (notifyRelease = true) => {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      const wasActive = Boolean(rec) || isDictating;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
         try {
-          rec.abort();
+          rec.stop();
         } catch {
-          // ignore cleanup errors
+          try {
+            rec.abort();
+          } catch {
+            // ignore cleanup errors
+          }
         }
       }
-    }
-    setIsDictating(false);
-  }, []);
+      setIsDictating(false);
+      if (notifyRelease && wasActive) {
+        onAfterStopDictation?.();
+      }
+    },
+    [isDictating, onAfterStopDictation]
+  );
 
   const stopPlayback = useCallback(() => {
     cancelChatMessageTts();
@@ -224,7 +235,7 @@ export function ChatDrawer({
     setTtsNotice(null);
 
     if (isDictating) {
-      stopDictation();
+      stopDictation(true);
       return;
     }
 
@@ -234,7 +245,9 @@ export function ChatDrawer({
       return;
     }
 
+    // Force-stop call microphone & cancel ALL speechSynthesis before starting chat dictation
     stopPlayback();
+    onBeforeStartDictation?.();
 
     const chosenLang = resolveDictationLang(draft, preferredLang);
     setDictationLang(chosenLang);
@@ -268,34 +281,51 @@ export function ChatDrawer({
       };
 
       rec.onerror = (ev) => {
-        const code = String(ev?.error || '');
+        const code = String(ev?.error || '').trim().toLowerCase();
         if (code === 'not-allowed' || code === 'service-not-allowed') {
-          setDictationError('Microphone access denied. Allow mic permission to dictate.');
-        } else if (code === 'no-speech') {
-          setDictationError('No speech detected. Tap the mic and try again.');
+          setDictationError(`Microphone access blocked (${code}). Allow mic permission to dictate.`);
         } else if (code === 'audio-capture') {
-          setDictationError('No microphone detected on this device.');
-        } else if (code && code !== 'aborted') {
+          setDictationError('No microphone available or mic is busy (audio-capture).');
+        } else if (code === 'no-speech') {
+          setDictationError('No speech detected (no-speech). Tap the mic and try again.');
+        } else if (code === 'aborted') {
+          setDictationError('Dictation was interrupted (aborted). Tap the mic to retry.');
+        } else if (code) {
           setDictationError(`Dictation error (${code}). Please try again.`);
         }
         recognitionRef.current = null;
         setIsDictating(false);
+        onAfterStopDictation?.();
       };
 
       rec.onend = () => {
         recognitionRef.current = null;
         setIsDictating(false);
+        onAfterStopDictation?.();
       };
 
       recognitionRef.current = rec;
       setIsDictating(true);
       rec.start();
-    } catch {
+    } catch (err) {
+      const errName =
+        err && typeof err === 'object' && 'name' in err
+          ? String((err as { name?: unknown }).name || 'error')
+          : 'error';
       recognitionRef.current = null;
       setIsDictating(false);
-      setDictationError('Could not start voice dictation. Please type your message.');
+      onAfterStopDictation?.();
+      setDictationError(`Could not start dictation (${errName}). Please type your message.`);
     }
-  }, [draft, isDictating, preferredLang, stopDictation, stopPlayback]);
+  }, [
+    draft,
+    isDictating,
+    onAfterStopDictation,
+    onBeforeStartDictation,
+    preferredLang,
+    stopDictation,
+    stopPlayback,
+  ]);
 
   const handleSubmit = useCallback(async () => {
     const clean = draft.trim();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { MessageCircle, X } from 'lucide-react';
 import {
   type NovaMode,
   STAR_PACKAGES,
@@ -3020,10 +3020,6 @@ export default function App() {
         isMicActive={isMicActive}
         isLoadingBalance={!balanceLoaded}
         onDailyResetReached={() => void refreshHistoryFromServer()}
-        onOpenChat={() => {
-          setChatError(null);
-          setChatDrawerOpen(true);
-        }}
         onOpenHistory={() => setHistoryDrawerOpen(true)}
         onOpenBuyModal={() => {
           setAutoCheckoutPackageId(null);
@@ -3127,7 +3123,29 @@ export default function App() {
           setStarsModalOpen(true);
         }}
         turnLogs={turnLogs}
+        micDiagnostics={speechSyncRef.current.getDiagnostics()}
       />
+
+      {/* Fixed Bottom-Right Chat button (safe-area aware, clears bottom call dock & Stars unlock bar) */}
+      {!chatDrawerOpen && !starsModalOpen && !historyDrawerOpen && (
+        <button
+          type="button"
+          onClick={() => {
+            setChatError(null);
+            setChatDrawerOpen(true);
+          }}
+          aria-label="Chat"
+          data-testid="bottom-right-chat-button"
+          className={`fixed z-30 right-[max(1rem,env(safe-area-inset-right))] min-h-[46px] px-4 py-2.5 rounded-full bg-[#09121e]/82 hover:bg-cyan-400/22 active:scale-[0.96] backdrop-blur-xl border border-cyan-300/45 text-[#f0fbff] text-sm font-semibold tracking-wide flex items-center gap-2 whitespace-nowrap transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 shadow-[0_10px_28px_rgba(0,0,0,0.6),0_0_20px_rgba(56,189,248,0.16)] ${
+            timeExhausted
+              ? 'bottom-[calc(max(1rem,env(safe-area-inset-bottom))+9.5rem)]'
+              : 'bottom-[max(1.75rem,calc(env(safe-area-inset-bottom)+0.75rem))]'
+          }`}
+        >
+          <MessageCircle className="w-4.5 h-4.5 text-cyan-300 shrink-0" aria-hidden="true" />
+          <span>Chat</span>
+        </button>
+      )}
 
       {/* Premium minimalist text Chat drawer sharing history & strict free TTS */}
       <ChatDrawer
@@ -3139,11 +3157,19 @@ export default function App() {
         preferredLang={lockedLanguage ?? nativeLanguage}
         onClose={() => {
           cancelChatMessageTts();
+          speechSyncRef.current.endDictation();
           setChatDrawerOpen(false);
         }}
         onSendMessage={handleSendChatMessage}
         onClearHistory={handleClearDeviceHistory}
         onDismissError={() => setChatError(null)}
+        onBeforeStartDictation={() => {
+          stopFallbackAudio();
+          speechSyncRef.current.beginDictation();
+        }}
+        onAfterStopDictation={() => {
+          speechSyncRef.current.endDictation();
+        }}
       />
 
       {/* Global tactile ripple animation on tap */}

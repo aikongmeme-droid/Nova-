@@ -329,6 +329,7 @@ test('resolveStrictTtsLanguageFromText and selectStrictVoiceForTextLang strictly
     const chatRes = await speakChatMessageWithStrictTts('Привет из чата!');
     assert.equal(env.spoken.length, 0);
     assert.equal(chatRes.errorCode, 'no-matching-voice');
+    assert.equal(chatRes.errorMessage, 'No RU voice on device');
     assert.equal(chatRes.resolvedLang, 'ru-RU');
   } finally {
     env.restore();
@@ -456,11 +457,12 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
     assert.equal(spawnCount, 1);
     assert.equal(startCount, 1);
 
-    // Silence auto-stop onend in LISTENING -> restarts same instance without constructing a new one
+    // Silence auto-stop onend in LISTENING -> restarts same instance after 300ms safe pause
     (recRef as RecHandle | null)?.onend?.();
-    await new Promise((r) => setTimeout(r, 220));
+    await new Promise((r) => setTimeout(r, 420));
     assert.equal(spawnCount, 1);
     assert.equal(startCount, 2);
+    assert.equal(controller.getDiagnostics().restartCount >= 1, true);
 
     // Pause into THINKING -> SPEAKING -> back to LISTENING (simulating voice loop turn)
     controller.pauseRecognition('THINKING');
@@ -473,6 +475,7 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
     throwInvalidStateOnNextStart = true;
     controller.resumeRecognition();
     assert.equal(spawnCount, 1);
+    assert.equal(controller.getDiagnostics().lastError, 'InvalidStateError');
     assert.equal(controller.getSessionState().isListening, true);
 
     // Delayed result only ignored when NOT LISTENING; active LISTENING emits cleanly
@@ -481,6 +484,15 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
       results: [Object.assign([{ transcript: 'Turn two speech' }], { isFinal: true })],
     });
     assert.deepEqual(transcripts, ['Turn two speech']);
+
+    // Dictation lock force-stops call recognition and prevents fighting streams, then resumes safely
+    controller.beginDictation();
+    assert.equal(controller.getDiagnostics().isDictating, true);
+    assert.equal(controller.getDiagnostics().isCallActive, true);
+    assert.equal(controller.getSessionState().isListening, false);
+    controller.endDictation();
+    assert.equal(controller.getDiagnostics().isDictating, false);
+    controller.stopRecognition();
 
     controller.stopRecognition();
     assert.equal(controller.getSessionState().hasRecognitionInstance, false);

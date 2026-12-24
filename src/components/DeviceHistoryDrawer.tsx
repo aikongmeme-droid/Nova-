@@ -24,6 +24,15 @@ interface DeviceHistoryDrawerProps {
   purchaseHistory: PurchaseLedgerItem[];
   onOpenBuyModal: () => void;
   turnLogs?: string[];
+  micDiagnostics?: {
+    isCallActive: boolean;
+    isTtsPlaying: boolean;
+    isDictating: boolean;
+    isStarting: boolean;
+    lastActivityAt: number;
+    lastError: string;
+    restartCount: number;
+  };
 }
 
 type DrawerTab = 'device' | 'ledger';
@@ -67,6 +76,7 @@ export function DeviceHistoryDrawer({
   purchaseHistory,
   onOpenBuyModal,
   turnLogs = [],
+  micDiagnostics,
 }: DeviceHistoryDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>('device');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -431,6 +441,38 @@ export function DeviceHistoryDrawer({
                         </tbody>
                       </table>
                     </div>
+
+                    {micDiagnostics && (
+                      <div
+                        data-testid="mic-diagnostics-panel"
+                        className="rounded-lg bg-black/35 border border-white/10 px-2.5 py-2 space-y-1 text-[11px] tabular-nums"
+                      >
+                        <div className="text-[10px] uppercase tracking-wider text-white/45">
+                          Call Mic Diagnostics
+                        </div>
+                        <div className="flex items-center justify-between text-white/80">
+                          <span>Restarts</span>
+                          <span className="font-semibold text-cyan-200">
+                            {micDiagnostics.restartCount}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-white/80">
+                          <span>Last error</span>
+                          <span
+                            className={`font-mono text-[10px] truncate max-w-[160px] ${
+                              micDiagnostics.lastError ? 'text-amber-300' : 'text-emerald-300/85'
+                            }`}
+                          >
+                            {micDiagnostics.lastError || 'none'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-white/55 pt-0.5">
+                          <span>call:{micDiagnostics.isCallActive ? 'on' : 'off'}</span>
+                          <span>tts:{micDiagnostics.isTtsPlaying ? 'on' : 'off'}</span>
+                          <span>dict:{micDiagnostics.isDictating ? 'on' : 'off'}</span>
+                        </div>
+                      </div>
+                    )}
 
                     {turnLogs.length > 0 && (
                       <div className="space-y-1">

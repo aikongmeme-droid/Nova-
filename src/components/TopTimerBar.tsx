@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { History, MessageCircle, Sparkles } from 'lucide-react';
+import { History, Sparkles } from 'lucide-react';
 import {
   format24hCountdown,
   formatCountdownSeconds,
@@ -15,7 +15,6 @@ interface TopTimerBarProps {
   isMicActive: boolean;
   isLoadingBalance?: boolean;
   onDailyResetReached?: () => void;
-  onOpenChat: () => void;
   onOpenHistory: () => void;
   onOpenBuyModal: () => void;
 }
@@ -39,7 +38,6 @@ export function TopTimerBar({
   isMicActive,
   isLoadingBalance = false,
   onDailyResetReached,
-  onOpenChat,
   onOpenHistory,
   onOpenBuyModal,
 }: TopTimerBarProps) {
@@ -138,18 +136,8 @@ export function TopTimerBar({
         </div>
       </div>
 
-      {/* Top-Right Corner: Chat + History + Buy Minutes */}
+      {/* Top-Right Corner: History + Buy Minutes */}
       <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenChat}
-          aria-label="Chat"
-          data-testid="top-right-chat-button"
-          className="min-h-[44px] px-3 sm:px-3.5 py-2 rounded-full bg-black/55 hover:bg-cyan-400/20 active:scale-[0.97] backdrop-blur-xl border border-cyan-300/35 text-cyan-100 text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 shadow-[0_4px_20px_rgba(0,0,0,0.45)]"
-        >
-          <MessageCircle className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
-          <span>Chat</span>
-        </button>
         <button
           type="button"
           onClick={onOpenHistory}
