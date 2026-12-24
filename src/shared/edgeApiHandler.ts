@@ -4472,6 +4472,7 @@ export async function handleEdgeApiRequest(
         generateVoice?: boolean;
         deferPersistence?: boolean;
         lastTopic?: string | null;
+        detectedLang?: string | null;
         isFirstTurn?: boolean;
         isVoiceSession?: boolean;
         isChatDrawer?: boolean;
@@ -4657,16 +4658,29 @@ export async function handleEdgeApiRequest(
         traits: body.personalityTraits || record.settings.personalityTraits,
       });
 
-      const preTurnVoiceLang =
-        isVoiceTurn && cleanText && !hasImage
-          ? resolveVoiceCallReplyLanguage({
-              userText: cleanText,
-              currentLanguage: effectiveLockedLang || null,
-              fallbackLanguage: effectiveNativeLang || 'en-US',
-            })
+      const explicitDetectedLang =
+        typeof body.detectedLang === 'string' && body.detectedLang.trim()
+          ? normalizeToBcp47(body.detectedLang.trim())
           : null;
-      const lockedLangForTurn = preTurnVoiceLang ? preTurnVoiceLang.language : effectiveLockedLang;
-      errorLangForCatch = /[\u0400-\u04FF]/.test(cleanText)
+      const bodyHasCyrillic = Boolean(cleanText && /[а-яА-ЯёЁ\u0400-\u04FF]/.test(cleanText));
+      const preTurnVoiceLang =
+        cleanText && !hasImage
+          ? isVoiceTurn
+            ? resolveVoiceCallReplyLanguage({
+                userText: cleanText,
+                currentLanguage: explicitDetectedLang || effectiveLockedLang || null,
+                fallbackLanguage: effectiveNativeLang || (bodyHasCyrillic ? 'ru-RU' : 'en-US'),
+              })
+            : {
+                language: bodyHasCyrillic ? 'ru-RU' : explicitDetectedLang || 'en-US',
+                didSwitch: false,
+                reason: 'current-utterance' as const,
+              }
+          : null;
+      const lockedLangForTurn = preTurnVoiceLang
+        ? preTurnVoiceLang.language
+        : explicitDetectedLang || effectiveLockedLang;
+      errorLangForCatch = bodyHasCyrillic
         ? 'ru-RU'
         : lockedLangForTurn || effectiveNativeLang || 'en-US';
 

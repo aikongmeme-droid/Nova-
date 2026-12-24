@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   detectExplicitLanguageSwitch,
   detectNativeCheckRequest,
+  detectShortLangFromText,
   getLanguageSpec,
   hasExplicitLanguageSwitchIntent,
   inferDominantLanguageWithConfidence,
@@ -10,6 +11,7 @@ import {
   inferInitialLanguageWithConfidence,
   isAmbiguousShortUtterance,
   normalizeToBcp47,
+  resolveCallSttLang,
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveNextConversationLanguage,
@@ -314,6 +316,30 @@ test('resolveVoiceCallReplyLanguage handles RU+EN seamless switching, explicit c
   assert.equal(filler.didSwitch, false);
   assert.equal(filler.reason, 'previous');
 });
+
+test('detectShortLangFromText and resolveCallSttLang handle Auto / RU / EN modes without forcing en-US', () => {
+  assert.equal(detectShortLangFromText('Привет, как дела?'), 'ru');
+  assert.equal(detectShortLangFromText('Hey Nova, how are you?'), 'en');
+  assert.equal(detectShortLangFromText('Wait — скажи это'), 'ru');
+
+  assert.equal(resolveCallSttLang({ mode: 'ru', lastTranscript: 'Hello world' }), 'ru-RU');
+  assert.equal(resolveCallSttLang({ mode: 'en', lastTranscript: 'Привет мир' }), 'en-US');
+  assert.equal(resolveCallSttLang({ mode: 'auto', lastTranscript: 'Привет мир' }), 'ru-RU');
+  assert.equal(resolveCallSttLang({ mode: 'auto', lastTranscript: 'Hello world' }), 'en-US');
+  assert.equal(
+    resolveCallSttLang({ mode: 'auto', lastTranscript: '', lockedLanguage: null, browserLanguage: 'en-US' }),
+    ''
+  );
+  assert.equal(
+    resolveCallSttLang({ mode: 'auto', lastTranscript: '', lockedLanguage: null, browserLanguage: 'ru-RU' }),
+    'ru-RU'
+  );
+  assert.equal(
+    resolveCallSttLang({ mode: 'auto', lastTranscript: '', lockedLanguage: 'ru-RU', browserLanguage: 'en-US' }),
+    'ru-RU'
+  );
+});
+
 
 
 

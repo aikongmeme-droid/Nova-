@@ -16,6 +16,7 @@ import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import {
   cancelChatMessageTts,
+  resolveStrictTtsLanguageFromText,
   speakChatMessageWithStrictTts,
 } from '../utils/speechSync';
 
@@ -30,8 +31,14 @@ interface ChatDrawerProps {
   onSendMessage: (text: string) => Promise<boolean>;
   onClearHistory: () => void;
   onDismissError?: () => void;
-  onBeforeStartDictation?: () => void;
+  onBeforeStartDictation?: () => Promise<void> | void;
   onAfterStopDictation?: () => void;
+  /** Optional server /api/tts fallback returning true when playback finished or false if unavailable. */
+  onServerTtsFallback?: (
+    text: string,
+    lang: 'ru-RU' | 'en-US',
+    signal: AbortSignal
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -57,6 +64,7 @@ interface SpeechRecognitionInstanceLike {
   continuous: boolean;
   interimResults: boolean;
   maxAlternatives: number;
+  onstart?: (() => void) | null;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
   onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
@@ -76,13 +84,21 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return win.SpeechRecognition || win.webkitSpeechRecognition || null;
 }
 
-function resolveDictationLang(draft: string, preferredLang?: string | null): 'ru-RU' | 'en-US' {
-  if (/[\u0400-\u04FF]/.test(draft)) return 'ru-RU';
+function resolveDictationLang(
+  draft: string,
+  messages: readonly HistoryMessage[],
+  preferredLang?: string | null
+): 'ru-RU' | 'en-US' {
+  if (/[а-яА-ЯёЁ\u0400-\u04FF]/.test(draft)) return 'ru-RU';
+  const lastMsgText = messages.length > 0 ? String(messages[messages.length - 1]?.content || '') : '';
+  if (/[а-яА-ЯёЁ\u0400-\u04FF]/.test(lastMsgText) && !/[a-zA-Z]/.test(draft)) {
+    return 'ru-RU';
+  }
   const pref = String(preferredLang || '').trim().toLowerCase();
-  if (pref.startsWith('ru')) return 'ru-RU';
+  if (/ru/i.test(pref) && !/[a-zA-Z]/.test(draft)) return 'ru-RU';
   if (typeof navigator !== 'undefined') {
     const navLang = String(navigator.language || '').toLowerCase();
-    if (navLang.startsWith('ru') && !/[a-z]/i.test(draft)) {
+    if (/ru/i.test(navLang) && !/[a-zA-Z]/.test(draft)) {
       return 'ru-RU';
     }
   }
@@ -114,6 +130,7 @@ export function ChatDrawer({
   onDismissError,
   onBeforeStartDictation,
   onAfterStopDictation,
+  onServerTtsFallback,
 }: ChatDrawerProps) {
   const [draft, setDraft] = useState('');
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -121,12 +138,25 @@ export function ChatDrawer({
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
-  const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('en-US');
+  const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('ru-RU');
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
   const dictationBaseRef = useRef('');
+  const isDictatingRef = useRef(false);
+  const serverTtsAbortRef = useRef<AbortController | null>(null);
+  const activeListenSeqRef = useRef(0);
+
+  // Store latest callbacks in refs so unmount/open effects NEVER tear down live dictation on re-renders!
+  const onBeforeStartDictationRef = useRef(onBeforeStartDictation);
+  const onAfterStopDictationRef = useRef(onAfterStopDictation);
+  const onServerTtsFallbackRef = useRef(onServerTtsFallback);
+  useEffect(() => {
+    onBeforeStartDictationRef.current = onBeforeStartDictation;
+    onAfterStopDictationRef.current = onAfterStopDictation;
+    onServerTtsFallbackRef.current = onServerTtsFallback;
+  }, [onAfterStopDictation, onBeforeStartDictation, onServerTtsFallback]);
 
   const groupedDays = useMemo(() => groupMessagesByDay(messages), [messages]);
   const charsRemaining = MAX_CHAT_MESSAGE_LENGTH - draft.length;
@@ -134,55 +164,79 @@ export function ChatDrawer({
   const isSendDisabled =
     isSending || cooldownRemainingSec > 0 || draft.trim().length < 2 || charsRemaining < 0;
 
-  const stopDictation = useCallback(
-    (notifyRelease = true) => {
-      const rec = recognitionRef.current;
-      recognitionRef.current = null;
-      const wasActive = Boolean(rec) || isDictating;
-      if (rec) {
-        rec.onresult = null;
-        rec.onerror = null;
-        rec.onend = null;
+  const stopDictation = useCallback((notifyRelease = true) => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    const wasActive = Boolean(rec) || isDictatingRef.current;
+    isDictatingRef.current = false;
+    if (rec) {
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
         try {
-          rec.stop();
+          rec.abort();
         } catch {
-          try {
-            rec.abort();
-          } catch {
-            // ignore cleanup errors
-          }
+          // ignore cleanup errors
         }
       }
-      setIsDictating(false);
-      if (notifyRelease && wasActive) {
-        onAfterStopDictation?.();
-      }
-    },
-    [isDictating, onAfterStopDictation]
-  );
+    }
+    setIsDictating(false);
+    if (notifyRelease && wasActive) {
+      onAfterStopDictationRef.current?.();
+    }
+  }, []);
 
   const stopPlayback = useCallback(() => {
+    activeListenSeqRef.current += 1;
+    if (serverTtsAbortRef.current) {
+      serverTtsAbortRef.current.abort();
+      serverTtsAbortRef.current = null;
+    }
     cancelChatMessageTts();
     setSpeakingMessageKey(null);
   }, []);
 
-  // Cleanup TTS and one-shot dictation when drawer closes or unmounts.
+  // Cleanup only when drawer actually closes.
   useEffect(() => {
     if (!open) {
       stopPlayback();
-      stopDictation();
+      stopDictation(true);
       setConfirmClearOpen(false);
       setTtsNotice(null);
       setDictationError(null);
     }
   }, [open, stopDictation, stopPlayback]);
 
+  // True unmount-only cleanup ([] deps — NEVER runs on isDictating/state changes!).
   useEffect(() => {
     return () => {
-      stopPlayback();
-      stopDictation();
+      activeListenSeqRef.current += 1;
+      serverTtsAbortRef.current?.abort();
+      serverTtsAbortRef.current = null;
+      cancelChatMessageTts();
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      if (rec) {
+        rec.onstart = null;
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.abort();
+        } catch {
+          // ignore unmount cleanup
+        }
+      }
+      if (isDictatingRef.current) {
+        isDictatingRef.current = false;
+        onAfterStopDictationRef.current?.();
+      }
     };
-  }, [stopDictation, stopPlayback]);
+  }, []);
 
   // Smooth auto-scroll to newest message on open or message append.
   useEffect(() => {
@@ -208,24 +262,66 @@ export function ChatDrawer({
         stopPlayback();
         return;
       }
-      stopDictation();
+      stopDictation(true);
+      stopPlayback();
+      const mySeq = activeListenSeqRef.current;
+      const targetLang = resolveStrictTtsLanguageFromText(content);
       setSpeakingMessageKey(msgKey);
-      void speakChatMessageWithStrictTts(content, {
-        onEnd: () => {
+
+      void (async () => {
+        try {
+          const res = await speakChatMessageWithStrictTts(content, {
+            onEnd: () => {
+              if (activeListenSeqRef.current === mySeq) {
+                setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+              }
+            },
+            onError: () => {
+              // handled cleanly below (server fallback first, then visible status)
+            },
+          });
+
+          if (activeListenSeqRef.current !== mySeq) return;
+          if (res.completed || res.reason === 'cancelled') {
+            setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+            return;
+          }
+
+          // No local matching voice (or local synthesis failed) -> try safe server TTS fallback before showing error
+          if (onServerTtsFallbackRef.current) {
+            const abortCtrl = new AbortController();
+            serverTtsAbortRef.current = abortCtrl;
+            const fallbackRes = await onServerTtsFallbackRef.current(
+              content,
+              targetLang,
+              abortCtrl.signal
+            );
+            if (serverTtsAbortRef.current === abortCtrl) {
+              serverTtsAbortRef.current = null;
+            }
+            if (activeListenSeqRef.current !== mySeq) return;
+            setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+            if (fallbackRes.ok) return;
+            setTtsNotice(
+              fallbackRes.error ||
+                res.errorMessage ||
+                (targetLang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device')
+            );
+            return;
+          }
+
           setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-        },
-        onError: (msg) => {
+          setTtsNotice(
+            res.errorMessage ||
+              (targetLang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device')
+          );
+        } catch (err) {
+          if (activeListenSeqRef.current !== mySeq) return;
           setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          setTtsNotice(msg);
-        },
-      }).then((res) => {
-        if (!res.completed && res.reason !== 'cancelled' && res.errorMessage) {
-          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          setTtsNotice(res.errorMessage);
-        } else if (res.reason === 'ended' || res.reason === 'cancelled') {
-          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+          const errMsg = err instanceof Error && err.message ? err.message : 'audio-error';
+          setTtsNotice(`TTS error: ${errMsg}`);
         }
-      });
+      })();
     },
     [speakingMessageKey, stopDictation, stopPlayback]
   );
@@ -234,105 +330,128 @@ export function ChatDrawer({
     setDictationError(null);
     setTtsNotice(null);
 
-    if (isDictating) {
+    if (isDictatingRef.current || recognitionRef.current) {
       stopDictation(true);
       return;
     }
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setDictationError('Voice dictation is not supported in this browser.');
+      setDictationError('Dictation unsupported in this browser (unsupported).');
       return;
     }
 
-    // Force-stop call microphone & cancel ALL speechSynthesis before starting chat dictation
-    stopPlayback();
-    onBeforeStartDictation?.();
-
-    const chosenLang = resolveDictationLang(draft, preferredLang);
+    const chosenLang = resolveDictationLang(draft, messages, preferredLang);
     setDictationLang(chosenLang);
     const trimmedBase = draft.trim();
     dictationBaseRef.current = trimmedBase ? `${trimmedBase} ` : '';
 
-    try {
-      const rec = new Ctor();
-      rec.continuous = false;
-      rec.interimResults = true;
-      rec.maxAlternatives = 1;
-      rec.lang = chosenLang;
+    void (async () => {
+      // STEP 1: Completely pause active call microphone & cancel ALL speechSynthesis BEFORE starting dictation
+      stopPlayback();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        await onBeforeStartDictationRef.current?.();
+      } catch (prepErr) {
+        const msg = prepErr instanceof Error && prepErr.message ? prepErr.message : 'prep-failed';
+        setDictationError(`Could not pause call mic (${msg}).`);
+        return;
+      }
 
-      rec.onresult = (event) => {
-        let finalChunk = '';
-        let interimChunk = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const item = event.results[i];
-          const piece = item?.[0]?.transcript ? String(item[0].transcript) : '';
-          if (!piece) continue;
-          if (item?.isFinal) {
-            finalChunk += `${piece} `;
-          } else {
-            interimChunk += piece;
+      // STEP 2: Launch one-shot dictation immediately
+      try {
+        const rec = new Ctor();
+        rec.continuous = false;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        rec.lang = chosenLang;
+
+        rec.onstart = () => {
+          if (recognitionRef.current !== rec) return;
+          isDictatingRef.current = true;
+          setIsDictating(true);
+        };
+
+        rec.onresult = (event) => {
+          if (recognitionRef.current !== rec) return;
+          let finalChunk = '';
+          let interimChunk = '';
+          for (let i = 0; i < event.results.length; i++) {
+            const item = event.results[i];
+            const piece = item?.[0]?.transcript ? String(item[0].transcript) : '';
+            if (!piece) continue;
+            if (item?.isFinal) {
+              finalChunk += `${piece} `;
+            } else {
+              interimChunk += piece;
+            }
           }
-        }
-        const combined = `${dictationBaseRef.current}${finalChunk}${interimChunk}`
-          .replace(/\s+/g, ' ')
-          .trimStart();
-        setDraft(combined.slice(0, MAX_CHAT_MESSAGE_LENGTH));
-      };
+          const combined = `${dictationBaseRef.current}${finalChunk}${interimChunk}`
+            .replace(/\s+/g, ' ')
+            .trimStart();
+          setDraft(combined.slice(0, MAX_CHAT_MESSAGE_LENGTH));
+        };
 
-      rec.onerror = (ev) => {
-        const code = String(ev?.error || '').trim().toLowerCase();
-        if (code === 'not-allowed' || code === 'service-not-allowed') {
-          setDictationError(`Microphone access blocked (${code}). Allow mic permission to dictate.`);
-        } else if (code === 'audio-capture') {
-          setDictationError('No microphone available or mic is busy (audio-capture).');
-        } else if (code === 'no-speech') {
-          setDictationError('No speech detected (no-speech). Tap the mic and try again.');
-        } else if (code === 'aborted') {
-          setDictationError('Dictation was interrupted (aborted). Tap the mic to retry.');
-        } else if (code) {
-          setDictationError(`Dictation error (${code}). Please try again.`);
-        }
+        rec.onerror = (ev) => {
+          if (recognitionRef.current !== rec) return;
+          const code = String(ev?.error || 'unknown').trim().toLowerCase();
+          if (code === 'not-allowed' || code === 'service-not-allowed') {
+            setDictationError(`Mic blocked (${code}). Allow microphone permission.`);
+          } else if (code === 'audio-capture') {
+            setDictationError('Microphone unavailable or busy (audio-capture).');
+          } else if (code === 'no-speech') {
+            setDictationError('No speech detected (no-speech). Tap mic and speak.');
+          } else if (code === 'aborted') {
+            setDictationError('Dictation stopped (aborted). Tap mic to retry.');
+          } else {
+            setDictationError(`Dictation error (${code}).`);
+          }
+          recognitionRef.current = null;
+          isDictatingRef.current = false;
+          setIsDictating(false);
+          onAfterStopDictationRef.current?.();
+        };
+
+        rec.onend = () => {
+          if (recognitionRef.current !== rec) return;
+          recognitionRef.current = null;
+          isDictatingRef.current = false;
+          setIsDictating(false);
+          onAfterStopDictationRef.current?.();
+        };
+
+        recognitionRef.current = rec;
+        isDictatingRef.current = true;
+        setIsDictating(true);
+        rec.start();
+      } catch (err) {
+        const errCode =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name || 'start-error')
+            : err instanceof Error && err.message
+              ? err.message
+              : 'start-error';
         recognitionRef.current = null;
+        isDictatingRef.current = false;
         setIsDictating(false);
-        onAfterStopDictation?.();
-      };
-
-      rec.onend = () => {
-        recognitionRef.current = null;
-        setIsDictating(false);
-        onAfterStopDictation?.();
-      };
-
-      recognitionRef.current = rec;
-      setIsDictating(true);
-      rec.start();
-    } catch (err) {
-      const errName =
-        err && typeof err === 'object' && 'name' in err
-          ? String((err as { name?: unknown }).name || 'error')
-          : 'error';
-      recognitionRef.current = null;
-      setIsDictating(false);
-      onAfterStopDictation?.();
-      setDictationError(`Could not start dictation (${errName}). Please type your message.`);
-    }
-  }, [
-    draft,
-    isDictating,
-    onAfterStopDictation,
-    onBeforeStartDictation,
-    preferredLang,
-    stopDictation,
-    stopPlayback,
-  ]);
+        onAfterStopDictationRef.current?.();
+        setDictationError(`Dictation failed (${errCode}).`);
+      }
+    })();
+  }, [draft, messages, preferredLang, stopDictation, stopPlayback]);
 
   const handleSubmit = useCallback(async () => {
     const clean = draft.trim();
     if (clean.length < 2 || isSending || cooldownRemainingSec > 0 || clean.length > MAX_CHAT_MESSAGE_LENGTH) {
       return;
     }
-    stopDictation();
+    stopDictation(true);
     setDictationError(null);
     setTtsNotice(null);
     const ok = await onSendMessage(clean);
@@ -351,7 +470,7 @@ export function ChatDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-sm animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-sm animate-in fade-in duration-200 pointer-events-auto"
       role="dialog"
       aria-modal="true"
       aria-label="Chat"
@@ -361,14 +480,20 @@ export function ChatDrawer({
       <button
         type="button"
         aria-label="Close chat backdrop"
-        onClick={onClose}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
         className="flex-1 h-full cursor-default"
       />
 
       {/* Slide-over full-height panel */}
-      <section className="relative w-full max-w-md h-[100dvh] flex flex-col bg-gradient-to-b from-[#0b1119]/97 via-[#090f17]/97 to-[#060a10]/99 backdrop-blur-2xl border-l border-white/12 shadow-[-20px_0_60px_rgba(0,0,0,0.72)] text-white">
+      <section
+        onClick={(e) => e.stopPropagation()}
+        className="relative z-10 w-full max-w-md h-[100dvh] flex flex-col pointer-events-auto bg-gradient-to-b from-[#0b1119]/97 via-[#090f17]/97 to-[#060a10]/99 backdrop-blur-2xl border-l border-white/12 shadow-[-20px_0_60px_rgba(0,0,0,0.72)] text-white"
+      >
         {/* Header */}
-        <header className="shrink-0 flex items-center justify-between gap-2 px-4 pt-[max(0.9rem,env(safe-area-inset-top))] pb-3 border-b border-white/10 bg-white/[0.02]">
+        <header className="shrink-0 relative z-20 flex items-center justify-between gap-2 px-4 pt-[max(0.9rem,env(safe-area-inset-top))] pb-3 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-cyan-400/25 via-emerald-400/15 to-transparent border border-cyan-300/30 flex items-center justify-center shrink-0 shadow-[0_0_18px_rgba(56,189,248,0.18)]">
               <MessageCircle className="w-4.5 h-4.5 text-cyan-200" aria-hidden="true" />
@@ -387,7 +512,10 @@ export function ChatDrawer({
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={() => setConfirmClearOpen(true)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmClearOpen(true);
+                }}
                 data-testid="chat-clear-history-button"
                 aria-label="Clear History"
                 className="min-h-[44px] px-3 rounded-full bg-white/[0.05] hover:bg-rose-500/20 active:scale-[0.97] border border-white/12 hover:border-rose-400/35 text-xs font-medium text-white/75 hover:text-rose-200 inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
@@ -398,7 +526,10 @@ export function ChatDrawer({
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
+              }}
               data-testid="chat-close-button"
               aria-label="Close Chat"
               className="min-h-[44px] min-w-[44px] rounded-full bg-white/[0.06] hover:bg-white/15 active:scale-[0.96] border border-white/12 text-white/80 hover:text-white flex items-center justify-center transition-all cursor-pointer shrink-0"
@@ -414,7 +545,7 @@ export function ChatDrawer({
             role="alertdialog"
             aria-label="Confirm clear history"
             data-testid="chat-clear-confirm"
-            className="shrink-0 mx-3 mt-3 p-3 rounded-2xl bg-rose-500/12 border border-rose-400/30 flex flex-col gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+            className="shrink-0 relative z-20 mx-3 mt-3 p-3 rounded-2xl bg-rose-500/12 border border-rose-400/30 flex flex-col gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
           >
             <p className="text-xs text-rose-100 leading-relaxed">
               Delete all saved conversations from this device? This cannot be undone.
@@ -422,14 +553,20 @@ export function ChatDrawer({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmClearOpen(false)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmClearOpen(false);
+                }}
                 className="min-h-[40px] px-3.5 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-medium text-white/90 transition-colors cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleConfirmClear}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleConfirmClear();
+                }}
                 data-testid="chat-clear-confirm-yes"
                 className="min-h-[40px] px-3.5 rounded-xl bg-rose-500/85 hover:bg-rose-500 text-xs font-semibold text-white transition-colors cursor-pointer"
               >
@@ -441,7 +578,7 @@ export function ChatDrawer({
 
         {/* Messages stream */}
         <div
-          className="flex-1 overflow-y-auto px-4 py-4 space-y-5 scroll-smooth"
+          className="flex-1 overflow-y-auto px-4 py-4 space-y-5 scroll-smooth pointer-events-auto"
           data-testid="chat-messages-list"
         >
           {groupedDays.length === 0 ? (
@@ -489,7 +626,7 @@ export function ChatDrawer({
 
                       {/* Subtle metadata row */}
                       <div
-                        className={`mt-1 flex items-center gap-2 px-1 ${
+                        className={`mt-1 relative z-20 flex items-center gap-2 px-1 pointer-events-auto ${
                           isUser ? 'flex-row-reverse' : 'flex-row'
                         }`}
                       >
@@ -499,13 +636,16 @@ export function ChatDrawer({
                         {!isUser && (
                           <button
                             type="button"
-                            onClick={() => handleToggleListen(msgKey, msg.content)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleListen(msgKey, msg.content);
+                            }}
                             data-testid="chat-listen-button"
                             aria-label={isPlayingThis ? 'Stop listening' : 'Listen'}
-                            className={`min-h-[34px] min-w-[34px] px-2 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 transition-all cursor-pointer active:scale-95 ${
+                            className={`relative z-20 pointer-events-auto min-h-[36px] min-w-[36px] px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 transition-all cursor-pointer active:scale-95 ${
                               isPlayingThis
                                 ? 'bg-cyan-400/20 border-cyan-300/45 text-cyan-200'
-                                : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/10 text-white/60 hover:text-white/90'
+                                : 'bg-white/[0.05] hover:bg-white/[0.12] border-white/12 text-white/70 hover:text-white'
                             }`}
                           >
                             {isPlayingThis ? (
@@ -544,7 +684,7 @@ export function ChatDrawer({
 
         {/* Inline notices (TTS missing voice / dictation error / send error) */}
         {(ttsNotice || dictationError || errorMessage) && (
-          <div className="shrink-0 px-3 pt-2 space-y-1.5">
+          <div className="shrink-0 relative z-20 px-3 pt-2 space-y-1.5">
             {ttsNotice && (
               <div
                 role="status"
@@ -555,7 +695,10 @@ export function ChatDrawer({
                 <span className="flex-1 leading-snug">{ttsNotice}</span>
                 <button
                   type="button"
-                  onClick={() => setTtsNotice(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTtsNotice(null);
+                  }}
                   aria-label="Dismiss audio notice"
                   className="p-1 text-amber-200/75 hover:text-white cursor-pointer"
                 >
@@ -573,7 +716,10 @@ export function ChatDrawer({
                 <span className="flex-1 leading-snug">{dictationError}</span>
                 <button
                   type="button"
-                  onClick={() => setDictationError(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDictationError(null);
+                  }}
                   aria-label="Dismiss dictation error"
                   className="p-1 text-amber-200/75 hover:text-white cursor-pointer"
                 >
@@ -592,7 +738,10 @@ export function ChatDrawer({
                 {onDismissError && (
                   <button
                     type="button"
-                    onClick={onDismissError}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDismissError();
+                    }}
                     aria-label="Dismiss error"
                     className="p-1 text-rose-200/75 hover:text-white cursor-pointer"
                   >
@@ -605,7 +754,7 @@ export function ChatDrawer({
         )}
 
         {/* Composer footer */}
-        <footer className="shrink-0 px-3 pt-2.5 pb-[max(0.85rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-[#070b12]/90 backdrop-blur-xl">
+        <footer className="shrink-0 relative z-20 pointer-events-auto px-3 pt-2.5 pb-[max(0.85rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-[#070b12]/90 backdrop-blur-xl">
           {showCharCounter && (
             <div className="flex justify-end px-2 pb-1">
               <span
@@ -627,11 +776,14 @@ export function ChatDrawer({
             {/* One-shot dictation mic (no auto-send, no auto-TTS) */}
             <button
               type="button"
-              onClick={handleToggleDictation}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleToggleDictation();
+              }}
               data-testid="chat-dictation-button"
               aria-label={isDictating ? 'Stop dictation' : 'Dictate message'}
               title={isDictating ? `Listening (${dictationLang})...` : 'Dictate text'}
-              className={`min-h-[44px] min-w-[44px] rounded-2xl border flex items-center justify-center transition-all cursor-pointer shrink-0 active:scale-95 ${
+              className={`relative z-20 pointer-events-auto min-h-[44px] min-w-[44px] rounded-2xl border flex items-center justify-center transition-all cursor-pointer shrink-0 active:scale-95 ${
                 isDictating
                   ? 'bg-rose-500/25 border-rose-400/55 text-rose-200 animate-pulse shadow-[0_0_16px_rgba(244,63,94,0.35)]'
                   : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-white/80 hover:text-white'
@@ -650,7 +802,11 @@ export function ChatDrawer({
                 value={draft}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setDraft(next.length <= MAX_CHAT_MESSAGE_LENGTH ? next : next.slice(0, MAX_CHAT_MESSAGE_LENGTH));
+                  setDraft(
+                    next.length <= MAX_CHAT_MESSAGE_LENGTH
+                      ? next
+                      : next.slice(0, MAX_CHAT_MESSAGE_LENGTH)
+                  );
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
@@ -669,11 +825,14 @@ export function ChatDrawer({
 
             <button
               type="button"
-              onClick={() => void handleSubmit()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleSubmit();
+              }}
               disabled={isSendDisabled}
               data-testid="chat-send-button"
               aria-label="Send message"
-              className={`min-h-[44px] min-w-[44px] px-3 rounded-2xl border flex items-center justify-center gap-1 transition-all shrink-0 text-xs font-semibold ${
+              className={`relative z-20 pointer-events-auto min-h-[44px] min-w-[44px] px-3 rounded-2xl border flex items-center justify-center gap-1 transition-all shrink-0 text-xs font-semibold ${
                 isSendDisabled
                   ? 'bg-white/[0.05] border-white/10 text-white/35 cursor-not-allowed'
                   : 'bg-gradient-to-br from-cyan-400 to-sky-500 border-cyan-200/40 text-[#041018] hover:brightness-110 active:scale-95 cursor-pointer shadow-[0_6px_20px_rgba(56,189,248,0.32)]'

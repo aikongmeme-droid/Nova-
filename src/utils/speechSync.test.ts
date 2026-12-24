@@ -318,6 +318,17 @@ test('resolveStrictTtsLanguageFromText and selectStrictVoiceForTextLang strictly
   );
   // Honors locked ru voice when language matches
   assert.equal(selectStrictVoiceForTextLang(voices, 'ru-RU', 'ru-1')?.voiceURI, 'ru-1');
+  // Broadened /ru/i lookup supports underscore and 3-letter tags like ru_RU / rus
+  const altRuVoices: SpeechSynthesisVoice[] = [
+    { name: 'English US', lang: 'en-US', localService: true, default: true, voiceURI: 'en-1' },
+    { name: 'Russian Alt', lang: 'ru_RU', localService: true, default: false, voiceURI: 'ru-alt' },
+  ];
+  assert.equal(selectStrictVoiceForTextLang(altRuVoices, 'ru-RU')?.voiceURI, 'ru-alt');
+  const rusCodeVoices: SpeechSynthesisVoice[] = [
+    { name: 'English US', lang: 'en-US', localService: true, default: true, voiceURI: 'en-1' },
+    { name: 'Russian 3-letter', lang: 'rus', localService: true, default: false, voiceURI: 'ru-3' },
+  ];
+  assert.equal(selectStrictVoiceForTextLang(rusCodeVoices, 'ru-RU')?.voiceURI, 'ru-3');
   // Honors strict en match and never uses ru voice for English
   assert.equal(selectStrictVoiceForTextLang(voices, 'en-US', 'ru-1')?.voiceURI, 'en-1');
 

@@ -218,13 +218,9 @@ export function selectStrictVoiceForTextLang<T extends VoiceLike>(
   lockedVoiceURI?: string | null
 ): T | null {
   if (!voices.length) return null;
-  const requiredBase = textLang === 'ru-RU' ? 'ru' : 'en';
   const strictMatches = voices.filter((v) => {
-    const vLang = String(v.lang || '')
-      .trim()
-      .toLowerCase()
-      .replace(/_/g, '-');
-    return vLang === requiredBase || vLang.startsWith(`${requiredBase}-`);
+    const vLang = String(v.lang || '').trim();
+    return textLang === 'ru-RU' ? /ru/i.test(vLang) : /^en([_-]|$)/i.test(vLang);
   });
 
   if (strictMatches.length === 0) {
@@ -728,8 +724,8 @@ export class SpeechSyncController {
   private lockedDeviceVoiceLang: string | null = null;
   private lockedDeviceVoicesByLang = new Map<string, string>();
 
-  constructor(initialLang = 'en-US') {
-    this.currentLang = initialLang || 'en-US';
+  constructor(initialLang = '') {
+    this.currentLang = initialLang || '';
     const saved = loadLockedVoiceProfile();
     if (saved?.deviceVoiceURI) {
       this.lockedDeviceVoiceURI = saved.deviceVoiceURI;
@@ -857,21 +853,25 @@ export class SpeechSyncController {
 
   public getDiagnostics(): {
     isCallActive: boolean;
+    callMicPaused: boolean;
     isTtsPlaying: boolean;
     isDictating: boolean;
     isStarting: boolean;
     lastActivityAt: number;
     lastError: string;
     restartCount: number;
+    sttLang: string;
   } {
     return {
       isCallActive: this.recognitionActive,
+      callMicPaused: this.recognitionPaused || this.isDictatingFlag,
       isTtsPlaying: this.isSpeaking(),
       isDictating: this.isDictatingFlag,
       isStarting: this.isStartingFlag,
       lastActivityAt: this.lastActivityAt,
       lastError: this.lastDiagnosticError,
       restartCount: this.restartCount,
+      sttLang: this.currentLang || 'auto',
     };
   }
 
@@ -1563,7 +1563,7 @@ export class SpeechSyncController {
       options.onError?.('unsupported');
       return false;
     }
-    const nextLang = (options.lang || this.currentLang || 'en-US').trim();
+    const nextLang = (options.lang ?? this.currentLang ?? '').trim();
     if (this.recognitionActive && !this.recognitionPaused && this.recognition) {
       const prevLang = (this.currentLang || '').trim();
       this.recognitionOptions = { ...options, lang: nextLang };

@@ -24,6 +24,9 @@ import {
   restoreFailedTurnSeconds,
 } from './shared/aiFailover';
 import {
+  type CallLanguageMode,
+  detectShortLangFromText,
+  resolveCallSttLang,
   resolveInitialSpeechHintLang,
   resolveMessagePlaybackLanguage,
   resolveVoiceCallReplyLanguage,
@@ -225,9 +228,24 @@ export default function App() {
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micPermissionToast, setMicPermissionToast] = useState<string | null>(null);
   const micToastTimerRef = useRef<number | null>(null);
+  const [callLangMode, setCallLangMode] = useState<CallLanguageMode>('auto');
+  const callLangModeRef = useRef<CallLanguageMode>('auto');
+  const [callDiag, setCallDiag] = useState<{
+    sttLang: string;
+    lastTranscript: string;
+    llmLang: string;
+    ttsLang: string;
+    err: string;
+  }>({
+    sttLang: 'auto',
+    lastTranscript: '',
+    llmLang: '-',
+    ttsLang: '-',
+    err: '',
+  });
 
-  // Web Speech API controller, single fallback MediaRecorder, & buffered D1 sync refs
-  const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController('en-US'));
+  // Web Speech API controller (Auto mode — NO hardcoded en-US!), single fallback MediaRecorder, & buffered D1 sync refs
+  const speechSyncRef = useRef<SpeechSyncController>(new SpeechSyncController(''));
   const fallbackRecorderRef = useRef<VoiceFallbackRecorderController>(
     new VoiceFallbackRecorderController()
   );
@@ -1452,26 +1470,51 @@ export default function App() {
 
       const isFirstTurn = historyRef.current.length === 0 && !lockedLanguageRef.current;
       const requestLockedLang = lockedLanguageRef.current || null;
+      const activeMode = callLangModeRef.current;
+      const detectedLangShort: 'ru' | 'en' | null = payload.fromVoiceSession
+        ? payload.textInput
+          ? activeMode === 'ru'
+            ? 'ru'
+            : activeMode === 'en'
+              ? 'en'
+              : detectShortLangFromText(payload.textInput)
+          : activeMode === 'ru'
+            ? 'ru'
+            : activeMode === 'en'
+              ? 'en'
+              : null
+        : payload.textInput
+          ? detectShortLangFromText(payload.textInput)
+          : null;
       const detectedUtteranceLang =
         payload.fromVoiceSession && payload.textInput
-          ? resolveVoiceCallReplyLanguage({
-              userText: payload.textInput,
-              currentLanguage: requestLockedLang,
-              fallbackLanguage:
-                nativeLanguageRef.current ||
-                (typeof navigator !== 'undefined' ? navigator.language : null) ||
-                'en-US',
-            }).language
-          : null;
+          ? detectedLangShort === 'ru'
+            ? 'ru-RU'
+            : detectedLangShort === 'en'
+              ? 'en-US'
+              : resolveVoiceCallReplyLanguage({
+                  userText: payload.textInput,
+                  currentLanguage: requestLockedLang,
+                  fallbackLanguage:
+                    nativeLanguageRef.current ||
+                    (typeof navigator !== 'undefined' ? navigator.language : null) ||
+                    undefined,
+                }).language
+          : detectedLangShort === 'ru'
+            ? 'ru-RU'
+            : detectedLangShort === 'en'
+              ? 'en-US'
+              : null;
       const fallbackSpeakLang =
         detectedUtteranceLang ||
         requestLockedLang ||
-        resolveInitialSpeechHintLang({
-          nativeLanguage: nativeLanguageRef.current,
+        resolveCallSttLang({
+          mode: activeMode,
+          lastTranscript: payload.textInput,
+          lockedLanguage: requestLockedLang,
           browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-          historyCount: historyRef.current.length,
         });
-      const hintLanguage = detectedUtteranceLang || requestLockedLang || fallbackSpeakLang;
+      const hintLanguage = detectedUtteranceLang || requestLockedLang || fallbackSpeakLang || undefined;
       // Fast path: request inline server TTS on the SAME /api/chat round-trip whenever
       // voice is active and not explicitly locked to device-only synthesis.
       const shouldGenerateServerVoice =
@@ -1515,6 +1558,7 @@ export default function App() {
               tgInitData,
               tzOffsetMinutes,
               hintLanguage,
+              detectedLang: detectedLangShort || undefined,
               lockedLanguage: detectedUtteranceLang || requestLockedLang,
               practiceLanguage: detectedUtteranceLang || requestLockedLang,
               isFirstTurn,
@@ -1692,7 +1736,11 @@ export default function App() {
         const userLine = (payload.textInput || data.userTranscript || '').trim();
         const assistantLine = (typeof data.reply === 'string' ? data.reply : '').trim();
         const turnLang =
-          data.lockedLanguage || lockedLanguageRef.current || data.detectedLanguage || 'en-US';
+          detectedUtteranceLang ||
+          data.lockedLanguage ||
+          lockedLanguageRef.current ||
+          data.detectedLanguage ||
+          (userLine ? (detectShortLangFromText(userLine) === 'ru' ? 'ru-RU' : 'en-US') : '');
         const turnAdditions: HistoryMessage[] = [];
         if (userLine) {
           turnAdditions.push({
@@ -1834,11 +1882,7 @@ export default function App() {
         }
       };
 
-      const replyLang = resolveMessagePlaybackLanguage(
-        data.reply || '',
-        data.replyLanguage || data.detectedLanguage || data.lockedLanguage,
-        detectedUtteranceLang || lockedLanguageRef.current || 'en-US'
-      );
+      const replyLang = resolveStrictTtsLanguageFromText(data.reply || '');
       const sttLogLang = toShortVoiceLang(
         detectedUtteranceLang || data.diagnostics?.detectedInputLanguage || replyLang
       );
@@ -1848,6 +1892,13 @@ export default function App() {
       const llmLogMs =
         typeof data.diagnostics?.llmLatencyMs === 'number' ? data.diagnostics.llmLatencyMs : 0;
       const replyLogLang = toShortVoiceLang(replyLang);
+      setCallDiag({
+        sttLang: sttLogLang || 'auto',
+        lastTranscript: sttLogRaw.slice(0, 48),
+        llmLang: replyLogLang,
+        ttsLang: replyLogLang,
+        err: speechSyncRef.current.getDiagnostics().lastError || '',
+      });
       const recordTurnLog = (voiceLabel: string) => {
         const line = `[STT: ${sttLogLang}, ${sttLogRaw}] -> [LLM: ${llmLogProvider}, ${llmLogMs}ms, ${replyLogLang}] -> [TTS: ${voiceLabel}/${replyLogLang}]`;
         console.info(line);
@@ -2181,12 +2232,16 @@ export default function App() {
     syncStatus('listening');
     applyEmotionState('warmwelcome');
 
-    const initialSpeechLang = resolveInitialSpeechHintLang({
+    const initialSpeechLang = resolveCallSttLang({
+      mode: callLangModeRef.current,
       lockedLanguage: lockedLanguageRef.current,
-      nativeLanguage: nativeLanguageRef.current,
       browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-      historyCount: historyRef.current.length,
     });
+    setCallDiag((prev) => ({
+      ...prev,
+      sttLang: initialSpeechLang || 'auto',
+      err: '',
+    }));
 
     const pulseAudioActivity = () => {
       dismissMicToast();
@@ -2298,25 +2353,37 @@ export default function App() {
         }
         lastVoiceTranscriptRef.current = { text: cleanText, at: nowMs };
 
-        // Seamless RU+EN (and multilingual) voice detection: NEVER silently drop the user's speech
-        const utteranceLangInfo = resolveVoiceCallReplyLanguage({
-          userText: cleanText,
-          currentLanguage: lockedLanguageRef.current,
-          fallbackLanguage:
-            nativeLanguageRef.current ||
-            (typeof navigator !== 'undefined' ? navigator.language : null) ||
-            initialSpeechLang,
+        // Seamless Auto / RU / EN detection: Cyrillic -> ru-RU, Latin -> en-US (never forced en-US!)
+        const activeCallMode = callLangModeRef.current;
+        const utteranceLangInfo =
+          activeCallMode === 'ru'
+            ? { language: 'ru-RU', didSwitch: lockedLanguageRef.current !== 'ru-RU', reason: 'explicit-command' as const }
+            : activeCallMode === 'en'
+              ? { language: 'en-US', didSwitch: lockedLanguageRef.current !== 'en-US', reason: 'explicit-command' as const }
+              : resolveVoiceCallReplyLanguage({
+                  userText: cleanText,
+                  currentLanguage: lockedLanguageRef.current,
+                  fallbackLanguage:
+                    nativeLanguageRef.current ||
+                    (typeof navigator !== 'undefined' ? navigator.language : null) ||
+                    initialSpeechLang,
+                });
+        const nextSttLang = resolveCallSttLang({
+          mode: activeCallMode,
+          lastTranscript: cleanText,
+          lockedLanguage: utteranceLangInfo.language,
+          browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
         });
-        if (utteranceLangInfo.didSwitch) {
-          console.info('[NOVA VOICE] switched listening lang', {
-            from: lockedLanguageRef.current,
-            to: utteranceLangInfo.language,
-            reason: utteranceLangInfo.reason,
-          });
-          speechSyncRef.current.setLanguage(utteranceLangInfo.language);
-        }
+        speechSyncRef.current.setLanguage(nextSttLang);
+        setCallDiag((prev) => ({
+          ...prev,
+          sttLang: nextSttLang || 'auto',
+          lastTranscript: cleanText.slice(0, 48),
+          err: speechSyncRef.current.getDiagnostics().lastError || '',
+        }));
         console.info('[NOVA VOICE] heard', {
           lang: utteranceLangInfo.language,
+          sttLang: nextSttLang || 'auto',
           reason: utteranceLangInfo.reason,
           text: cleanText,
         });
@@ -2365,7 +2432,12 @@ export default function App() {
                   syncStatus('listening');
                   applyEmotionState('activelistening');
                   speechSyncRef.current.resumeRecognition(
-                    lockedLanguageRef.current || utteranceLangInfo.language || initialSpeechLang
+                    resolveCallSttLang({
+                      mode: callLangModeRef.current,
+                      lastTranscript: cleanText,
+                      lockedLanguage: lockedLanguageRef.current || utteranceLangInfo.language,
+                      browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+                    })
                   );
                 }
               }
@@ -2672,8 +2744,7 @@ export default function App() {
     const replyText = lastAiReplyRef.current?.text || subtitleText.trim();
     if (!replyText) return;
 
-    const replayLang =
-      lastAiReplyRef.current?.lang || lockedLanguageRef.current || 'en-US';
+    const replayLang = resolveStrictTtsLanguageFromText(replyText);
     const replayEmotionId =
       lastAiReplyRef.current?.emotionId || currentEmotionRef.current;
     // Keep locked tender 18yo voice pitch and rate constant even on replay
@@ -2750,12 +2821,11 @@ export default function App() {
       applyEmotionState('activelistening');
       if (voiceModeRef.current === 'speech_recognition') {
         speechSyncRef.current.resumeRecognition(
-          lockedLanguageRef.current ||
-            resolveInitialSpeechHintLang({
-              nativeLanguage: nativeLanguageRef.current,
-              browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-              historyCount: historyRef.current.length,
-            })
+          resolveCallSttLang({
+            mode: callLangModeRef.current,
+            lockedLanguage: lockedLanguageRef.current,
+            browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+          })
         );
       }
     } else if (!isActiveRef.current) {
@@ -3027,6 +3097,82 @@ export default function App() {
         }}
       />
 
+      {/* Explicit Auto / RU / EN voice language switcher + compact call diagnostics bar */}
+      <div className="fixed top-[max(4.6rem,calc(env(safe-area-inset-top)+4.1rem))] left-4 sm:left-6 z-20 flex flex-col items-start gap-1.5 pointer-events-none">
+        <div
+          role="group"
+          aria-label="Voice language mode"
+          data-testid="call-lang-switcher"
+          className="pointer-events-auto inline-flex items-center rounded-full bg-black/58 backdrop-blur-xl border border-white/15 p-0.5 shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
+        >
+          {(['auto', 'ru', 'en'] as const).map((m) => {
+            const active = callLangMode === m;
+            const label = m === 'auto' ? 'Auto' : m.toUpperCase();
+            return (
+              <button
+                key={m}
+                type="button"
+                data-testid={`call-lang-btn-${m}`}
+                aria-pressed={active}
+                onClick={() => {
+                  callLangModeRef.current = m;
+                  setCallLangMode(m);
+                  const nextLang = resolveCallSttLang({
+                    mode: m,
+                    lastTranscript: callDiag.lastTranscript,
+                    lockedLanguage: m === 'ru' ? 'ru-RU' : m === 'en' ? 'en-US' : lockedLanguageRef.current,
+                    browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
+                  });
+                  if (m === 'ru') {
+                    lockedLanguageRef.current = 'ru-RU';
+                    setLockedLanguage('ru-RU');
+                  } else if (m === 'en') {
+                    lockedLanguageRef.current = 'en-US';
+                    setLockedLanguage('en-US');
+                  }
+                  speechSyncRef.current.setLanguage(nextLang);
+                  setCallDiag((prev) => ({ ...prev, sttLang: nextLang || 'auto', err: '' }));
+                  if (isActiveRef.current && statusRef.current === 'listening') {
+                    speechSyncRef.current.pauseRecognition('RECOVERING');
+                    window.setTimeout(() => {
+                      if (isActiveRef.current && statusRef.current === 'listening') {
+                        speechSyncRef.current.resumeRecognition(nextLang);
+                      }
+                    }, 180);
+                  }
+                }}
+                className={`min-h-[30px] px-2.5 rounded-full text-[11px] font-semibold tracking-wide transition-all cursor-pointer ${
+                  active
+                    ? 'bg-cyan-400/25 text-cyan-100 border border-cyan-300/40'
+                    : 'text-white/65 hover:text-white border border-transparent'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        {(isMicActive || callDiag.lastTranscript || callDiag.err) && (
+          <div
+            data-testid="call-diagnostics-bar"
+            className="pointer-events-none max-w-[min(92vw,420px)] px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur-md border border-white/10 font-mono text-[10px] leading-tight text-white/75 truncate shadow-[0_4px_14px_rgba(0,0,0,0.4)]"
+          >
+            <span>{callDiag.sttLang || 'auto'}</span>
+            <span className="text-white/35"> | </span>
+            <span className="text-white/90">{callDiag.lastTranscript || '-'}</span>
+            <span className="text-white/35"> | </span>
+            <span className="text-cyan-200">{callDiag.llmLang || '-'}</span>
+            <span className="text-white/35"> | </span>
+            <span className="text-emerald-200">{callDiag.ttsLang || '-'}</span>
+            <span className="text-white/35"> | </span>
+            <span className={callDiag.err ? 'text-amber-300' : 'text-white/45'}>
+              {callDiag.err || 'ok'}
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* Compact top notification shown when microphone is unavailable/denied/paused */}
       {micPermissionToast && !starsModalOpen && (
         <div
@@ -3163,12 +3309,86 @@ export default function App() {
         onSendMessage={handleSendChatMessage}
         onClearHistory={handleClearDeviceHistory}
         onDismissError={() => setChatError(null)}
-        onBeforeStartDictation={() => {
+        onBeforeStartDictation={async () => {
           stopFallbackAudio();
+          if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // ignore
+            }
+          }
           speechSyncRef.current.beginDictation();
+          setCallDiag((prev) => ({
+            ...prev,
+            err: speechSyncRef.current.getDiagnostics().lastError || '',
+          }));
+          // Yield a short tick so Android WebView releases the call mic before one-shot dictation starts
+          await new Promise((resolve) => window.setTimeout(resolve, 60));
         }}
         onAfterStopDictation={() => {
           speechSyncRef.current.endDictation();
+        }}
+        onServerTtsFallback={async (text, lang, signal) => {
+          const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
+          if (!sessionToken && !tgInitData && !telegramUserId) {
+            return {
+              ok: false,
+              error: lang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device',
+            };
+          }
+          try {
+            const res = await fetch('/api/tts', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+              },
+              signal,
+              body: JSON.stringify({
+                userId,
+                telegram_user_id: telegramUserId,
+                tgInitData,
+                text,
+                language: lang,
+                voiceName: NOVA_TENDER_VOICE_NAME,
+              }),
+            });
+            if (!res.ok) {
+              return {
+                ok: false,
+                error: lang === 'ru-RU' ? `No RU voice on device (HTTP ${res.status})` : `TTS HTTP ${res.status}`,
+              };
+            }
+            const data = (await res.json().catch(() => null)) as {
+              audioBase64?: string;
+              mimeType?: string;
+            } | null;
+            if (!data?.audioBase64) {
+              return {
+                ok: false,
+                error: lang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device',
+              };
+            }
+            const played = await playServerAudioBase64(
+              data.audioBase64,
+              data.mimeType || 'audio/wav',
+              () => !signal.aborted
+            );
+            return played
+              ? { ok: true }
+              : {
+                  ok: false,
+                  error: lang === 'ru-RU' ? 'No RU voice on device' : 'Audio playback blocked',
+                };
+          } catch (err) {
+            if (signal.aborted) return { ok: true };
+            const msg = err instanceof Error && err.message ? err.message : 'network';
+            return {
+              ok: false,
+              error: lang === 'ru-RU' ? `No RU voice on device (${msg})` : `TTS error (${msg})`,
+            };
+          }
         }}
       />
 

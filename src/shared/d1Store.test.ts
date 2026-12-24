@@ -767,8 +767,25 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
     };
     assert.equal(chatJson.ok, true);
     assert.equal(chatJson.lockedLanguage, 'en-US');
-    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: Russian (ru-RU))'));
     assert.ok(capturedSysPrompt.includes('Russian/Cyrillic -> Russian; English/Latin -> English'));
+
+    // Latin turn explicitly sends detectedLang='en' -> prompt locks strictly to English (en-US)
+    await handleEdgeApiRequest(
+      new Request('https://nova.example.workers.dev/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-nova-session': sessJson.sessionToken,
+        },
+        body: JSON.stringify({
+          textInput: 'Can we practice my interview answers?',
+          detectedLang: 'en',
+        }),
+      }),
+      env
+    );
+    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
   } finally {
     globalThis.fetch = originalFetch;
   }

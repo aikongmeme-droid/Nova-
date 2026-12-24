@@ -1447,6 +1447,38 @@ export function toShortVoiceLang(lang: string | null | undefined): string {
   return base || 'en';
 }
 
+export type CallLanguageMode = 'auto' | 'ru' | 'en';
+
+export function detectShortLangFromText(text: string | null | undefined): 'ru' | 'en' {
+  const raw = String(text || '');
+  return /[а-яА-ЯёЁ\u0400-\u04FF]/.test(raw) ? 'ru' : 'en';
+}
+
+/**
+ * Resolves the SpeechRecognition.lang hint for a call session according to Auto / RU / EN mode.
+ * In Auto mode, returns 'ru-RU' when Cyrillic was just heard (or browser is Russian),
+ * 'en-US' when Latin without Cyrillic was just heard, or '' (browser Auto) on fresh start.
+ */
+export function resolveCallSttLang(params: {
+  mode: CallLanguageMode;
+  lastTranscript?: string | null;
+  lockedLanguage?: string | null;
+  browserLanguage?: string | null;
+}): string {
+  if (params.mode === 'ru') return 'ru-RU';
+  if (params.mode === 'en') return 'en-US';
+  const text = String(params.lastTranscript || '').trim();
+  if (text) {
+    if (/[а-яА-ЯёЁ\u0400-\u04FF]/.test(text)) return 'ru-RU';
+    if (/[a-zA-Z]/.test(text)) return 'en-US';
+  }
+  const lockedBase = getBaseLang(params.lockedLanguage);
+  if (lockedBase === 'ru') return 'ru-RU';
+  const browserBase = getBaseLang(params.browserLanguage);
+  if (browserBase === 'ru') return 'ru-RU';
+  return '';
+}
+
 /**
  * Resolves the active reply/TTS language for a live RU+EN phone-call turn.
  * Priority:
