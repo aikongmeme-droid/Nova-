@@ -42,7 +42,7 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
     GROQ_API_KEY: 'single-groq-key',
   });
 
-  assert.equal(HISTORY_CONTEXT_LIMIT, 6);
+  assert.equal(HISTORY_CONTEXT_LIMIT, 10);
   assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
@@ -156,20 +156,20 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
-test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
-  const tenMessages = Array.from({ length: 10 }, (_, idx) => ({
+test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 10, and supports omitHistoryBlock', () => {
+  const twelveMessages = Array.from({ length: 12 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${String(idx + 1).padStart(2, '0')}`,
   }));
   const voicePrompt = buildNovaSystemInstruction({
     memories: [],
-    recentMessages: tenMessages,
+    recentMessages: twelveMessages,
     lastTopic: 'London trip prep',
     isLiveVoice: false,
   });
   const noDupHistoryPrompt = buildNovaSystemInstruction({
     memories: [],
-    recentMessages: tenMessages,
+    recentMessages: twelveMessages,
     isLiveVoice: false,
     omitHistoryBlock: true,
   });
@@ -182,11 +182,11 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
-  assert.ok(!voicePrompt.includes('MSG_04'));
-  assert.ok(voicePrompt.includes('MSG_05'));
-  assert.ok(voicePrompt.includes('MSG_10'));
+  assert.ok(!voicePrompt.includes('MSG_02'));
+  assert.ok(voicePrompt.includes('MSG_03'));
+  assert.ok(voicePrompt.includes('MSG_12'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
-  assert.ok(!noDupHistoryPrompt.includes('MSG_10'));
+  assert.ok(!noDupHistoryPrompt.includes('MSG_12'));
   const step2Prompt = buildNovaSystemInstruction({
     memories: [],
     recentMessages: [

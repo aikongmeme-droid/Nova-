@@ -3,24 +3,19 @@ import { extractNumericTelegramUserId } from '../shared/telegramStars';
 import type {
   HistoryMessage,
   MemoryFact,
-  MinuteLedgerItem,
-  PaymentHistoryItem,
 } from '../shared/userStateTypes';
 
+/**
+ * Lightweight device snapshot strictly for UI preferences and memory hints.
+ * Balance, minute limits, payments, and minute ledger are NEVER persisted in
+ * localStorage or IndexedDB — the hosting backend is their sole source of truth.
+ */
 export interface LocalUserStateSnapshot {
   userId: string;
   telegram_user_id: string | null;
-  balance: {
-    freeSecondsRemaining: number;
-    paidSecondsRemaining: number;
-    totalSecondsRemaining: number;
-    nextFreeResetAt?: number;
-    secondsUntilDailyReset?: number;
-  };
+  /** Optional one-time read of legacy localStorage history for migration into IndexedDB only. */
   history: HistoryMessage[];
   memories: MemoryFact[];
-  payments: PaymentHistoryItem[];
-  minuteLedger: MinuteLedgerItem[];
   settings: {
     memoryEnabled: boolean;
     subtitlesEnabled: boolean;
@@ -43,37 +38,64 @@ function getStorageKey(rawUserId: string): string {
 export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | null {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(getStorageKey(rawUserId));
+    const key = getStorageKey(rawUserId);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<LocalUserStateSnapshot>;
-    if (!parsed || typeof parsed !== 'object' || !parsed.balance) {
+    const parsed = JSON.parse(raw) as Partial<LocalUserStateSnapshot> & {
+      balance?: unknown;
+      payments?: unknown;
+      minuteLedger?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object') {
       return null;
     }
+
+    // Actively purge legacy billing/limit/payment fields from device localStorage
+    if ('balance' in parsed || 'payments' in parsed || 'minuteLedger' in parsed) {
+      const sanitized = {
+        userId: typeof parsed.userId === 'string' ? parsed.userId : rawUserId,
+        telegram_user_id:
+          typeof parsed.telegram_user_id === 'string'
+            ? parsed.telegram_user_id
+            : extractNumericTelegramUserId(rawUserId),
+        memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
+        settings: parsed.settings
+          ? {
+              ...parsed.settings,
+              lockedLanguage: parsed.settings.lockedLanguage ?? null,
+            }
+          : {
+              memoryEnabled: true,
+              subtitlesEnabled: true,
+              lockedLanguage: null,
+              personalityArchetype: 'adaptive' as PersonalityArchetypeId,
+              personalityTraits: {
+                warmth: 65,
+                playfulness: 55,
+                curiosity: 70,
+                energy: 60,
+                interactionsCount: 0,
+              },
+            },
+        lastTopic: typeof parsed.lastTopic === 'string' ? parsed.lastTopic : null,
+        updatedAt: Number(parsed.updatedAt) || Date.now(),
+      };
+      try {
+        window.localStorage.setItem(key, JSON.stringify(sanitized));
+      } catch {
+        // ignore storage errors
+      }
+    }
+
     return {
       userId: typeof parsed.userId === 'string' ? parsed.userId : rawUserId,
       telegram_user_id:
         typeof parsed.telegram_user_id === 'string'
           ? parsed.telegram_user_id
           : extractNumericTelegramUserId(rawUserId),
-      balance: {
-        freeSecondsRemaining: Math.max(0, Number(parsed.balance.freeSecondsRemaining) || 0),
-        paidSecondsRemaining: Math.max(0, Number(parsed.balance.paidSecondsRemaining) || 0),
-        totalSecondsRemaining: Math.max(0, Number(parsed.balance.totalSecondsRemaining) || 0),
-        nextFreeResetAt:
-          typeof parsed.balance.nextFreeResetAt === 'number' &&
-          Number.isFinite(parsed.balance.nextFreeResetAt)
-            ? parsed.balance.nextFreeResetAt
-            : undefined,
-        secondsUntilDailyReset:
-          typeof parsed.balance.secondsUntilDailyReset === 'number' &&
-          Number.isFinite(parsed.balance.secondsUntilDailyReset)
-            ? Math.max(0, Math.floor(parsed.balance.secondsUntilDailyReset))
-            : undefined,
-      },
+      // Only returned transiently for lossless migration into IndexedDB
       history: Array.isArray(parsed.history) ? parsed.history.slice(-LOCAL_CHAT_HISTORY_LIMIT) : [],
       memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 100) : [],
-      payments: Array.isArray(parsed.payments) ? parsed.payments.slice(0, 300) : [],
-      minuteLedger: Array.isArray(parsed.minuteLedger) ? parsed.minuteLedger.slice(0, 500) : [],
       settings: parsed.settings
         ? {
             ...parsed.settings,
@@ -100,24 +122,16 @@ export function loadLocalUserState(rawUserId: string): LocalUserStateSnapshot | 
   }
 }
 
-export function saveLocalUserState(snapshot: LocalUserStateSnapshot): void {
+export function saveLocalUserState(snapshot: Omit<LocalUserStateSnapshot, 'history'> & { history?: HistoryMessage[] }): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    const trimmed: LocalUserStateSnapshot = {
+    // STRICT: Never store balance, free/paid limits, payments, minuteLedger, or chat transcripts in localStorage.
+    // Billing lives exclusively on the server; chat transcripts live exclusively in IndexedDB.
+    const trimmed = {
       userId: snapshot.userId,
       telegram_user_id:
         snapshot.telegram_user_id ?? extractNumericTelegramUserId(snapshot.userId),
-      balance: {
-        freeSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.freeSecondsRemaining)),
-        paidSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.paidSecondsRemaining)),
-        totalSecondsRemaining: Math.max(0, Math.floor(snapshot.balance.totalSecondsRemaining)),
-        nextFreeResetAt: snapshot.balance.nextFreeResetAt,
-        secondsUntilDailyReset: snapshot.balance.secondsUntilDailyReset,
-      },
-      history: snapshot.history.slice(-LOCAL_CHAT_HISTORY_LIMIT),
       memories: snapshot.memories.slice(0, 100),
-      payments: snapshot.payments.slice(0, 300),
-      minuteLedger: snapshot.minuteLedger.slice(0, 500),
       settings: snapshot.settings,
       lastTopic: snapshot.lastTopic ?? null,
       updatedAt: snapshot.updatedAt || Date.now(),
@@ -178,4 +192,3 @@ export function mergeChatHistoryLocally(
     .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.id || 0) - (b.id || 0))
     .slice(-maxItems);
 }
-

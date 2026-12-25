@@ -256,35 +256,13 @@ export function selectStrictVoiceForTextLang<T extends VoiceLike>(
 }
 
 export function selectNativeFemaleVoice(
-  bcp47: string,
-  preloadedVoices?: readonly SpeechSynthesisVoice[],
-  lockedVoiceURI?: string | null
-): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    return null;
-  }
-  const liveVoices = window.speechSynthesis.getVoices();
-  const voices = liveVoices.length > 0 ? liveVoices : (preloadedVoices ?? []);
-  const targetBase = normalizeVoiceBaseLang(bcp47);
-  if (targetBase === 'ru' || targetBase === 'en') {
-    return selectStrictVoiceForTextLang(
-      voices,
-      targetBase === 'ru' ? 'ru-RU' : 'en-US',
-      lockedVoiceURI
-    );
-  }
-  if (lockedVoiceURI && voices.length > 0) {
-    const exactLocked = voices.find((v) => {
-      const vUri = (v as { voiceURI?: string }).voiceURI || v.name;
-      if (vUri !== lockedVoiceURI && v.name !== lockedVoiceURI) return false;
-      const vBase = normalizeVoiceBaseLang(v.lang);
-      return !targetBase || !vBase || vBase === targetBase;
-    });
-    if (exactLocked) {
-      return exactLocked;
-    }
-  }
-  return selectBestCompatibleVoice(voices, bcp47);
+  _bcp47: string,
+  _preloadedVoices?: readonly VoiceLike[],
+  _lockedVoiceURI?: string | null
+): null {
+  // Browser SpeechSynthesis and system voices are completely disabled.
+  // All TTS is synthesized strictly via POST /api/tts (Edge Neural MP3).
+  return null;
 }
 
 export interface SpeechSpeakResult {
@@ -395,80 +373,13 @@ function unlockSharedFallbackAudioOnTap(): void {
   }
 }
 
-let cachedGlobalVoices: SpeechSynthesisVoice[] = [];
-let globalVoicesListenerAttached = false;
-
-function readAndCacheLiveVoices(): SpeechSynthesisVoice[] {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    return cachedGlobalVoices;
-  }
-  try {
-    const live = window.speechSynthesis.getVoices();
-    if (Array.isArray(live) && live.length > 0) {
-      cachedGlobalVoices = live;
-    }
-  } catch {
-    // keep cached voices
-  }
-  return cachedGlobalVoices;
-}
-
 export function ensureGlobalVoicesListener(): void {
-  if (globalVoicesListenerAttached) return;
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  globalVoicesListenerAttached = true;
-  const sync = () => {
-    readAndCacheLiveVoices();
-  };
-  try {
-    if (typeof window.speechSynthesis.addEventListener === 'function') {
-      window.speechSynthesis.addEventListener('voiceschanged', sync);
-    } else if ('onvoiceschanged' in window.speechSynthesis) {
-      const prev = window.speechSynthesis.onvoiceschanged;
-      window.speechSynthesis.onvoiceschanged = (ev: Event) => {
-        sync();
-        if (typeof prev === 'function') {
-          prev.call(window.speechSynthesis, ev);
-        }
-      };
-    }
-  } catch {
-    // ignore restricted WebView listener errors
-  }
+  // Disabled: browser SpeechSynthesis / getVoices() is completely removed.
 }
 
-/**
- * Waits for speechSynthesis voices to populate (Android / Chrome / Telegram WebView
- * frequently return an empty array until `voiceschanged` fires) and caches the result.
- */
-export function waitForVoicesReady(
-  timeoutMs = DEFAULT_VOICES_WAIT_TIMEOUT_MS
-): Promise<SpeechSynthesisVoice[]> {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    return Promise.resolve([]);
-  }
-  ensureGlobalVoicesListener();
-  const initial = readAndCacheLiveVoices();
-  if (initial.length > 0) {
-    return Promise.resolve(initial);
-  }
-
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      window.speechSynthesis.removeEventListener?.('voiceschanged', finish);
-      resolve(readAndCacheLiveVoices());
-    };
-    const timer = window.setTimeout(finish, Math.max(80, Math.min(2000, timeoutMs)));
-    try {
-      window.speechSynthesis.addEventListener?.('voiceschanged', finish, { once: true });
-    } catch {
-      // timeout handles resolution cleanly
-    }
-  });
+export function waitForVoicesReady(_timeoutMs = DEFAULT_VOICES_WAIT_TIMEOUT_MS): Promise<VoiceLike[]> {
+  // Disabled: browser SpeechSynthesis / getVoices() is completely removed.
+  return Promise.resolve([]);
 }
 
 /**
@@ -691,8 +602,6 @@ export class SpeechSyncController {
   private isSpeakingNow = false;
   private externalSpeaking = false;
 
-  private cachedVoices: SpeechSynthesisVoice[] = [];
-  private voicesListenerAttached = false;
   private lockedDeviceVoiceURI: string | null = null;
   private lockedDeviceVoiceLang: string | null = null;
   private lockedDeviceVoicesByLang = new Map<string, string>();
@@ -708,60 +617,20 @@ export class SpeechSyncController {
         this.lockedDeviceVoicesByLang.set(base, saved.deviceVoiceURI);
       }
     }
-    this.ensureVoicesPreloaded();
   }
 
   public getLockedVoiceURI(): string | null {
     return this.lockedDeviceVoiceURI;
   }
 
-  public getAvailableVoices(): SpeechSynthesisVoice[] {
-    this.ensureVoicesPreloaded();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        const live = window.speechSynthesis.getVoices();
-        if (Array.isArray(live) && live.length > 0) {
-          this.cachedVoices = live;
-          return live;
-        }
-      } catch {
-        // ignore read failure
-      }
-    }
-    return this.cachedVoices;
+  public getAvailableVoices(): VoiceLike[] {
+    // Browser SpeechSynthesis / getVoices() is completely removed.
+    return [];
   }
 
-  public ensureVoicesPreloaded(): SpeechSynthesisVoice[] {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      return this.cachedVoices;
-    }
-    try {
-      const syncVoices = () => {
-        try {
-          const loaded = window.speechSynthesis.getVoices();
-          if (Array.isArray(loaded) && loaded.length > 0) {
-            this.cachedVoices = loaded;
-          }
-        } catch {
-          // ignore voice read errors
-        }
-      };
-      syncVoices();
-      if (!this.voicesListenerAttached) {
-        this.voicesListenerAttached = true;
-        window.speechSynthesis.addEventListener?.('voiceschanged', syncVoices);
-        const existingHandler = window.speechSynthesis.onvoiceschanged;
-        window.speechSynthesis.onvoiceschanged = (ev) => {
-          syncVoices();
-          if (typeof existingHandler === 'function') {
-            existingHandler.call(window.speechSynthesis, ev);
-          }
-        };
-      }
-    } catch {
-      // ignore synthesis warmup errors
-    }
-    return this.cachedVoices;
+  public ensureVoicesPreloaded(): VoiceLike[] {
+    // Browser SpeechSynthesis / getVoices() is completely removed.
+    return [];
   }
 
   public unlockAudioOnTap(): void {

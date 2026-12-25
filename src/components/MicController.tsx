@@ -96,52 +96,48 @@ export function MicController({
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-4 sm:px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] pointer-events-none">
-      {/* Bright green (#00FF66) high-contrast subtitles with dark semi-transparent backing */}
+      {/* Pure floating bright green (#00FF66) subtitles — NO background box, NO border, NO card */}
       {showSubtitleStage && (
         <div
           data-testid="subtitle-bubble"
           aria-live="polite"
           className="pointer-events-none mb-5 w-full max-w-xl flex flex-col items-center text-center transition-opacity duration-300 ease-out"
         >
-          {(trimmedUser || visibleNovaWindow || ttsError) && (
-            <div className="max-w-full rounded-2xl bg-black/78 backdrop-blur-md border border-[#00FF66]/30 px-4 py-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.88),0_0_20px_rgba(0,255,102,0.12)]">
-              {trimmedUser && (
-                <p
-                  data-testid="subtitle-user-line"
-                  style={{
-                    textShadow: '0 1px 4px rgba(0,0,0,0.95), 0 0 10px rgba(0,0,0,0.8)',
-                  }}
-                  className="mb-1 text-[13px] sm:text-[14px] font-semibold italic tracking-[0.01em] text-[#b8ffd4] leading-snug line-clamp-1"
-                >
-                  {trimmedUser}
-                </p>
-              )}
+          {trimmedUser && (
+            <p
+              data-testid="subtitle-user-line"
+              style={{
+                textShadow: '0 1px 3px rgba(0,0,0,0.95), 0 0 8px rgba(0,0,0,0.75)',
+              }}
+              className="mb-1 text-[13px] sm:text-[14px] font-semibold italic tracking-[0.01em] text-[#b8ffd4] leading-snug line-clamp-1"
+            >
+              {trimmedUser}
+            </p>
+          )}
 
-              {visibleNovaWindow && (
-                <p
-                  data-testid="subtitle-nova-line"
-                  style={{
-                    color: '#00FF66',
-                    textShadow:
-                      '0 2px 6px rgba(0,0,0,0.98), 0 1px 2px rgba(0,0,0,1), 0 0 14px rgba(0,255,102,0.38)',
-                  }}
-                  className="text-[19px] sm:text-[23px] font-bold tracking-[0.005em] leading-[1.34] text-balance line-clamp-3"
-                >
-                  {visibleNovaWindow}
-                </p>
-              )}
+          {visibleNovaWindow && (
+            <p
+              data-testid="subtitle-nova-line"
+              style={{
+                color: '#00FF66',
+                textShadow:
+                  '0 1px 3px rgba(0,0,0,0.96), 0 2px 6px rgba(0,0,0,0.88)',
+              }}
+              className="text-[19px] sm:text-[23px] font-bold tracking-[0.005em] leading-[1.34] text-balance line-clamp-3"
+            >
+              {visibleNovaWindow}
+            </p>
+          )}
 
-              {ttsError && (
-                <p
-                  role="status"
-                  data-testid="subtitle-tts-error"
-                  style={{ textShadow: '0 1px 6px rgba(0,0,0,0.95)' }}
-                  className="mt-1.5 text-[12px] font-semibold text-[#9effc5]"
-                >
-                  {ttsError}
-                </p>
-              )}
-            </div>
+          {ttsError && (
+            <p
+              role="status"
+              data-testid="subtitle-tts-error"
+              style={{ textShadow: '0 1px 4px rgba(0,0,0,0.96)' }}
+              className="mt-1.5 text-[12px] font-semibold text-[#9effc5]"
+            >
+              {ttsError}
+            </p>
           )}
 
           {showReplayAction && needsTapToHear && (
@@ -151,8 +147,8 @@ export function MicController({
                 onClick={onReplaySubtitle}
                 data-testid="subtitle-replay-button"
                 data-tap-to-hear="true"
-                style={{ textShadow: '0 1px 6px rgba(0,0,0,0.9)' }}
-                className="min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#00FF66] bg-black/75 border border-[#00FF66]/45 hover:bg-[#00FF66]/18 shadow-[0_8px_22px_rgba(0,0,0,0.7)] transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66]"
+                style={{ textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}
+                className="min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#00FF66] bg-black/55 border border-[#00FF66]/45 hover:bg-[#00FF66]/18 transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66]"
               >
                 <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Tap to hear</span>

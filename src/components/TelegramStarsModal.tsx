@@ -98,11 +98,9 @@ export function TelegramStarsModal({
   sessionToken,
   tzOffsetMinutes,
   paidSecondsRemaining,
-  preferredLang = null,
   onClose,
   onPaymentConfirmed,
 }: TelegramStarsModalProps) {
-  const isRu = /^ru/i.test(preferredLang || '');
   const [packages, setPackages] = useState<readonly StarPackage[]>(STAR_PACKAGES);
   const [selectedPackageId, setSelectedPackageId] = useState<StarPackageId>('pack_50');
   const [botConfigured, setBotConfigured] = useState<boolean | null>(null);
@@ -205,11 +203,7 @@ export function TelegramStarsModal({
   }, []);
 
   const verifyOrderOnServer = useCallback(
-    async (
-      orderId: string,
-      attempt = 0,
-      maxAttempts = 4
-    ): Promise<boolean> => {
+    async (orderId: string, attempt = 0, maxAttempts = 4): Promise<boolean> => {
       if (!mountedRef.current) return false;
       setPhase('verifying');
 
@@ -223,7 +217,7 @@ export function TelegramStarsModal({
       let serverError: string | null = null;
 
       try {
-        // 1. Check webhook-backed order status endpoint first
+        // 1. Check webhook-backed order status endpoint on the hosting backend
         const statusQuery = new URLSearchParams({
           userId,
           tzOffsetMinutes: String(tzOffsetMinutes),
@@ -268,9 +262,7 @@ export function TelegramStarsModal({
           }
         }
       } catch {
-        serverError = isRu
-          ? 'Не удалось проверить статус оплаты. Попробуйте ещё раз.'
-          : 'Could not verify payment status yet. Please try again.';
+        serverError = 'Could not verify payment status yet. Please try again.';
       }
 
       if (!mountedRef.current) return false;
@@ -278,11 +270,7 @@ export function TelegramStarsModal({
       if (confirmed) {
         clearPollTimer();
         setPhase('paid');
-        setMessage(
-          isRu
-            ? 'Оплата подтверждена! Минуты успешно начислены на ваш баланс.'
-            : 'Payment confirmed! Minutes have been added to your balance.'
-        );
+        setMessage('Payment confirmed! Minutes have been added to your server balance.');
         if (nextPaidSeconds !== null) {
           onPaymentConfirmed(nextPaidSeconds, orderId);
         } else {
@@ -292,11 +280,7 @@ export function TelegramStarsModal({
       }
 
       if (attempt < maxAttempts) {
-        setMessage(
-          isRu
-            ? 'Ожидаем подтверждение оплаты от Telegram...'
-            : 'Waiting for Telegram payment confirmation...'
-        );
+        setMessage('Waiting for Telegram payment confirmation...');
         clearPollTimer();
         pollTimerRef.current = window.setTimeout(() => {
           void verifyOrderOnServer(orderId, attempt + 1, maxAttempts);
@@ -307,16 +291,13 @@ export function TelegramStarsModal({
       setPhase('pending');
       setMessage(
         serverError ||
-          (isRu
-            ? 'Платёж ещё не подтверждён сервером. Минуты начислятся только после подтверждения от Telegram.'
-            : 'Payment is not confirmed by the server yet. Minutes are credited only after Telegram confirms it.')
+          'Payment is not confirmed by the server yet. Minutes are credited only after Telegram confirms it.'
       );
       return false;
     },
     [
       clearPollTimer,
       extractPaidSeconds,
-      isRu,
       onPaymentConfirmed,
       paidSecondsRemaining,
       sessionToken,
@@ -355,11 +336,7 @@ export function TelegramStarsModal({
 
       if (res.status === 401) {
         setPhase('error');
-        setMessage(
-          isRu
-            ? 'Сессия истекла. Обновите страницу и повторите попытку.'
-            : 'Session expired. Please reload and try again.'
-        );
+        setMessage('Session expired. Please reload and try again.');
         return;
       }
 
@@ -367,9 +344,7 @@ export function TelegramStarsModal({
         setBotConfigured(false);
         setPhase('error');
         setMessage(
-          isRu
-            ? 'Оплата Telegram Stars временно недоступна: на сервере не настроен TELEGRAM_BOT_TOKEN.'
-            : 'Telegram Stars checkout is unavailable: TELEGRAM_BOT_TOKEN is not configured on the server.'
+          'Telegram Stars checkout is unavailable: TELEGRAM_BOT_TOKEN is not configured on the server.'
         );
         return;
       }
@@ -379,12 +354,7 @@ export function TelegramStarsModal({
 
       if (!res.ok || !data?.ok || !isSafeTelegramInvoiceUrl(rawInvoiceUrl) || !orderId) {
         setPhase('error');
-        setMessage(
-          data?.error ||
-            (isRu
-              ? 'Не удалось создать счёт Telegram Stars. Попробуйте снова.'
-              : 'Failed to create Telegram Stars invoice. Please try again.')
-        );
+        setMessage(data?.error || 'Failed to create Telegram Stars invoice. Please try again.');
         return;
       }
 
@@ -395,11 +365,7 @@ export function TelegramStarsModal({
       const tg = getTelegramWebApp();
       if (typeof tg?.openInvoice === 'function') {
         setPhase('invoice_open');
-        setMessage(
-          isRu
-            ? 'Подтвердите оплату в окне Telegram Stars...'
-            : 'Confirm payment in the Telegram Stars sheet...'
-        );
+        setMessage('Confirm payment in the Telegram Stars sheet...');
         try {
           tg.openInvoice(invoiceUrl, (invoiceStatus: string) => {
             if (!mountedRef.current) return;
@@ -409,43 +375,23 @@ export function TelegramStarsModal({
             } else if (normalized === 'cancelled') {
               clearPollTimer();
               setPhase('cancelled');
-              setMessage(
-                isRu
-                  ? 'Оплата отменена. Минуты не списаны и не начислены.'
-                  : 'Payment cancelled. No minutes were charged or credited.'
-              );
+              setMessage('Payment cancelled. No minutes were charged or credited.');
             } else if (normalized === 'failed') {
               clearPollTimer();
               setPhase('failed');
-              setMessage(
-                isRu
-                  ? 'Ошибка оплаты в Telegram. Попробуйте ещё раз.'
-                  : 'Telegram payment failed. Please try again.'
-              );
+              setMessage('Telegram payment failed. Please try again.');
             } else if (normalized === 'pending') {
               setPhase('pending');
-              setMessage(
-                isRu
-                  ? 'Платёж в обработке. Проверяем подтверждение от сервера...'
-                  : 'Payment is pending. Checking server confirmation...'
-              );
+              setMessage('Payment is pending. Checking server confirmation...');
               void verifyOrderOnServer(orderId, 0, 6);
             } else {
               setPhase('pending');
-              setMessage(
-                isRu
-                  ? 'Окно оплаты закрыто. Нажмите «Проверить оплату», если вы оплатили счёт.'
-                  : 'Invoice closed. Tap "Check payment" if you completed the transfer.'
-              );
+              setMessage('Invoice closed. Tap "Check payment status" if you completed the transfer.');
             }
           });
         } catch {
           setPhase('awaiting_external');
-          setMessage(
-            isRu
-              ? 'Откройте счёт по ссылке ниже, затем нажмите «Проверить оплату».'
-              : 'Open the invoice link below, then tap "Check payment".'
-          );
+          setMessage('Open the invoice link below, then tap "Check payment status".');
         }
         return;
       }
@@ -453,22 +399,15 @@ export function TelegramStarsModal({
       // Outside Telegram Mini App: show safe Telegram invoice link without window.open
       setPhase('awaiting_external');
       setMessage(
-        isRu
-          ? 'Счёт создан. Откройте его в Telegram для оплаты звёздами, затем нажмите «Проверить оплату».'
-          : 'Invoice created. Open it in Telegram to pay with Stars, then tap "Check payment".'
+        'Invoice created. Open it in Telegram to pay with Stars, then tap "Check payment status".'
       );
     } catch {
       if (!mountedRef.current) return;
       setPhase('error');
-      setMessage(
-        isRu
-          ? 'Ошибка сети при создании счёта Telegram Stars.'
-          : 'Network error while creating Telegram Stars invoice.'
-      );
+      setMessage('Network error while creating Telegram Stars invoice.');
     }
   }, [
     clearPollTimer,
-    isRu,
     selectedPackageId,
     sessionToken,
     telegramUserId,
@@ -519,7 +458,7 @@ export function TelegramStarsModal({
                 id="telegram-stars-modal-title"
                 className="text-base font-bold tracking-tight text-white leading-tight"
               >
-                {isRu ? 'Купить минуты' : 'Buy Minutes'}
+                Buy Minutes
               </h2>
               <p className="text-[11px] font-medium text-emerald-200/80">
                 Telegram Stars (XTR)
@@ -530,7 +469,7 @@ export function TelegramStarsModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label={isRu ? 'Закрыть' : 'Close'}
+            aria-label="Close"
             data-testid="stars-modal-close"
             className="w-9 h-9 rounded-full bg-white/8 hover:bg-white/16 text-white/75 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
           >
@@ -540,11 +479,9 @@ export function TelegramStarsModal({
 
         {/* Body */}
         <div className="px-5 py-4 space-y-4">
-          {/* Paid balance summary inside modal only */}
+          {/* Server-verified paid balance summary */}
           <div className="flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-black/45 border border-white/10 text-xs">
-            <span className="text-white/70 font-medium">
-              {isRu ? 'Купленные минуты' : 'Purchased minutes'}
-            </span>
+            <span className="text-white/70 font-medium">Purchased minutes</span>
             <span
               data-testid="stars-modal-paid-balance"
               className="font-bold text-[#00FF66] tracking-wide"
@@ -553,7 +490,7 @@ export function TelegramStarsModal({
             </span>
           </div>
 
-          {/* Real bot configuration notice */}
+          {/* Bot configuration notice */}
           {!loadingConfig && botConfigured === false && (
             <div
               role="status"
@@ -562,9 +499,7 @@ export function TelegramStarsModal({
             >
               <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
               <span>
-                {isRu
-                  ? 'Бот для оплаты ещё не подключён: задайте TELEGRAM_BOT_TOKEN на сервере. Тестовые начисления отключены.'
-                  : 'Payment bot is not connected yet: set TELEGRAM_BOT_TOKEN on the server. Fake credits are disabled.'}
+                Payment bot is not connected yet: set TELEGRAM_BOT_TOKEN on the server. Fake credits are disabled.
               </span>
             </div>
           )}
@@ -644,17 +579,17 @@ export function TelegramStarsModal({
                   className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-100 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{isRu ? 'Открыть счёт в Telegram' : 'Open Invoice in Telegram'}</span>
+                  <span>Open Invoice in Telegram</span>
                 </a>
                 <button
                   type="button"
                   onClick={() => void handleCopyInvoice()}
-                  aria-label={isRu ? 'Скопировать ссылку' : 'Copy link'}
+                  aria-label="Copy link"
                   data-testid="stars-copy-invoice-button"
                   className="min-h-[42px] px-3 rounded-xl bg-white/10 hover:bg-white/18 border border-white/15 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
                 >
                   <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{copiedLink ? (isRu ? 'Ок' : 'Copied') : ''}</span>
+                  <span>{copiedLink ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
               {activeOrderId && (
@@ -665,7 +600,7 @@ export function TelegramStarsModal({
                   className="w-full min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/15 border border-emerald-400/35 text-[#00FF66] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                 >
                   <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{isRu ? 'Проверить оплату' : 'Check payment status'}</span>
+                  <span>Check payment status</span>
                 </button>
               )}
             </div>
@@ -682,32 +617,18 @@ export function TelegramStarsModal({
             {isBusy ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-                <span>
-                  {phase === 'verifying'
-                    ? isRu
-                      ? 'Проверяем оплату...'
-                      : 'Verifying...'
-                    : isRu
-                      ? 'Создаём счёт...'
-                      : 'Creating invoice...'}
-                </span>
+                <span>{phase === 'verifying' ? 'Verifying...' : 'Creating invoice...'}</span>
               </>
             ) : (
               <>
                 <Star className="w-4 h-4 fill-[#0c120d] shrink-0" aria-hidden="true" />
-                <span>
-                  {isRu
-                    ? `Оплатить ${selectedPkg?.stars ?? 50}★ (+${selectedPkg?.minutes ?? 50} мин)`
-                    : `Pay ${selectedPkg?.stars ?? 50}★ (+${selectedPkg?.minutes ?? 50}m)`}
-                </span>
+                <span>{`Pay ${selectedPkg?.stars ?? 50}★ (+${selectedPkg?.minutes ?? 50}m)`}</span>
               </>
             )}
           </button>
 
           <p className="text-center text-[10px] text-white/50 leading-snug">
-            {isRu
-              ? 'Минуты начисляются только после подтверждения оплаты сервером Telegram.'
-              : 'Minutes are credited only after Telegram server payment confirmation.'}
+            Minutes are credited only after Telegram server payment confirmation.
           </p>
         </div>
       </div>

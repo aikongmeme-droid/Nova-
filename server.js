@@ -259,7 +259,7 @@ var PRIMARY_GEMINI_TIMEOUT_MS = 2e3;
 var FALLBACK_GEMINI_TIMEOUT_MS = 2e3;
 var PRIMARY_TTS_TIMEOUT_MS = 5500;
 var FALLBACK_TTS_TIMEOUT_MS = 5500;
-var HISTORY_CONTEXT_LIMIT = 6;
+var HISTORY_CONTEXT_LIMIT = 10;
 var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 180;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
@@ -1213,6 +1213,258 @@ async function probeAvailableFreeModels(env, options) {
   cachedProbeResult = result;
   cachedProbeKeyFingerprint = fp;
   return result;
+}
+
+// server/edgeTts.ts
+import { createHash, randomBytes } from "node:crypto";
+import { WebSocket } from "ws";
+
+// src/shared/edgeTtsVoices.ts
+var EDGE_TTS_RU_VOICE = "ru-RU-SvetlanaNeural";
+var EDGE_TTS_EN_VOICE = "en-US-AriaNeural";
+var EDGE_TTS_OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3";
+var FIXED_FEMALE_NEURAL_VOICES = {
+  ru: { lang: "ru-RU", voice: EDGE_TTS_RU_VOICE },
+  en: { lang: "en-US", voice: EDGE_TTS_EN_VOICE },
+  uk: { lang: "uk-UA", voice: "uk-UA-PolinaNeural" },
+  be: { lang: "ru-RU", voice: EDGE_TTS_RU_VOICE },
+  kk: { lang: "kk-KZ", voice: "kk-KZ-AigulNeural" },
+  uz: { lang: "uz-UZ", voice: "uz-UZ-MadinaNeural" },
+  az: { lang: "az-AZ", voice: "az-AZ-BanuNeural" },
+  de: { lang: "de-DE", voice: "de-DE-KatjaNeural" },
+  fr: { lang: "fr-FR", voice: "fr-FR-DeniseNeural" },
+  es: { lang: "es-ES", voice: "es-ES-ElviraNeural" },
+  it: { lang: "it-IT", voice: "it-IT-ElsaNeural" },
+  pt: { lang: "pt-BR", voice: "pt-BR-FranciscaNeural" },
+  pl: { lang: "pl-PL", voice: "pl-PL-ZofiaNeural" },
+  tr: { lang: "tr-TR", voice: "tr-TR-EmelNeural" },
+  nl: { lang: "nl-NL", voice: "nl-NL-ColetteNeural" },
+  sv: { lang: "sv-SE", voice: "sv-SE-SofieNeural" },
+  da: { lang: "da-DK", voice: "da-DK-ChristelNeural" },
+  nb: { lang: "nb-NO", voice: "nb-NO-PernilleNeural" },
+  no: { lang: "nb-NO", voice: "nb-NO-PernilleNeural" },
+  fi: { lang: "fi-FI", voice: "fi-FI-NooraNeural" },
+  cs: { lang: "cs-CZ", voice: "cs-CZ-VlastaNeural" },
+  sk: { lang: "sk-SK", voice: "sk-SK-ViktoriaNeural" },
+  ro: { lang: "ro-RO", voice: "ro-RO-AlinaNeural" },
+  bg: { lang: "bg-BG", voice: "bg-BG-KalinaNeural" },
+  el: { lang: "el-GR", voice: "el-GR-AthinaNeural" },
+  he: { lang: "he-IL", voice: "he-IL-HilaNeural" },
+  ar: { lang: "ar-SA", voice: "ar-SA-ZariyahNeural" },
+  fa: { lang: "fa-IR", voice: "fa-IR-DilaraNeural" },
+  ur: { lang: "ur-PK", voice: "ur-PK-UzmaNeural" },
+  hi: { lang: "hi-IN", voice: "hi-IN-SwaraNeural" },
+  zh: { lang: "zh-CN", voice: "zh-CN-XiaoxiaoNeural" },
+  ja: { lang: "ja-JP", voice: "ja-JP-NanamiNeural" },
+  ko: { lang: "ko-KR", voice: "ko-KR-SunHiNeural" },
+  id: { lang: "id-ID", voice: "id-ID-GadisNeural" },
+  ms: { lang: "ms-MY", voice: "ms-MY-YasminNeural" },
+  vi: { lang: "vi-VN", voice: "vi-VN-HoaiMyNeural" },
+  th: { lang: "th-TH", voice: "th-TH-PremwadeeNeural" },
+  ka: { lang: "ka-GE", voice: "ka-GE-EkaNeural" },
+  hy: { lang: "hy-AM", voice: "hy-AM-AnahitNeural" }
+};
+var CYRILLIC_RE = /[\u0400-\u04FF]/;
+var UKRAINIAN_HINT_RE = /[іїєґІЇЄҐ]/;
+var KAZAKH_HINT_RE = /[әғқңөұүһӘҒҚҢӨҰҮҺ]/;
+var CJK_RE = /[\u4E00-\u9FFF]/;
+var HIRAGANA_KATAKANA_RE = /[\u3040-\u30FF]/;
+var HANGUL_RE = /[\uAC00-\uD7AF]/;
+var ARABIC_RE = /[\u0600-\u06FF]/;
+var HEBREW_RE = /[\u0590-\u05FF]/;
+var DEVANAGARI_RE = /[\u0900-\u097F]/;
+var THAI_RE = /[\u0E00-\u0E7F]/;
+var GREEK_RE = /[\u0370-\u03FF]/;
+function extractBaseCode(raw) {
+  const norm = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!norm || norm === "auto") return "";
+  return norm.split("-")[0] || "";
+}
+function sanitizeTextForEdgeSsml(raw) {
+  return String(raw || "").replace(/<think>[\s\S]*?<\/think>/gi, " ").replace(/<think>[\s\S]*$/gi, " ").replace(/```[\s\S]*?```/g, " ").replace(/[`*_~#>]+/g, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").replace(/\s+/g, " ").trim();
+}
+function escapeSsmlXml(raw) {
+  return String(raw || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function resolveFixedEdgeTtsVoice(params) {
+  const cleanText = sanitizeTextForEdgeSsml(params.text || "");
+  const hintBase = extractBaseCode(params.languageHint);
+  if (cleanText) {
+    if (HIRAGANA_KATAKANA_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.ja;
+    if (HANGUL_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.ko;
+    if (CJK_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.zh;
+    if (THAI_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.th;
+    if (DEVANAGARI_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.hi;
+    if (HEBREW_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.he;
+    if (GREEK_RE.test(cleanText)) return FIXED_FEMALE_NEURAL_VOICES.el;
+    if (ARABIC_RE.test(cleanText)) {
+      if (hintBase === "fa" || hintBase === "ur") {
+        return FIXED_FEMALE_NEURAL_VOICES[hintBase];
+      }
+      return FIXED_FEMALE_NEURAL_VOICES.ar;
+    }
+    if (CYRILLIC_RE.test(cleanText)) {
+      if (UKRAINIAN_HINT_RE.test(cleanText) || hintBase === "uk") {
+        return FIXED_FEMALE_NEURAL_VOICES.uk;
+      }
+      if (KAZAKH_HINT_RE.test(cleanText) || hintBase === "kk") {
+        return FIXED_FEMALE_NEURAL_VOICES.kk;
+      }
+      if (hintBase === "bg") {
+        return FIXED_FEMALE_NEURAL_VOICES.bg;
+      }
+      return FIXED_FEMALE_NEURAL_VOICES.ru;
+    }
+  }
+  if (hintBase && FIXED_FEMALE_NEURAL_VOICES[hintBase]) {
+    if (cleanText && !/[^\u0000-\u007F\u00C0-\u024F]/.test(cleanText) && (hintBase === "ru" || hintBase === "uk" || hintBase === "kk" || hintBase === "bg" || hintBase === "zh" || hintBase === "ja" || hintBase === "ko" || hintBase === "ar" || hintBase === "hi" || hintBase === "he" || hintBase === "th" || hintBase === "el" || hintBase === "fa" || hintBase === "ur")) {
+      return FIXED_FEMALE_NEURAL_VOICES.en;
+    }
+    return FIXED_FEMALE_NEURAL_VOICES[hintBase];
+  }
+  return FIXED_FEMALE_NEURAL_VOICES.en;
+}
+
+// server/edgeTts.ts
+var EDGE_TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+var EDGE_WS_ENDPOINT = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1";
+var EDGE_SEC_MS_GEC_VERSION = "1-143.0.3650.75";
+var WINDOWS_FILE_TIME_EPOCH = 11644473600n;
+var EDGE_TTS_TIMEOUT_MS = 9e3;
+function generateSecMsGec(nowMs = Date.now()) {
+  let ticks = BigInt(Math.floor(nowMs / 1e3)) + WINDOWS_FILE_TIME_EPOCH;
+  ticks -= ticks % 300n;
+  ticks *= 10000000n;
+  return createHash("sha256").update(`${ticks.toString()}${EDGE_TRUSTED_CLIENT_TOKEN}`, "ascii").digest("hex").toUpperCase();
+}
+async function synthesizeEdgeTtsMp3(params) {
+  const cleanText = sanitizeTextForEdgeSsml(params.text);
+  if (!cleanText) {
+    throw new Error("Empty text after sanitization for Edge TTS");
+  }
+  const { lang, voice } = resolveFixedEdgeTtsVoice({
+    text: cleanText,
+    languageHint: params.languageHint
+  });
+  const connectionId = randomBytes(16).toString("hex");
+  const requestId = randomBytes(16).toString("hex");
+  const muid = randomBytes(16).toString("hex").toUpperCase();
+  const secMsGec = generateSecMsGec();
+  const url = `${EDGE_WS_ENDPOINT}?Ocp-Apim-Subscription-Key=${EDGE_TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=${EDGE_SEC_MS_GEC_VERSION}&ConnectionId=${connectionId}`;
+  const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${lang}"><voice name="${voice}"><prosody pitch="+0Hz" rate="+0%" volume="+0%">${escapeSsmlXml(cleanText)}</prosody></voice></speak>`;
+  const timeoutMs = Math.max(2e3, Math.min(15e3, params.timeoutMs ?? EDGE_TTS_TIMEOUT_MS));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const chunks = [];
+    const ws = new WebSocket(url, {
+      headers: {
+        Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+        Cookie: `muid=${muid};`,
+        Pragma: "no-cache",
+        "Cache-Control": "no-cache"
+      }
+    });
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.terminate();
+      } catch {
+      }
+      reject(err);
+    };
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+      }
+      const audio = Buffer.concat(chunks);
+      if (audio.length === 0) {
+        reject(new Error(`Edge TTS returned empty MP3 for voice ${voice}`));
+        return;
+      }
+      resolve({
+        audio,
+        mimeType: "audio/mpeg",
+        voice,
+        lang,
+        engine: "edge-tts"
+      });
+    };
+    const timer = setTimeout(() => {
+      finishError(new Error(`Edge TTS timeout after ${timeoutMs}ms (${voice})`));
+    }, timeoutMs);
+    ws.on("open", () => {
+      const configTimestamp = (/* @__PURE__ */ new Date()).toISOString();
+      const speechConfig = JSON.stringify({
+        context: {
+          synthesis: {
+            audio: {
+              metadataoptions: {
+                sentenceBoundaryEnabled: "false",
+                wordBoundaryEnabled: "false"
+              },
+              outputFormat: EDGE_TTS_OUTPUT_FORMAT
+            }
+          }
+        }
+      });
+      ws.send(
+        `X-Timestamp:${configTimestamp}\r
+Content-Type:application/json; charset=utf-8\r
+Path:speech.config\r
+\r
+${speechConfig}`
+      );
+      const ssmlTimestamp = (/* @__PURE__ */ new Date()).toISOString();
+      ws.send(
+        `X-RequestId:${requestId}\r
+Content-Type:application/ssml+xml\r
+X-Timestamp:${ssmlTimestamp}\r
+Path:ssml\r
+\r
+${ssml}`
+      );
+    });
+    ws.on("message", (data, isBinary) => {
+      if (settled) return;
+      if (isBinary) {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        if (buf.length < 2) return;
+        const headerLen = buf.readUInt16BE(0);
+        if (buf.length > 2 + headerLen) {
+          chunks.push(buf.subarray(2 + headerLen));
+        }
+        return;
+      }
+      const text = data.toString();
+      if (text.includes("Path:turn.end")) {
+        finishSuccess();
+      }
+    });
+    ws.on("unexpected-response", (_req, res) => {
+      finishError(
+        new Error(`Edge TTS HTTP ${res.statusCode ?? "unknown"} ${res.statusMessage ?? ""}`.trim())
+      );
+    });
+    ws.on("error", (err) => {
+      finishError(err instanceof Error ? err : new Error(String(err)));
+    });
+    ws.on("close", () => {
+      if (!settled) {
+        if (chunks.length > 0) {
+          finishSuccess();
+        } else {
+          finishError(new Error(`Edge TTS connection closed before audio (${voice})`));
+        }
+      }
+    });
+  });
 }
 
 // src/shared/billing.ts
@@ -2633,20 +2885,6 @@ function resolveNextConversationLanguage(params) {
     didSwitch: Boolean(initialLock),
     shouldIgnoreForeignSpeech: false
   };
-}
-function resolveMessagePlaybackLanguage(content, storedLanguage, fallbackLanguage) {
-  const detected = inferDominantLanguageWithConfidence(content);
-  if (detected.language && detected.confident) {
-    return detected.language;
-  }
-  const normalizedStored = normalizeToBcp47(storedLanguage);
-  if (normalizedStored) {
-    return normalizedStored;
-  }
-  if (detected.language && !detected.isAmbiguous) {
-    return detected.language;
-  }
-  return normalizeToBcp47(fallbackLanguage) || "en-US";
 }
 
 // src/shared/memoryHelpers.ts
@@ -5447,7 +5685,7 @@ import {
   ThinkingLevel,
   Type
 } from "@google/genai";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocketServer, WebSocket as WebSocket2 } from "ws";
 
 // src/shared/novaPrompt.ts
 var ONBOARDING_FRESHNESS_STYLES = [
@@ -7272,7 +7510,6 @@ function pcm16ToWavBase64Node(pcmBase64, sampleRate = 24e3) {
   header.writeUInt32LE(pcm.length, 40);
   return Buffer.concat([header, pcm]).toString("base64");
 }
-var ttsCache = /* @__PURE__ */ new Map();
 async function detectLanguageWithAi(sampleText) {
   try {
     const res = await withTimeout(
@@ -7303,110 +7540,6 @@ Message: ${JSON.stringify(
   } catch {
     return null;
   }
-}
-async function synthesizeMessageSpeech(params) {
-  const cleanText = params.text.trim();
-  if (!cleanText) {
-    throw new Error("Cannot synthesize empty text.");
-  }
-  const settings = getUserSettings(params.userId);
-  const heuristic = inferDominantLanguageWithConfidence(cleanText);
-  let targetLang = resolveMessagePlaybackLanguage(
-    cleanText,
-    params.languageHint,
-    settings.lockedLanguage
-  );
-  if (!heuristic.confident && !heuristic.isAmbiguous) {
-    const aiLang = await detectLanguageWithAi(cleanText);
-    if (aiLang) targetLang = aiLang;
-  }
-  const resolvedEmotion = params.emotionHint?.trim() ? getEmotionSpec(params.emotionHint) : inferEmotionFromText(cleanText, "assistant");
-  const archetypeSpec = getPersonalityArchetypeSpec(settings.personalityArchetype);
-  const voiceProsody = resolveVoiceProsody({
-    emotionId: resolvedEmotion.id,
-    archetypeId: settings.personalityArchetype,
-    traits: settings.personalityTraits
-  });
-  const emotionTimeline = buildEmotionTimeline({
-    replyText: cleanText,
-    primaryEmotionId: resolvedEmotion.id,
-    archetypeId: settings.personalityArchetype
-  });
-  const cacheKey = `${DEFAULT_NOVA_VOICE_NAME}:${resolvedEmotion.id}:${targetLang}:${cleanText}`;
-  const cached = ttsCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-  const langSpec = getLanguageSpec(targetLang);
-  const nativeHint = langSpec ? `Speak purely as a native ${langSpec.englishName} (${langSpec.bcp47}) speaker with authentic pronunciation, natural cadence, and zero foreign accent.` : `Speak natively in ${targetLang} with natural pronunciation and cadence.`;
-  const ttsContents = [
-    {
-      role: "user",
-      parts: [
-        {
-          text: cleanText,
-          speechMetadata: {
-            style: `${voiceProsody.ttsStyleDirective}. ${nativeHint} Very soft, tender, gentle, warm, realistic 18-year-old young woman voice with calm steady pacing. Keep the exact same voice identity throughout.`
-          }
-        }
-      ]
-    }
-  ];
-  const ttsConfig = {
-    responseModalities: ["AUDIO"],
-    speechConfig: {
-      voiceConfig: {
-        prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME }
-      }
-    }
-  };
-  const ttsAttempts = buildAiTtsAttempts(process.env, {
-    defaultPrimaryModel: DEFAULT_GEMINI_TTS_MODEL,
-    defaultFallbackModel: DEFAULT_GEMINI_FALLBACK_TTS_MODEL
-  });
-  const ttsResponse = await executeOrderedAttempts(
-    ttsAttempts.map((attempt) => ({
-      label: `listen_tts:${attempt.label}`,
-      provider: "gemini",
-      model: attempt.model,
-      apiKey: attempt.apiKey,
-      run: () => {
-        const supportsSpeechMetadata = !attempt.model.includes("3.1-flash-tts");
-        const modelContents = supportsSpeechMetadata ? ttsContents : [{ role: "user", parts: [{ text: cleanText }] }];
-        return withTimeout(
-          getTtsAiClient(attempt.apiKey).models.generateContent({
-            model: attempt.model,
-            contents: modelContents,
-            config: ttsConfig
-          }),
-          attempt.timeoutMs,
-          `listen_tts:${attempt.label}`
-        );
-      }
-    })),
-    { taskType: "tts", estimatedTokens: estimateTokensForText(cleanText) + 40 }
-  );
-  const inlineAudio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-  const rawAudioData = inlineAudio?.data;
-  if (!rawAudioData) {
-    throw new Error("Speech synthesis returned empty audio");
-  }
-  const mime = (inlineAudio?.mimeType || "").toLowerCase();
-  const isAlreadyWav = mime.includes("wav") || rawAudioData.startsWith("UklGR");
-  const wavData = isAlreadyWav ? rawAudioData : pcm16ToWavBase64Node(rawAudioData, 24e3);
-  const result = {
-    audioBase64: wavData,
-    audioMimeType: "audio/wav",
-    language: targetLang,
-    voiceProsody,
-    emotionTimeline
-  };
-  if (ttsCache.size >= 40) {
-    const oldestKey = ttsCache.keys().next().value;
-    if (oldestKey) ttsCache.delete(oldestKey);
-  }
-  ttsCache.set(cacheKey, result);
-  return result;
 }
 async function transcribeAudioServer(params) {
   const cleanB64 = params.audioBase64.includes(",") ? params.audioBase64.slice(params.audioBase64.indexOf(",") + 1).trim() : params.audioBase64.trim();
@@ -7662,13 +7795,13 @@ function attachLiveWebSocketServer(httpServer) {
       if (isClosed || !isMicStreaming) return;
       const updated = billActiveSeconds(false);
       if (!updated) return;
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (clientWs.readyState === WebSocket2.OPEN) {
         clientWs.send(JSON.stringify({ type: "balance", balance: updated }));
       }
       if (updated.exhausted) {
         isMicStreaming = false;
         lastBillingAtMs = null;
-        if (clientWs.readyState === WebSocket.OPEN) {
+        if (clientWs.readyState === WebSocket2.OPEN) {
           clientWs.send(JSON.stringify({ type: "time_exhausted", balance: updated }));
         }
         try {
@@ -7771,7 +7904,7 @@ function attachLiveWebSocketServer(httpServer) {
             isMicStreaming = false;
             lastBillingAtMs = null;
             flushPendingTurnToHistory();
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (clientWs.readyState === WebSocket2.OPEN) {
               clientWs.send(
                 JSON.stringify({
                   type: "balance",
@@ -7804,7 +7937,7 @@ function attachLiveWebSocketServer(httpServer) {
             if (resolved.language && resolved.didSwitch) {
               activeLockedLanguage = resolved.language;
               updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
-              if (clientWs.readyState === WebSocket.OPEN) {
+              if (clientWs.readyState === WebSocket2.OPEN) {
                 clientWs.send(
                   JSON.stringify({
                     type: "language_locked",
@@ -7852,7 +7985,7 @@ function attachLiveWebSocketServer(httpServer) {
           onopen: () => {
           },
           onmessage: (message) => {
-            if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
+            if (isClosed || clientWs.readyState !== WebSocket2.OPEN) return;
             const content = message.serverContent;
             if (content?.inputTranscription?.text) {
               currentUserTranscript += content.inputTranscription.text;
@@ -8068,7 +8201,7 @@ function attachLiveWebSocketServer(httpServer) {
                     if (resolvedTurnLang.language && resolvedTurnLang.didSwitch) {
                       activeLockedLanguage = resolvedTurnLang.language;
                       updateUserSettings(userId, { lockedLanguage: activeLockedLanguage });
-                      if (clientWs.readyState === WebSocket.OPEN) {
+                      if (clientWs.readyState === WebSocket2.OPEN) {
                         clientWs.send(
                           JSON.stringify({
                             type: "language_locked",
@@ -8141,7 +8274,7 @@ function attachLiveWebSocketServer(httpServer) {
                 if (assistantLine) {
                   lastAssistantPromptInSession = assistantLine;
                 }
-                if (clientWs.readyState === WebSocket.OPEN) {
+                if (clientWs.readyState === WebSocket2.OPEN) {
                   clientWs.send(
                     JSON.stringify({
                       type: "turn_complete",
@@ -8173,7 +8306,7 @@ function attachLiveWebSocketServer(httpServer) {
             }
           },
           onerror: (err) => {
-            if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+            if (!isClosed && clientWs.readyState === WebSocket2.OPEN) {
               clientWs.send(
                 JSON.stringify({
                   type: "error",
@@ -8184,13 +8317,13 @@ function attachLiveWebSocketServer(httpServer) {
             }
           },
           onclose: () => {
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (clientWs.readyState === WebSocket2.OPEN) {
               clientWs.send(JSON.stringify({ type: "live_closed" }));
             }
           }
         }
       });
-      if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+      if (!isClosed && clientWs.readyState === WebSocket2.OPEN) {
         isMicStreaming = true;
         if (lastBillingAtMs === null) {
           lastBillingAtMs = Date.now();
@@ -8222,7 +8355,7 @@ function attachLiveWebSocketServer(httpServer) {
         });
       }
     } catch (err) {
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (clientWs.readyState === WebSocket2.OPEN) {
         clientWs.send(
           JSON.stringify({
             type: "error",
@@ -9048,7 +9181,7 @@ async function startServer() {
         res.status(401).json({ error: "Unauthorized session" });
         return;
       }
-      const { text, language, emotion } = req.body ?? {};
+      const { text, language } = req.body ?? {};
       if (typeof text !== "string" || !text.trim()) {
         res.status(400).json({ error: "text is required" });
         return;
@@ -9058,17 +9191,23 @@ async function startServer() {
         res.status(400).json({ error: "Message text is too long for speech playback" });
         return;
       }
-      const result = await synthesizeMessageSpeech({
-        userId,
+      const result = await synthesizeEdgeTtsMp3({
         text: trimmed,
-        languageHint: typeof language === "string" ? language : null,
-        emotionHint: typeof emotion === "string" ? emotion : null
+        languageHint: typeof language === "string" ? language : null
       });
-      res.json(result);
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-TTS-Engine", result.engine);
+      res.setHeader("X-TTS-Voice", result.voice);
+      res.setHeader("X-TTS-Lang", result.lang);
+      res.send(result.audio);
     } catch (err) {
-      console.error("TTS endpoint error:", err);
-      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
-        error: formatFriendlyAiError(err)
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error("[NOVA TTS ERROR] /api/tts failed:", reason);
+      res.status(503).json({
+        ok: false,
+        engine: "edge-tts",
+        error: reason || "Edge TTS temporarily unavailable"
       });
     }
   });

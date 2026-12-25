@@ -12,6 +12,7 @@ import {
 } from './src/shared/aiFailover';
 import { getProviderTelemetrySnapshot } from './src/shared/providerTelemetry';
 import { probeAvailableFreeModels } from './src/shared/aiModelProbe';
+import { synthesizeEdgeTtsMp3 } from './server/edgeTts';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
@@ -1071,7 +1072,7 @@ async function startServer() {
         res.status(401).json({ error: 'Unauthorized session' });
         return;
       }
-      const { text, language, emotion } = req.body ?? {};
+      const { text, language } = req.body ?? {};
       if (typeof text !== 'string' || !text.trim()) {
         res.status(400).json({ error: 'text is required' });
         return;
@@ -1081,17 +1082,23 @@ async function startServer() {
         res.status(400).json({ error: 'Message text is too long for speech playback' });
         return;
       }
-      const result = await synthesizeMessageSpeech({
-        userId,
+      const result = await synthesizeEdgeTtsMp3({
         text: trimmed,
         languageHint: typeof language === 'string' ? language : null,
-        emotionHint: typeof emotion === 'string' ? emotion : null,
       });
-      res.json(result);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-TTS-Engine', result.engine);
+      res.setHeader('X-TTS-Voice', result.voice);
+      res.setHeader('X-TTS-Lang', result.lang);
+      res.send(result.audio);
     } catch (err) {
-      console.error('TTS endpoint error:', err);
-      res.status(isRetryableAiFailure(err) ? 503 : 500).json({
-        error: formatFriendlyAiError(err),
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[NOVA TTS ERROR] /api/tts failed:', reason);
+      res.status(503).json({
+        ok: false,
+        engine: 'edge-tts',
+        error: reason || 'Edge TTS temporarily unavailable',
       });
     }
   });

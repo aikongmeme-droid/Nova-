@@ -325,7 +325,7 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
           },
           body: JSON.stringify({
             textInput: `TODAY_MSG_${i}: discussing topic ${i}`,
-            clientHistory: clientSideHistory.slice(-8),
+            clientHistory: clientSideHistory.slice(-10),
             lastTopic: i > 1 ? `topic ${i - 1}` : null,
           }),
         }),
@@ -351,18 +351,18 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
       );
     }
 
-    // Turn 7 system prompt caps context to last 6 client messages (TODAY_MSG_4..TODAY_MSG_6)
+    // Turn 7 system prompt caps context to last 10 client messages (TODAY_MSG_2..TODAY_MSG_6)
     assert.ok(
       !capturedGeminiPromptText.includes('TODAY_MSG_1'),
-      'Expected prompt to slice context to last 6 messages instead of sending TODAY_MSG_1'
+      'Expected prompt to slice context to last 10 messages instead of sending TODAY_MSG_1'
     );
     assert.ok(
-      !capturedGeminiPromptText.includes('TODAY_MSG_3'),
-      'Expected prompt to exclude TODAY_MSG_3 outside 6-message context window'
+      capturedGeminiPromptText.includes('TODAY_MSG_2'),
+      'Expected TODAY_MSG_2 inside 10-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_4'),
-      'Expected TODAY_MSG_4 inside 6-message context window'
+      'Expected TODAY_MSG_4 inside 10-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_6'),

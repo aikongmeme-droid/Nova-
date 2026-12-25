@@ -167,7 +167,7 @@ test('askNovaCascade fails over sequentially from Gemini (429) to Groq and ignor
     assert.equal(called.some((c) => c.startsWith('FORBIDDEN')), false);
     const uniqueOrdered = called.filter((p, idx) => idx === 0 || called[idx - 1] !== p);
     assert.deepEqual(uniqueOrdered, ['gemini', 'groq']);
-    assert.equal(groqMessagesCount, 7); // 1 system + 6 recent messages
+    assert.equal(groqMessagesCount, 11); // 1 system + 10 recent messages
   } finally {
     globalThis.fetch = originalFetch;
   }
