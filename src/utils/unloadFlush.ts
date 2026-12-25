@@ -4,8 +4,8 @@ export interface UnloadStatePayloadParams {
   tgInitData?: string;
   sessionToken?: string;
   tzOffsetMinutes: number;
-  remainingSeconds: number;
-  elapsedSeconds: number;
+  remainingSeconds?: number;
+  elapsedSeconds?: number;
   sessionAction?: 'start' | 'stop';
   settings?: {
     lockedLanguage?: string | null;
@@ -16,7 +16,7 @@ export interface UnloadStatePayloadParams {
 
 /**
  * Builds a compact keepalive/sendBeacon-safe JSON body for `/api/user-state`.
- * Chat transcripts live permanently on-device (`localStorage`), so balance flushes
+ * Chat transcripts live permanently on-device (IndexedDB), so flushes
  * never transmit chat history arrays to the server.
  */
 export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): string {
@@ -26,8 +26,12 @@ export function buildKeepaliveUserStateBody(params: UnloadStatePayloadParams): s
     tgInitData: params.tgInitData,
     sessionToken: params.sessionToken,
     tzOffsetMinutes: params.tzOffsetMinutes,
-    remainingSeconds: Math.max(0, Math.floor(params.remainingSeconds)),
-    elapsedSeconds: Math.max(0, Math.floor(params.elapsedSeconds)),
+    ...(typeof params.remainingSeconds === 'number'
+      ? { remainingSeconds: Math.max(0, Math.floor(params.remainingSeconds)) }
+      : {}),
+    ...(typeof params.elapsedSeconds === 'number'
+      ? { elapsedSeconds: Math.max(0, Math.floor(params.elapsedSeconds)) }
+      : {}),
     ...(params.sessionAction ? { sessionAction: params.sessionAction } : {}),
     ...(params.settings ? { settings: params.settings } : {}),
     ...(params.lastTopic !== undefined ? { lastTopic: params.lastTopic } : {}),

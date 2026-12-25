@@ -40,6 +40,7 @@ import {
   extractUserNameFact,
 } from './memoryHelpers';
 import { buildNovaSystemInstruction } from './novaPrompt';
+import { probeAvailableFreeModels } from './aiModelProbe';
 import {
   DEFAULT_PERSONALITY_TRAITS,
   type ConversationalStyleProfile,
@@ -2981,6 +2982,15 @@ export async function handleEdgeApiRequest(
     });
   }
 
+  if (pathname === '/api/models/check' && request.method === 'GET') {
+    const force = url.searchParams.get('force') === '1';
+    const probe = await probeAvailableFreeModels(env, { force });
+    return edgeJsonResponse({
+      ok: true,
+      ...probe,
+    });
+  }
+
   if (pathname === '/api/session' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
       userId?: string;
@@ -3123,19 +3133,6 @@ export async function handleEdgeApiRequest(
           nowMs: now,
         });
         await persistUserRecord(kv, record);
-        if (started.exhausted) {
-          const exhaustedBal = formatRecordBalance(record, now);
-          return edgeJsonResponse(
-            {
-              ok: false,
-              code: 'TIME_EXHAUSTED',
-              mode: 'TEXT_ONLY',
-              balance: exhaustedBal,
-              activeSessionStartTimestamp: null,
-            },
-            402
-          );
-        }
         return edgeJsonResponse(
           buildUnifiedStateResponse(record, kv, botToken, botUsername, {
             isNewUser,
@@ -3384,36 +3381,11 @@ export async function handleEdgeApiRequest(
     const shouldStartSession = body.startSession !== false;
 
     if (shouldStartSession) {
-      const started = startVoiceSessionEdge(record, now);
+      startVoiceSessionEdge(record, now);
       await persistUserRecord(kv, record);
-      if (started.exhausted) {
-        const exhaustedBal = formatRecordBalance(record, now);
-        return edgeJsonResponse(
-          {
-            ok: false,
-            code: 'TIME_EXHAUSTED',
-            mode: 'TEXT_ONLY',
-            balance: exhaustedBal,
-            activeSessionStartTimestamp: null,
-          },
-          402
-        );
-      }
     }
 
     const balance = formatRecordBalance(record, now);
-    if (balance.totalSecondsRemaining <= 0) {
-      return edgeJsonResponse(
-        {
-          ok: false,
-          code: 'TIME_EXHAUSTED',
-          mode: 'TEXT_ONLY',
-          balance,
-          activeSessionStartTimestamp: record.activeSessionStartTimestamp ?? null,
-        },
-        402
-      );
-    }
 
     try {
       const memories = record.settings.memoryEnabled ? record.memories : [];
@@ -4328,21 +4300,29 @@ export async function handleEdgeApiRequest(
       ? voiceId === CLOUDFLARE_AI_TTS_SPEAKER
         ? 'server:aura-1'
         : `server:${voiceId}`
-      : 'device';
+      : 'unavailable';
     console.info('[NOVA TTS]', {
       language,
       engine: ttsEngine,
       textLength: text.length,
     });
     return edgeJsonResponse({
+      ok: Boolean(audioBase64),
       audioBase64,
       ttsLanguage: language,
       ttsEngine,
       mimeType,
-      voiceId: audioBase64 ? voiceId : DEFAULT_NOVA_VOICE_NAME,
+      voiceId: DEFAULT_NOVA_VOICE_NAME,
       language,
       voiceProsody: prosody,
       emotionTimeline,
+      ...(audioBase64
+        ? {}
+        : {
+            error: /^ru/i.test(language)
+              ? 'Мой голос на секунду притих — пока читаю тебе субтитрами ✨'
+              : "My voice is resting for a moment — I'm right here in subtitles ✨",
+          }),
     });
   }
 
@@ -4531,18 +4511,6 @@ export async function handleEdgeApiRequest(
         isLiveVoiceTurn ||
         (Boolean(body.audioBase64) && !isChatVoiceNote && body.isVoiceSession !== false);
       const balanceNow = formatRecordBalance(record);
-      if (balanceNow.totalSecondsRemaining <= 0 && isVoiceTurn) {
-        return edgeJsonResponse(
-          {
-            ok: false,
-            code: 'TIME_EXHAUSTED',
-            mode: 'TEXT_ONLY',
-            error: 'Your free time is over. Continue talking with NOVA.',
-            balance: balanceNow,
-          },
-          402
-        );
-      }
 
       const isChatDrawer = Boolean(body.isChatDrawer);
       const maxAllowedLength = isVoiceTurn
@@ -4729,16 +4697,6 @@ export async function handleEdgeApiRequest(
       }
 
       const explicitSwitch = detectExplicitLanguageSwitch(userMsgText);
-      const isLiveVoiceTextTurn = isVoiceTurn && !isAudioOnlyTurn && Boolean(cleanText);
-      const voiceTurnLang = isLiveVoiceTextTurn
-        ? resolveVoiceCallReplyLanguage({
-            userText: cleanText,
-            currentLanguage: effectiveLockedLang || null,
-            modelDetectedLanguage: ai.detectedLanguage,
-            explicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
-            fallbackLanguage: effectiveNativeLang || 'en-US',
-          })
-        : null;
       const langState =
         hasImage && !explicitSwitch && !ai.explicitLanguageSwitch
           ? {
@@ -4747,27 +4705,26 @@ export async function handleEdgeApiRequest(
               didSwitch: false,
               shouldIgnoreForeignSpeech: false,
             }
-          : voiceTurnLang
-            ? {
-                language: voiceTurnLang.language,
-                lockedLanguage: voiceTurnLang.language,
-                didSwitch: voiceTurnLang.didSwitch,
+          : transcriptCheck.valid
+            ? resolveNextConversationLanguage({
+                currentLanguage: effectiveLockedLang || null,
+                userText: transcriptCheck.cleanText,
+                modelDetectedLanguage: ai.detectedLanguage,
+                modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
+                allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
+              })
+            : {
+                language: effectiveLockedLang || null,
+                lockedLanguage: effectiveLockedLang || null,
+                didSwitch: false,
                 shouldIgnoreForeignSpeech: false,
-              }
-            : transcriptCheck.valid
-              ? resolveNextConversationLanguage({
-                  currentLanguage: effectiveLockedLang || null,
-                  userText: transcriptCheck.cleanText,
-                  modelDetectedLanguage: ai.detectedLanguage,
-                  modelExplicitSwitchLanguage: ai.explicitLanguageSwitch || explicitSwitch,
-                  allowModelSwitchWithoutRegex: Boolean(ai.explicitLanguageSwitch?.trim()),
-                })
-              : {
-                  language: effectiveLockedLang || null,
-                  lockedLanguage: effectiveLockedLang || null,
-                  didSwitch: false,
-                  shouldIgnoreForeignSpeech: false,
-                };
+              };
+      const voiceTurnLang = isVoiceTurn
+        ? {
+            language: langState.language || effectiveLockedLang || effectiveNativeLang || 'en-US',
+            didSwitch: langState.didSwitch,
+          }
+        : null;
 
       if (isAudioOnlyTurn && langState.shouldIgnoreForeignSpeech) {
         return edgeJsonResponse({
@@ -4851,9 +4808,7 @@ export async function handleEdgeApiRequest(
         hasImage && !langState.didSwitch
           ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(ai.detectedLanguage) || effectiveLang
           : resolveMessagePlaybackLanguage(ai.reply || '', ai.detectedLanguage || effectiveLang, effectiveLang);
-      const canSpeakVoice =
-        Boolean(body.generateVoice) &&
-        formatRecordBalance(record).totalSecondsRemaining > 0;
+      const canSpeakVoice = Boolean(body.generateVoice);
       const shouldAttemptGeminiTts =
         canSpeakVoice &&
         Boolean(ai.reply) &&
@@ -4869,13 +4824,16 @@ export async function handleEdgeApiRequest(
             voiceName: DEFAULT_NOVA_VOICE_NAME,
           })) || undefined;
       }
-      const inlineTtsEngine = audioBase64 ? `server:${DEFAULT_NOVA_VOICE_NAME}` : 'device';
-      const sttShort = toShortVoiceLang(voiceTurnLang?.language || ai.detectedLanguage || effectiveLang);
+      const inlineTtsEngine = audioBase64 ? `server:${DEFAULT_NOVA_VOICE_NAME}` : 'unavailable';
+      const sttShort = /[а-яА-ЯёЁ]/.test(userMsgText)
+        ? 'ru'
+        : toShortVoiceLang(voiceTurnLang?.language || ai.detectedLanguage || effectiveLang);
       const replyShort = toShortVoiceLang(replyLang);
-      const voiceLabel = audioBase64 ? DEFAULT_NOVA_VOICE_NAME : 'device';
-      const turnLogLine = `[STT: ${sttShort}, ${userMsgText.slice(0, 120)}] -> [LLM: ${chatTurnResult.usedProvider}, ${chatTurnResult.llmLatencyMs}ms, ${replyShort}] -> [TTS: ${voiceLabel}/${replyShort}]`;
+      const voiceLabel = audioBase64 ? DEFAULT_NOVA_VOICE_NAME : 'unavailable';
+      const turnLogLine = `[STT: ${sttShort}, ${userMsgText.slice(0, 120)}] -> [LLM: ${chatTurnResult.usedProvider}/${chatTurnResult.usedModel || 'default'}, ${chatTurnResult.llmLatencyMs}ms, ${replyShort}] -> [TTS: ${voiceLabel}/${replyShort}]`;
       console.info(turnLogLine, {
         providerUsed: chatTurnResult.usedProvider,
+        modelUsed: chatTurnResult.usedModel || null,
         latencyMs: chatTurnResult.llmLatencyMs,
         detectedLang: replyShort,
       });
@@ -5000,7 +4958,10 @@ export async function handleEdgeApiRequest(
           minuteLedger: record.minuteLedger,
           balanceHistory: record.minuteLedger,
           diagnostics: {
-            detectedInputLanguage: voiceTurnLang?.language || ai.detectedLanguage || effectiveLang,
+            detectedInputLanguage:
+              /[а-яА-ЯёЁ]/.test(userMsgText)
+                ? 'ru-RU'
+                : voiceTurnLang?.language || ai.detectedLanguage || effectiveLang,
             userText: userMsgText,
             provider: chatTurnResult.usedProvider,
             model: chatTurnResult.usedModel || null,

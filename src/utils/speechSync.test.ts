@@ -136,34 +136,22 @@ function setupMockSpeechEnvironment(options?: {
   return { events, spoken, triggerVoicesChanged, restore };
 }
 
-test('unlockMobileSpeechSynthesis cancels queue and speaks silent empty utterance', () => {
+test('unlockMobileSpeechSynthesis never invokes browser window.speechSynthesis', () => {
   const env = setupMockSpeechEnvironment();
   try {
     unlockMobileSpeechSynthesis();
-    assert.deepEqual(env.events, ['cancel', 'speak:']);
-    assert.equal(env.spoken[0].text, '');
-    assert.equal(env.spoken[0].volume, 0);
+    assert.deepEqual(env.events, []);
+    assert.equal(env.spoken.length, 0);
   } finally {
     env.restore();
   }
 });
 
-test('SpeechSyncController preloads voices via voiceschanged, cancels before speaking, and selects practice_language voice', async () => {
+test('SpeechSyncController speakWithSynthesis is disabled (AI-keys-only TTS)', async () => {
   const env = setupMockSpeechEnvironment({
     autoStartDelayMs: 5,
     autoEndDelayMs: 10,
-    voices: [],
-  });
-  try {
-    const controller = new SpeechSyncController('en-US');
-    env.triggerVoicesChanged([
-      {
-        name: 'Milena Russian',
-        lang: 'ru-RU',
-        localService: true,
-        default: false,
-        voiceURI: 'ru',
-      },
+    voices: [
       {
         name: 'Google US English',
         lang: 'en-US',
@@ -171,48 +159,43 @@ test('SpeechSyncController preloads voices via voiceschanged, cancels before spe
         default: true,
         voiceURI: 'en-us',
       },
-    ]);
-
+    ],
+  });
+  try {
+    const controller = new SpeechSyncController('en-US');
     const res = await controller.speakWithSynthesis('Hey there!', 'en-US');
-    assert.equal(res.completed, true);
-    assert.equal(res.didStart, true);
-    assert.equal(res.reason, 'ended');
-    assert.equal(env.events[0], 'speak:Hey there!');
-    assert.equal(env.spoken[0].voice?.lang, 'en-US');
+    assert.equal(res.completed, false);
+    assert.equal(res.didStart, false);
+    assert.equal(res.reason, 'unsupported');
+    assert.equal(res.errorCode, 'browser-tts-disabled');
+    assert.equal(env.spoken.length, 0);
+    assert.deepEqual(env.events, []);
   } finally {
     env.restore();
   }
 });
 
-test('SpeechSyncController onstart watchdog cancels stuck mobile TTS and resolves start-timeout cleanly', async () => {
+test('SpeechSyncController speakWithSynthesis disables timeout fallback cleanly without touching speechSynthesis', async () => {
   const env = setupMockSpeechEnvironment({
     autoStartDelayMs: null,
   });
   try {
     const controller = new SpeechSyncController('en-US');
-    let timedOut = false;
-    let timeoutMsg = '';
     const res = await controller.speakWithSynthesis('Hello my friend', 'en-US', {
       startTimeoutMs: 320,
-      onStartTimeout: (msg) => {
-        timedOut = true;
-        timeoutMsg = msg;
-      },
     });
-    assert.equal(timedOut, true);
     assert.equal(res.completed, false);
     assert.equal(res.didStart, false);
-    assert.equal(res.reason, 'start-timeout');
-    assert.equal(timeoutMsg, 'No device voice installed');
-    assert.equal(res.errorMessage, 'No device voice installed');
-    assert.ok(env.events.includes('cancel'));
-    assert.equal(env.events[env.events.length - 1], 'cancel');
+    assert.equal(res.reason, 'unsupported');
+    assert.equal(res.errorCode, 'browser-tts-disabled');
+    assert.equal(env.spoken.length, 0);
+    assert.deepEqual(env.events, []);
   } finally {
     env.restore();
   }
 });
 
-test('SpeechSyncController NEVER reads Cyrillic text with an English or foreign voice when no Russian voice is installed', async () => {
+test('SpeechSyncController NEVER reads Cyrillic text with an English or foreign voice', async () => {
   const env = setupMockSpeechEnvironment({
     autoStartDelayMs: null,
     voices: [
@@ -223,36 +206,22 @@ test('SpeechSyncController NEVER reads Cyrillic text with an English or foreign 
         default: true,
         voiceURI: 'en-us',
       },
-      {
-        name: 'Ukrainian Female',
-        lang: 'uk-UA',
-        localService: true,
-        default: false,
-        voiceURI: 'uk-ua',
-      },
     ],
   });
   try {
     const controller = new SpeechSyncController('en-US');
-    let capturedErr = '';
-    const res = await controller.speakWithSynthesis('Привет, как дела?', 'en-US', {
-      startTimeoutMs: 500,
-      onError: (msg) => {
-        capturedErr = msg;
-      },
-    });
+    const res = await controller.speakWithSynthesis('Привет, как дела?', 'en-US');
     assert.equal(env.spoken.length, 0);
     assert.equal(res.completed, false);
-    assert.equal(res.reason, 'error');
-    assert.equal(res.errorCode, 'no-matching-voice');
+    assert.equal(res.reason, 'unsupported');
+    assert.equal(res.errorCode, 'browser-tts-disabled');
     assert.equal(res.resolvedLang, 'ru-RU');
-    assert.ok(capturedErr.length > 0);
   } finally {
     env.restore();
   }
 });
 
-test('SpeechSyncController captures utterance.onerror with error code when matching voice fails', async () => {
+test('SpeechSyncController never triggers utterance.onerror because browser TTS is disabled', async () => {
   const env = setupMockSpeechEnvironment({
     autoStartDelayMs: null,
     voices: [
@@ -263,35 +232,15 @@ test('SpeechSyncController captures utterance.onerror with error code when match
         default: false,
         voiceURI: 'ru-ru-milena',
       },
-      {
-        name: 'Google US English',
-        lang: 'en-US',
-        localService: false,
-        default: true,
-        voiceURI: 'en-us',
-      },
     ],
   });
   try {
     const controller = new SpeechSyncController('en-US');
-    let capturedErr = '';
-    const speakPromise = controller.speakWithSynthesis('Привет, как дела?', 'auto', {
-      startTimeoutMs: 500,
-      onError: (msg) => {
-        capturedErr = msg;
-      },
-    });
-    assert.equal(env.spoken.length, 1);
-    assert.equal(env.spoken[0].voice?.lang, 'ru-RU');
-    (env.spoken[0].onerror as ((ev: { error?: string }) => void) | null)?.({
-      error: 'not-allowed',
-    });
-    const res = await speakPromise;
+    const res = await controller.speakWithSynthesis('Привет, как дела?', 'auto');
+    assert.equal(env.spoken.length, 0);
     assert.equal(res.completed, false);
-    assert.equal(res.reason, 'error');
-    assert.equal(res.errorCode, 'not-allowed');
-    assert.equal(res.errorMessage, 'TTS unavailable: not-allowed');
-    assert.equal(capturedErr, 'TTS unavailable: not-allowed');
+    assert.equal(res.reason, 'unsupported');
+    assert.equal(res.errorCode, 'browser-tts-disabled');
   } finally {
     env.restore();
   }
@@ -339,8 +288,7 @@ test('resolveStrictTtsLanguageFromText and selectStrictVoiceForTextLang strictly
   try {
     const chatRes = await speakChatMessageWithStrictTts('Привет из чата!');
     assert.equal(env.spoken.length, 0);
-    assert.equal(chatRes.errorCode, 'no-matching-voice');
-    assert.equal(chatRes.errorMessage, 'No RU voice on device');
+    assert.equal(chatRes.errorCode, 'browser-tts-disabled');
     assert.equal(chatRes.resolvedLang, 'ru-RU');
   } finally {
     env.restore();
@@ -377,8 +325,8 @@ test('SpeechSyncController prevents duplicate SpeechRecognition instances and su
   }
 
   win.SpeechRecognition = MockSpeechRecognition;
+  const controller = new SpeechSyncController('en-US');
   try {
-    const controller = new SpeechSyncController('en-US');
     const transcripts: string[] = [];
     controller.startRecognition({
       lang: 'en-US',
@@ -393,8 +341,8 @@ test('SpeechSyncController prevents duplicate SpeechRecognition instances and su
     assert.equal(controller.getSessionState().callActive, true);
     assert.equal(controller.getSessionState().isListening, true);
 
-    // Start speaking -> pauses recognition and marks isSpeaking=true
-    void controller.speakWithSynthesis('Testing output', 'en-US', { startTimeoutMs: 400 });
+    // Start AI server TTS playback -> pauses recognition and marks isSpeaking=true
+    controller.setExternalSpeaking(true);
     assert.equal(controller.getSessionState().isSpeaking, true);
     assert.equal(controller.getSessionState().isListening, false);
 
@@ -406,10 +354,12 @@ test('SpeechSyncController prevents duplicate SpeechRecognition instances and su
     });
     assert.deepEqual(transcripts, []);
 
+    controller.setExternalSpeaking(false);
     controller.stopRecognition();
     controller.cancelSynthesis();
     assert.equal(controller.getSessionState().callActive, false);
   } finally {
+    controller.stopRecognition();
     env.restore();
   }
 });
@@ -458,8 +408,8 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
   }
 
   win.SpeechRecognition = MockPersistentSpeechRecognition;
+  const controller = new SpeechSyncController('en-US');
   try {
-    const controller = new SpeechSyncController('en-US');
     const transcripts: string[] = [];
     controller.startRecognition({
       lang: 'en-US',
@@ -475,13 +425,14 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
     assert.equal(startCount, 2);
     assert.equal(controller.getDiagnostics().restartCount >= 1, true);
 
-    // Pause into THINKING -> SPEAKING -> back to LISTENING (simulating voice loop turn)
+    // Pause into THINKING -> SPEAKING (AI server TTS disabled fallback) -> back to LISTENING
     controller.pauseRecognition('THINKING');
     assert.equal(stopCount, 1);
     assert.equal(controller.getSessionState().hasRecognitionInstance, true);
 
-    await controller.speakWithSynthesis('**Great**, <think>skip me</think> keep going!', 'en-US');
-    assert.equal(env.spoken[0].text, 'Great, keep going!');
+    const ttsRes = await controller.speakWithSynthesis('**Great**, <think>skip me</think> keep going!', 'en-US');
+    assert.equal(ttsRes.errorCode, 'browser-tts-disabled');
+    assert.equal(env.spoken.length, 0);
 
     throwInvalidStateOnNextStart = true;
     controller.resumeRecognition();
@@ -508,6 +459,7 @@ test('SpeechSyncController keeps ONE persistent SpeechRecognition instance acros
     controller.stopRecognition();
     assert.equal(controller.getSessionState().hasRecognitionInstance, false);
   } finally {
+    controller.stopRecognition();
     env.restore();
   }
 });

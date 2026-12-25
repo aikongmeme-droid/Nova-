@@ -14,11 +14,8 @@ import {
 import { MAX_CHAT_MESSAGE_LENGTH } from '../shared/inputFilter';
 import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
-import {
-  cancelChatMessageTts,
-  resolveStrictTtsLanguageFromText,
-  speakChatMessageWithStrictTts,
-} from '../utils/speechSync';
+import { formatNovaNotice } from '../utils/novaGreeting';
+import { resolveStrictTtsLanguageFromText } from '../utils/speechSync';
 
 interface ChatDrawerProps {
   open: boolean;
@@ -196,7 +193,6 @@ export function ChatDrawer({
       serverTtsAbortRef.current.abort();
       serverTtsAbortRef.current = null;
     }
-    cancelChatMessageTts();
     setSpeakingMessageKey(null);
   }, []);
 
@@ -217,7 +213,6 @@ export function ChatDrawer({
       activeListenSeqRef.current += 1;
       serverTtsAbortRef.current?.abort();
       serverTtsAbortRef.current = null;
-      cancelChatMessageTts();
       const rec = recognitionRef.current;
       recognitionRef.current = null;
       if (rec) {
@@ -270,56 +265,30 @@ export function ChatDrawer({
 
       void (async () => {
         try {
-          const res = await speakChatMessageWithStrictTts(content, {
-            onEnd: () => {
-              if (activeListenSeqRef.current === mySeq) {
-                setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-              }
-            },
-            onError: () => {
-              // handled cleanly below (server fallback first, then visible status)
-            },
-          });
-
-          if (activeListenSeqRef.current !== mySeq) return;
-          if (res.completed || res.reason === 'cancelled') {
+          if (!onServerTtsFallbackRef.current) {
             setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+            setTtsNotice(formatNovaNotice('tts_unavailable', targetLang));
             return;
           }
-
-          // No local matching voice (or local synthesis failed) -> try safe server TTS fallback before showing error
-          if (onServerTtsFallbackRef.current) {
-            const abortCtrl = new AbortController();
-            serverTtsAbortRef.current = abortCtrl;
-            const fallbackRes = await onServerTtsFallbackRef.current(
-              content,
-              targetLang,
-              abortCtrl.signal
-            );
-            if (serverTtsAbortRef.current === abortCtrl) {
-              serverTtsAbortRef.current = null;
-            }
-            if (activeListenSeqRef.current !== mySeq) return;
-            setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-            if (fallbackRes.ok) return;
-            setTtsNotice(
-              fallbackRes.error ||
-                res.errorMessage ||
-                (targetLang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device')
-            );
-            return;
-          }
-
-          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          setTtsNotice(
-            res.errorMessage ||
-              (targetLang === 'ru-RU' ? 'No RU voice on device' : 'No EN voice on device')
+          const abortCtrl = new AbortController();
+          serverTtsAbortRef.current = abortCtrl;
+          const fallbackRes = await onServerTtsFallbackRef.current(
+            content,
+            targetLang,
+            abortCtrl.signal
           );
-        } catch (err) {
+          if (serverTtsAbortRef.current === abortCtrl) {
+            serverTtsAbortRef.current = null;
+          }
           if (activeListenSeqRef.current !== mySeq) return;
           setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          const errMsg = err instanceof Error && err.message ? err.message : 'audio-error';
-          setTtsNotice(`TTS error: ${errMsg}`);
+          if (!fallbackRes.ok) {
+            setTtsNotice(fallbackRes.error || formatNovaNotice('tts_unavailable', targetLang));
+          }
+        } catch {
+          if (activeListenSeqRef.current !== mySeq) return;
+          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
+          setTtsNotice(formatNovaNotice('tts_unavailable', targetLang));
         }
       })();
     },
@@ -337,7 +306,7 @@ export function ChatDrawer({
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setDictationError('Dictation unsupported in this browser (unsupported).');
+      setDictationError(formatNovaNotice('dictation_unsupported', preferredLang));
       return;
     }
 
@@ -347,20 +316,12 @@ export function ChatDrawer({
     dictationBaseRef.current = trimmedBase ? `${trimmedBase} ` : '';
 
     void (async () => {
-      // STEP 1: Completely pause active call microphone & cancel ALL speechSynthesis BEFORE starting dictation
+      // STEP 1: Completely pause active call microphone & AI TTS BEFORE starting dictation
       stopPlayback();
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // ignore
-        }
-      }
       try {
         await onBeforeStartDictationRef.current?.();
-      } catch (prepErr) {
-        const msg = prepErr instanceof Error && prepErr.message ? prepErr.message : 'prep-failed';
-        setDictationError(`Could not pause call mic (${msg}).`);
+      } catch {
+        setDictationError(formatNovaNotice('mic_busy', chosenLang));
         return;
       }
 
@@ -402,15 +363,15 @@ export function ChatDrawer({
           if (recognitionRef.current !== rec) return;
           const code = String(ev?.error || 'unknown').trim().toLowerCase();
           if (code === 'not-allowed' || code === 'service-not-allowed') {
-            setDictationError(`Mic blocked (${code}). Allow microphone permission.`);
+            setDictationError(formatNovaNotice('mic_blocked', chosenLang));
           } else if (code === 'audio-capture') {
-            setDictationError('Microphone unavailable or busy (audio-capture).');
+            setDictationError(formatNovaNotice('mic_busy', chosenLang));
           } else if (code === 'no-speech') {
-            setDictationError('No speech detected (no-speech). Tap mic and speak.');
+            setDictationError(formatNovaNotice('dictation_empty', chosenLang));
           } else if (code === 'aborted') {
-            setDictationError('Dictation stopped (aborted). Tap mic to retry.');
+            setDictationError(formatNovaNotice('dictation_empty', chosenLang));
           } else {
-            setDictationError(`Dictation error (${code}).`);
+            setDictationError(formatNovaNotice('connection_glitch', chosenLang));
           }
           recognitionRef.current = null;
           isDictatingRef.current = false;
@@ -430,18 +391,12 @@ export function ChatDrawer({
         isDictatingRef.current = true;
         setIsDictating(true);
         rec.start();
-      } catch (err) {
-        const errCode =
-          err && typeof err === 'object' && 'name' in err
-            ? String((err as { name?: unknown }).name || 'start-error')
-            : err instanceof Error && err.message
-              ? err.message
-              : 'start-error';
+      } catch {
         recognitionRef.current = null;
         isDictatingRef.current = false;
         setIsDictating(false);
         onAfterStopDictationRef.current?.();
-        setDictationError(`Dictation failed (${errCode}).`);
+        setDictationError(formatNovaNotice('mic_busy', chosenLang));
       }
     })();
   }, [draft, messages, preferredLang, stopDictation, stopPlayback]);

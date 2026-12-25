@@ -101,8 +101,8 @@ test('buildAiChatAttempts and buildAiVisionAttempts strictly include only Gemini
     );
   }
   assert.equal(chatAttempts[0].provider, 'gemini');
-  assert.equal(chatAttempts[0].model, 'gemini-3.5-flash-lite');
-  assert.equal(chatAttempts[1].model, 'gemini-3.1-flash-lite');
+  assert.equal(chatAttempts[0].model, 'gemini-3.1-flash-lite');
+  assert.equal(chatAttempts[1].model, 'gemini-3.5-flash-lite');
   assert.equal(chatAttempts[7].provider, 'groq');
   assert.equal(chatAttempts[7].model, 'llama-3.1-8b-instant');
 

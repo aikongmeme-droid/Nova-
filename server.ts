@@ -11,6 +11,7 @@ import {
   isRetryableAiFailure,
 } from './src/shared/aiFailover';
 import { getProviderTelemetrySnapshot } from './src/shared/providerTelemetry';
+import { probeAvailableFreeModels } from './src/shared/aiModelProbe';
 import { resolveNovaMode, STAR_PACKAGES } from './src/shared/billing';
 import { extractConciseLastTopic } from './src/shared/d1Store';
 import { NOVA_EMOTION_CATALOG, getEmotionSpec, inferEmotionFromText } from './src/shared/emotions';
@@ -321,6 +322,19 @@ async function startServer() {
     });
   });
 
+  app.get('/api/models/check', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const probe = await probeAvailableFreeModels(process.env, { force });
+      res.json({ ok: true, ...probe });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Model probe failed',
+      });
+    }
+  });
+
   app.post('/api/session', async (req, res) => {
     try {
       const {
@@ -415,16 +429,6 @@ async function startServer() {
 
       if (sessionAction === 'start') {
         const started = startVoiceSessionDb(userId, tz);
-        if (started.exhausted) {
-          res.status(402).json({
-            ok: false,
-            code: 'TIME_EXHAUSTED',
-            mode: 'TEXT_ONLY',
-            balance: started.balance,
-            activeSessionStartTimestamp: null,
-          });
-          return;
-        }
         res.json(
           buildNodeUnifiedUserState(userId, tz, {
             balance: started.balance,
@@ -560,27 +564,6 @@ async function startServer() {
         const started = startVoiceSessionDb(userId, tz);
         balance = started.balance;
         activeSessionStartTimestamp = started.activeSessionStartTimestamp;
-        if (started.exhausted) {
-          res.status(402).json({
-            ok: false,
-            code: 'TIME_EXHAUSTED',
-            mode: 'TEXT_ONLY',
-            balance,
-            activeSessionStartTimestamp: null,
-          });
-          return;
-        }
-      }
-
-      if (balance.totalSecondsRemaining <= 0) {
-        res.status(402).json({
-          ok: false,
-          code: 'TIME_EXHAUSTED',
-          mode: 'TEXT_ONLY',
-          balance,
-          activeSessionStartTimestamp,
-        });
-        return;
       }
 
       try {
@@ -706,17 +689,6 @@ async function startServer() {
         isLiveVoiceTurn ||
         (Boolean(audioBase64) && !isChatVoiceNote && body.isVoiceSession !== false);
       const isChatMeteredRequest = !hasImage && !isVoiceTurn && !isDeferred;
-
-      if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
-        res.status(402).json({
-          ok: false,
-          code: 'TIME_EXHAUSTED',
-          mode: 'TEXT_ONLY',
-          error: 'Your free time is over. Continue talking with NOVA.',
-          balance,
-        });
-        return;
-      }
 
       let cleanTextInput = rawTextInput;
       if (typeof rawTextInput === 'string' && !audioBase64) {

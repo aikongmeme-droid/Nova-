@@ -96,7 +96,7 @@ export function MicController({
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-20 flex flex-col items-center justify-end px-4 sm:px-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] pointer-events-none">
-      {/* Pure floating cinema subtitles — zero background box, border, or blur; 2–3 streamed pearl lines */}
+      {/* Bright green high-contrast floating subtitles — zero heavy box, crisp legibility over live portrait */}
       {showSubtitleStage && (
         <div
           data-testid="subtitle-bubble"
@@ -106,8 +106,10 @@ export function MicController({
           {trimmedUser && (
             <p
               data-testid="subtitle-user-line"
-              style={{ textShadow: '0 2px 12px rgba(0,0,0,0.45), 0 1px 3px rgba(0,0,0,0.55)' }}
-              className="mb-1 text-[13px] sm:text-[14px] font-normal italic tracking-[0.01em] text-[#FFF8F2]/75 leading-snug line-clamp-1"
+              style={{
+                textShadow: '0 2px 10px rgba(0,0,0,0.85), 0 0 18px rgba(0,0,0,0.75)',
+              }}
+              className="mb-1 text-[13px] sm:text-[14px] font-medium italic tracking-[0.01em] text-emerald-100/90 leading-snug line-clamp-1"
             >
               {trimmedUser}
             </p>
@@ -116,8 +118,12 @@ export function MicController({
           {visibleNovaWindow && (
             <p
               data-testid="subtitle-nova-line"
-              style={{ textShadow: '0 2px 12px rgba(0,0,0,0.45), 0 1px 3px rgba(0,0,0,0.6)' }}
-              className="text-[17px] sm:text-[20px] font-medium tracking-[0.005em] text-[#FFF8F2] leading-[1.38] text-balance line-clamp-3"
+              style={{
+                color: '#34FF8A',
+                textShadow:
+                  '0 2px 12px rgba(0,0,0,0.92), 0 1px 4px rgba(0,0,0,0.95), 0 0 18px rgba(36,255,130,0.42)',
+              }}
+              className="text-[19px] sm:text-[23px] font-bold tracking-[0.005em] leading-[1.34] text-balance line-clamp-3"
             >
               {visibleNovaWindow}
             </p>
@@ -130,8 +136,8 @@ export function MicController({
                 onClick={onReplaySubtitle}
                 data-testid="subtitle-replay-button"
                 data-tap-to-hear="true"
-                style={{ textShadow: '0 1px 8px rgba(0,0,0,0.55)' }}
-                className="min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#24ff82] hover:text-emerald-200 transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#24ff82]"
+                style={{ textShadow: '0 1px 8px rgba(0,0,0,0.7)' }}
+                className="min-h-[40px] px-4 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#34FF8A] bg-black/45 border border-[#34FF8A]/35 hover:bg-[#34FF8A]/15 transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#34FF8A]"
               >
                 <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Tap to hear</span>
@@ -143,8 +149,8 @@ export function MicController({
             <p
               role="status"
               data-testid="subtitle-tts-error"
-              style={{ textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}
-              className="mt-1 text-[11px] font-medium text-amber-200/90"
+              style={{ textShadow: '0 2px 10px rgba(0,0,0,0.85)' }}
+              className="mt-1.5 text-[12px] font-medium text-emerald-200/95"
             >
               {ttsError}
             </p>

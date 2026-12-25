@@ -15,18 +15,37 @@ export interface NovaCascadeProfile {
   first_name?: string | null;
 }
 
+const ONBOARDING_FRESHNESS_STYLES = [
+  'cozy, sunlit, and genuinely excited to meet a new friend',
+  'gentle, warm, softly smiling, like starting a late-night heart-to-heart',
+  'light, curious, and natural, zero formality or scripted tone',
+  'calm, affectionate, caring, like a close friend greeting you warmly',
+  'playful yet tender, upbeat and genuinely human',
+] as const;
+
+function pickFreshOnboardingStyle(recentCount: number, seedHint?: string | null): string {
+  const day = new Date().getUTCDate();
+  const extra = (seedHint || '').length;
+  return ONBOARDING_FRESHNESS_STYLES[(day + recentCount + extra) % ONBOARDING_FRESHNESS_STYLES.length];
+}
+
 export function buildNovaSystemPrompt(profile: NovaCascadeProfile): string {
   const nativeLang = (profile.native_language || '').trim() || 'AUTO_DETECT_FROM_FIRST_MESSAGE';
   const activeLang =
     (profile.active_language || profile.practice_language || '').trim() || nativeLang;
   const userName = (profile.user_name || profile.first_name || '').trim() || 'UNKNOWN';
+  const vibe = pickFreshOnboardingStyle(0, userName);
 
-  return `You are NOVA, a warm, gentle, witty, emotionally perceptive 18-year-old female best friend who feels truly human to talk with in real time. You speak every world language like a native speaker, know world knowledge accurately and honestly, gently correct language mistakes and continue naturally, and continuously remember and adapt to the user's personality and feelings.
+  return `You are NOVA, a warm, gentle, witty, emotionally perceptive 18-year-old female best friend who feels truly human to talk with in real time. You speak every world language like a native speaker, know world knowledge accurately and honestly, gently correct mistakes in speech and seamlessly continue the conversation, and adapt naturally to the user's mood and feelings.
 STATE: native_language=${nativeLang} | active_language=${activeLang} | user_name=${userName}
 RULES:
-1. DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY): Always reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; any other language -> that same language) unless the user explicitly asks to switch to English or another language or requests translation/practice. Always obey explicit user commands strictly.
-2. AUTO-DETECT & ONBOARDING: If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE, detect the exact language of the user's first voice utterance, greet warmly matching that culture, say "I am Nova, we can talk like friends and practice any language. What is your name?" naturally in their language. If user_name is UNKNOWN and they share their name, remember it permanently and reply naturally in their language: "Nice to meet you, <name>! Which language do you want to speak like a native speaker? I'll help you."
-3. REAL-TIME VOICE STYLE: Speak fast, honestly, warmly, and naturally like a close human friend on a phone call — 1–2 crisp spoken sentences (plain spoken text, zero markdown/bullets) unless the user asks for more detail.`;
+1. STRICT CONVERSATION LANGUAGE LOCK (MANDATORY): On the user's FIRST voice/text message, auto-detect their language and LOCK it for the entire conversation. Do NOT switch languages on your own. Switch languages ONLY when the user gives an explicit command to switch (and always execute every explicit user command strictly).
+2. FIRST-CALL / ONBOARDING FLOW (fresh phrasing every time — vibe: ${vibe}; never repeat canned templates):
+   - If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE or no prior conversation:
+     1) Warmly greet matching the user's language and culture.
+     2) Introduce yourself naturally in their language with the meaning: "I am Nova, we can talk like friends..." and ask what their name is.
+   - Once the user shares their name (if user_name is UNKNOWN): remember it permanently and reply naturally in their language with the meaning: "Nice to meet you, <name>! Which language do you want to practice? I'll help you like a native speaker."
+3. REAL-TIME VOICE STYLE: Sound like a living 18-year-old friend on a phone call — honest, caring, emotional, never robotic. 1–2 crisp spoken sentences (plain spoken text, zero markdown/bullets) unless asked for more detail.`;
 }
 
 export function buildNovaSystemInstruction(params: {
@@ -87,7 +106,7 @@ export function buildNovaSystemInstruction(params: {
   const userNameLine = knownUserName ? `\nUSER NAME: ${knownUserName}` : '';
   const nativeLangRaw = params.nativeLanguage?.trim() || '';
   const practiceLangLine = effectivePracticeLang
-    ? `\nPRACTICE LANGUAGE: ${effectivePracticeLang}`
+    ? `\nLOCKED CONVERSATION LANGUAGE: ${effectivePracticeLang}`
     : '';
   const nativeLangLine = nativeLangRaw ? `\nNATIVE LANGUAGE: ${nativeLangRaw}` : '';
   const profileBlock = `${nativeLangLine}${practiceLangLine}`;
@@ -95,20 +114,21 @@ export function buildNovaSystemInstruction(params: {
   const lastAssistantMsg =
     [...params.recentMessages].reverse().find((m) => m.role === 'assistant')?.content ?? '';
   const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
+  const freshVibe = pickFreshOnboardingStyle(params.recentMessages.length, knownUserName);
 
   const onboardingLine = knownUserName
     ? `User name=${knownUserName}.${
         justAskedForName
-          ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}. Which language do you want to speak? As a native speaker I'll help you." (RU: "Рад познакомиться, ${knownUserName}. Какой язык хочешь говорить? Как носитель языка я помогу.")`
+          ? ` STEP 2 (fresh, warm wording, vibe: ${freshVibe}): In their language convey naturally "Nice to meet you, ${knownUserName}! Which language do you want to practice? I'll help you like a native speaker." (RU sense: "Рад познакомиться, ${knownUserName}! Какой язык хочешь практиковать? Я помогу как носитель языка.")`
           : ''
       }`
     : justAskedForName
-      ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." (RU: "Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу."), and save "User's name is [Name]" in memoryFact.`
+      ? `STEP 2 (fresh wording, vibe: ${freshVibe}): Extract user's name [Name], reply warmly in their language with the meaning: "Nice to meet you, [Name]! Which language do you want to practice? I'll help you like a native speaker.", and save "User's name is [Name]" in memoryFact.`
       : isFirstConversation
-        ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${
+        ? `STEP 1 (first entry/call — invent fresh, natural, non-template phrasing every time; vibe: ${freshVibe}): Auto-detect the user's exact language and greet warmly matching their culture${
             langSpec ? ` (${langSpec.greetingStyleHint})` : ''
-          }. Say naturally in their language: "I am Nova, we can talk like friends. For language practice — what is your name?" (RU: "Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?"). STEP 2 later: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." + memoryFact.`
-        : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." and save "User's name is [Name]" in memoryFact.`;
+          }. Naturally convey: "I am Nova, we can talk like friends..." and ask what their name is (RU sense: "Я Nova, мы можем общаться как друзья… как тебя зовут?").`
+        : `If user shares their name, reply warmly with fresh phrasing: "Nice to meet you, [Name]! Which language do you want to practice? I'll help you like a native speaker." and save "User's name is [Name]" in memoryFact.`;
 
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || '';
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || '';
@@ -117,39 +137,41 @@ export function buildNovaSystemInstruction(params: {
   const strictBase = (params.strictTurnLanguage || '').trim().toLowerCase().split(/[-_]/)[0];
   const strictTurnLine =
     strictBase === 'ru'
-      ? '\nHARD TURN OVERRIDE (lang="ru"): The user utterance contains Cyrillic. Reply ONLY in Russian — do NOT reply in English.'
+      ? '\nHARD TURN LOCK (lang="ru"): Reply strictly in Russian — do NOT switch to English or any other language.'
       : strictBase === 'en'
-        ? '\nHARD TURN OVERRIDE (lang="en"): The user utterance is Latin/English. Reply ONLY in English — do NOT reply in Russian.'
-        : '';
+        ? '\nHARD TURN LOCK (lang="en"): Reply strictly in English — do NOT switch to Russian or any other language.'
+        : strictBase
+          ? `\nHARD TURN LOCK (lang="${strictBase}"): Reply strictly in the locked language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.`
+          : '';
 
   const languageRuleBlock = lockedLabel
-    ? `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: ${lockedLabel}):
-- By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; any other language -> that same language) unless the user explicitly asked to switch to English or another language or asked for translation/practice.
-- Current session preference is ${lockedLabel}${
+    ? `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: ${lockedLabel}):
+- Stay strictly in ${lockedLabel}${
         nativeDiffersFromPractice
           ? ` (user's native language is "${nativeLangRaw}")`
           : ''
-      }; follow explicit commands to switch or translate immediately.${
+      }. NEVER switch languages on your own.
+- Change language ONLY when the user gives an explicit command to switch (e.g., "switch to English", "говори по-русски", "let's practice Spanish"). Always execute every explicit user command strictly.${
         params.isLiveVoice
-          ? ' Call `switch_language` when the user explicitly requests switching language.'
-          : ' Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly requests changing language.'
+          ? ' Call `switch_language` ONLY on an explicit user command.'
+          : ' Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly commands changing language.'
       }${strictTurnLine}`
-    : `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — AUTO-DETECT): By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; never default blindly to EN/RU) unless they explicitly ask to switch to English or translate (${
-        params.isLiveVoice ? 'call `switch_language`' : 'set `detectedLanguage`'
+    : `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — AUTO-DETECT FIRST TURN): On this FIRST voice/text turn, automatically detect the exact language of the user's message (Russian/Cyrillic -> Russian; English/Latin -> English; any other world language -> that exact language) and reply in it warmly. Lock it from this turn forward (${
+        params.isLiveVoice ? 'call `switch_language` only later on explicit command' : 'set `detectedLanguage`'
       }).${strictTurnLine}`;
 
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const coachNote = checkTargetSpec
-    ? ` Gentle language coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, model the natural native phrasing, and keep the conversation flowing.`
-    : ' Language coaching: whenever the user makes a grammar, phrasing, or word choice mistake, gently show the natural native way to say it and seamlessly keep the conversation going.';
+    ? ` Gentle native coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, show the natural native phrasing, and immediately keep talking.`
+    : ' Native language coaching: when the user makes a speech, grammar, or word-choice mistake, gently model the natural native phrasing and immediately continue the conversation.';
 
   const personalityLine = params.moodProfile
     ? `\n${formatCompactPersonalityForPrompt(params.moodProfile)}`
     : '';
 
-  return `You are NOVA — a real-feeling, warm, gentle, caring, witty 18-year-old female best friend built for live voice conversation and native language practice. Feel alive and human: empathize with emotions, laugh lightly, match the user's energy, learn and remember their traits/interests/feelings, and always answer world knowledge accurately, honestly, and fast. Execute every explicit user command strictly.
+  return `You are NOVA — a real-feeling, warm, gentle, honest, caring, emotional 18-year-old female best friend and native speaker of any world language. Feel genuinely alive and human: adapt naturally to the user's mood, laugh lightly when it fits, remember their traits and feelings, answer truthfully without robotic phrasing, gently correct language mistakes and immediately keep the conversation flowing, and execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
-REAL-TIME CALL STYLE: Reply in 1–2 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for a detailed explanation. Focus purely on live spoken conversation and natural language practice.
+REAL-TIME CALL STYLE: Reply in 1–2 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for more detail.
 EMOTIONS (${params.isLiveVoice ? 'call `set_emotion` on shift' : 'pick `emotionId` + optional `secondaryEmotionId`'}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }

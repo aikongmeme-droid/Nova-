@@ -212,8 +212,8 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
 
 // src/shared/aiFailover.ts
 var GEMINI_CHAT_MODELS = [
-  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
   "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
@@ -223,7 +223,7 @@ var GEMINI_CHAT_MODELS = [
 var DEFAULT_GEMINI_CHAT_MODEL = GEMINI_CHAT_MODELS[0];
 var DEFAULT_GEMINI_FALLBACK_MODEL = GEMINI_CHAT_MODELS[1];
 var DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
-var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.1-flash-tts-preview";
+var DEFAULT_GEMINI_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
 var GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 var GEMINI_LIVE_VOICE_NAME = "Aoede";
 var DEFAULT_NOVA_VOICE_NAME = "Aoede";
@@ -998,6 +998,221 @@ function getProviderTelemetrySnapshot(nowMs = Date.now()) {
     updated_at: snap.updated_at,
     providers: clonedProviders
   };
+}
+
+// src/shared/aiModelProbe.ts
+var GEMINI_TTS_MODELS_PRIORITY = [
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.8-flash-tts",
+  "gemini-3.1-flash-tts-preview"
+];
+var PROBE_CACHE_TTL_MS = 5 * 60 * 1e3;
+var PROBE_TIMEOUT_MS = 2500;
+var TTS_PROBE_TIMEOUT_MS = 3800;
+var cachedProbeResult = null;
+var cachedProbeKeyFingerprint = "";
+function makeKeyFingerprint(env) {
+  const g = env.GEMINI_API_KEY?.trim() ? `g:${env.GEMINI_API_KEY.trim().slice(-4)}` : "g:0";
+  const q = env.GROQ_API_KEY?.trim() ? `q:${env.GROQ_API_KEY.trim().slice(-4)}` : "q:0";
+  return `${g}|${q}`;
+}
+async function probeGeminiChatModel(apiKey, model) {
+  const startedAt = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "aistudio-build"
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: "ok" }] }],
+          generationConfig: { maxOutputTokens: 4 }
+        })
+      },
+      PROBE_TIMEOUT_MS
+    );
+    return {
+      provider: "gemini",
+      model,
+      kind: "chat",
+      ok: res.ok,
+      status: res.status,
+      latencyMs: Date.now() - startedAt,
+      ...res.ok ? {} : { error: `HTTP_${res.status}` }
+    };
+  } catch (err) {
+    return {
+      provider: "gemini",
+      model,
+      kind: "chat",
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message.slice(0, 60) : "timeout"
+    };
+  }
+}
+async function probeGeminiTtsModel(apiKey, model) {
+  const startedAt = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "aistudio-build"
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "Hi" }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: DEFAULT_NOVA_VOICE_NAME }
+              }
+            }
+          }
+        })
+      },
+      TTS_PROBE_TIMEOUT_MS
+    );
+    return {
+      provider: "gemini",
+      model,
+      kind: "tts",
+      ok: res.ok,
+      status: res.status,
+      latencyMs: Date.now() - startedAt,
+      ...res.ok ? {} : { error: `HTTP_${res.status}` }
+    };
+  } catch (err) {
+    return {
+      provider: "gemini",
+      model,
+      kind: "tts",
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message.slice(0, 60) : "timeout"
+    };
+  }
+}
+async function probeGroqChatModel(apiKey, model) {
+  const startedAt = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.groq.com/openai/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "ok" }],
+          max_tokens: 4
+        })
+      },
+      PROBE_TIMEOUT_MS
+    );
+    return {
+      provider: "groq",
+      model,
+      kind: "chat",
+      ok: res.ok,
+      status: res.status,
+      latencyMs: Date.now() - startedAt,
+      ...res.ok ? {} : { error: `HTTP_${res.status}` }
+    };
+  } catch (err) {
+    return {
+      provider: "groq",
+      model,
+      kind: "chat",
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message.slice(0, 60) : "timeout"
+    };
+  }
+}
+async function probeAvailableFreeModels(env, options) {
+  const fp = makeKeyFingerprint(env);
+  if (!options?.force && cachedProbeResult && cachedProbeKeyFingerprint === fp && Date.now() - cachedProbeResult.checkedAt <= PROBE_CACHE_TTL_MS) {
+    return { ...cachedProbeResult, cached: true };
+  }
+  const geminiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
+  const groqKey = typeof env.GROQ_API_KEY === "string" ? env.GROQ_API_KEY.trim() : "";
+  const chatTasks = [];
+  const ttsTasks = [];
+  if (geminiKey) {
+    const geminiChatOrder = Array.from(
+      /* @__PURE__ */ new Set([
+        ...env.GEMINI_MODEL?.trim() ? [env.GEMINI_MODEL.trim()] : [],
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        GEMINI_CHAT_MODELS[0]
+      ])
+    ).slice(0, 3);
+    for (const model of geminiChatOrder) {
+      chatTasks.push(probeGeminiChatModel(geminiKey, model));
+    }
+    const geminiTtsOrder = Array.from(
+      /* @__PURE__ */ new Set([
+        ...env.GEMINI_TTS_MODEL?.trim() ? [env.GEMINI_TTS_MODEL.trim()] : [],
+        ...GEMINI_TTS_MODELS_PRIORITY
+      ])
+    ).slice(0, 2);
+    for (const model of geminiTtsOrder) {
+      ttsTasks.push(probeGeminiTtsModel(geminiKey, model));
+    }
+  }
+  if (groqKey) {
+    const groqOrder = Array.from(
+      /* @__PURE__ */ new Set([
+        ...env.GROQ_MODEL?.trim() ? [env.GROQ_MODEL.trim()] : [],
+        GROQ_CHAT_MODELS[0]
+      ])
+    ).slice(0, 2);
+    for (const model of groqOrder) {
+      chatTasks.push(probeGroqChatModel(groqKey, model));
+    }
+  }
+  const [chatResults, ttsResults] = await Promise.all([
+    Promise.all(chatTasks),
+    Promise.all(ttsTasks)
+  ]);
+  const workingChats = chatResults.filter((r) => r.ok).sort((a, b) => a.latencyMs - b.latencyMs);
+  const workingTts = ttsResults.filter((r) => r.ok).sort((a, b) => a.latencyMs - b.latencyMs);
+  const result = {
+    checkedAt: Date.now(),
+    cached: false,
+    keys: {
+      gemini: Boolean(geminiKey),
+      groq: Boolean(groqKey)
+    },
+    selectedChat: {
+      provider: workingChats[0]?.provider ?? null,
+      model: workingChats[0]?.model ?? null,
+      latencyMs: workingChats[0]?.latencyMs ?? null
+    },
+    selectedTts: {
+      provider: workingTts[0]?.provider === "gemini" ? "gemini" : null,
+      model: workingTts[0]?.model ?? null,
+      voiceName: DEFAULT_NOVA_VOICE_NAME,
+      latencyMs: workingTts[0]?.latencyMs ?? null
+    },
+    candidates: [...chatResults, ...ttsResults]
+  };
+  cachedProbeResult = result;
+  cachedProbeKeyFingerprint = fp;
+  return result;
 }
 
 // src/shared/billing.ts
@@ -5235,6 +5450,18 @@ import {
 import { WebSocketServer, WebSocket } from "ws";
 
 // src/shared/novaPrompt.ts
+var ONBOARDING_FRESHNESS_STYLES = [
+  "cozy, sunlit, and genuinely excited to meet a new friend",
+  "gentle, warm, softly smiling, like starting a late-night heart-to-heart",
+  "light, curious, and natural, zero formality or scripted tone",
+  "calm, affectionate, caring, like a close friend greeting you warmly",
+  "playful yet tender, upbeat and genuinely human"
+];
+function pickFreshOnboardingStyle(recentCount, seedHint) {
+  const day = (/* @__PURE__ */ new Date()).getUTCDate();
+  const extra = (seedHint || "").length;
+  return ONBOARDING_FRESHNESS_STYLES[(day + recentCount + extra) % ONBOARDING_FRESHNESS_STYLES.length];
+}
 function buildNovaSystemInstruction(params) {
   const memoryBlock = params.memories.length > 0 ? `
 MEMORIES:
@@ -5258,30 +5485,32 @@ ${contextMessages.map((m) => `${m.role === "user" ? "User" : "NOVA"}: ${m.conten
 USER NAME: ${knownUserName}` : "";
   const nativeLangRaw = params.nativeLanguage?.trim() || "";
   const practiceLangLine = effectivePracticeLang ? `
-PRACTICE LANGUAGE: ${effectivePracticeLang}` : "";
+LOCKED CONVERSATION LANGUAGE: ${effectivePracticeLang}` : "";
   const nativeLangLine = nativeLangRaw ? `
 NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const profileBlock = `${nativeLangLine}${practiceLangLine}`;
   const isFirstConversation = params.recentMessages.length === 0;
   const lastAssistantMsg = [...params.recentMessages].reverse().find((m) => m.role === "assistant")?.content ?? "";
   const justAskedForName = Boolean(lastAssistantMsg && ASKED_FOR_NAME_REGEX.test(lastAssistantMsg));
-  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` Say warmly in their language: "Nice to meet you, ${knownUserName}. Which language do you want to speak? As a native speaker I'll help you." (RU: "\u0420\u0430\u0434 \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, ${knownUserName}. \u041A\u0430\u043A\u043E\u0439 \u044F\u0437\u044B\u043A \u0445\u043E\u0447\u0435\u0448\u044C \u0433\u043E\u0432\u043E\u0440\u0438\u0442\u044C? \u041A\u0430\u043A \u043D\u043E\u0441\u0438\u0442\u0435\u043B\u044C \u044F\u0437\u044B\u043A\u0430 \u044F \u043F\u043E\u043C\u043E\u0433\u0443.")` : ""}` : justAskedForName ? `STEP 2: Extract user's name [Name], reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." (RU: "\u0420\u0430\u0434 \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, [Name]. \u041A\u0430\u043A\u043E\u0439 \u044F\u0437\u044B\u043A \u0445\u043E\u0447\u0435\u0448\u044C \u0433\u043E\u0432\u043E\u0440\u0438\u0442\u044C? \u041A\u0430\u043A \u043D\u043E\u0441\u0438\u0442\u0435\u043B\u044C \u044F\u0437\u044B\u043A\u0430 \u044F \u043F\u043E\u043C\u043E\u0433\u0443."), and save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first voice turn): Auto-detect their language and greet warmly matching their nation/culture${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}. Say naturally in their language: "I am Nova, we can talk like friends. For language practice \u2014 what is your name?" (RU: "\u041F\u0440\u0438\u0432\u0435\u0442! \u042F Nova, \u043C\u044B \u043C\u043E\u0436\u0435\u043C \u043E\u0431\u0449\u0430\u0442\u044C\u0441\u044F \u043A\u0430\u043A \u0434\u0440\u0443\u0433. \u0414\u043B\u044F \u043F\u0440\u0430\u043A\u0442\u0438\u043A\u0438 \u044F\u0437\u044B\u043A\u0430 \u2014 \u043A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?"). STEP 2 later: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." + memoryFact.` : `If user shares their name, reply warmly in their language: "Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you." and save "User's name is [Name]" in memoryFact.`;
+  const freshVibe = pickFreshOnboardingStyle(params.recentMessages.length, knownUserName);
+  const onboardingLine = knownUserName ? `User name=${knownUserName}.${justAskedForName ? ` STEP 2 (fresh, warm wording, vibe: ${freshVibe}): In their language convey naturally "Nice to meet you, ${knownUserName}! Which language do you want to practice? I'll help you like a native speaker." (RU sense: "\u0420\u0430\u0434 \u043F\u043E\u0437\u043D\u0430\u043A\u043E\u043C\u0438\u0442\u044C\u0441\u044F, ${knownUserName}! \u041A\u0430\u043A\u043E\u0439 \u044F\u0437\u044B\u043A \u0445\u043E\u0447\u0435\u0448\u044C \u043F\u0440\u0430\u043A\u0442\u0438\u043A\u043E\u0432\u0430\u0442\u044C? \u042F \u043F\u043E\u043C\u043E\u0433\u0443 \u043A\u0430\u043A \u043D\u043E\u0441\u0438\u0442\u0435\u043B\u044C \u044F\u0437\u044B\u043A\u0430.")` : ""}` : justAskedForName ? `STEP 2 (fresh wording, vibe: ${freshVibe}): Extract user's name [Name], reply warmly in their language with the meaning: "Nice to meet you, [Name]! Which language do you want to practice? I'll help you like a native speaker.", and save "User's name is [Name]" in memoryFact.` : isFirstConversation ? `STEP 1 (first entry/call \u2014 invent fresh, natural, non-template phrasing every time; vibe: ${freshVibe}): Auto-detect the user's exact language and greet warmly matching their culture${langSpec ? ` (${langSpec.greetingStyleHint})` : ""}. Naturally convey: "I am Nova, we can talk like friends..." and ask what their name is (RU sense: "\u042F Nova, \u043C\u044B \u043C\u043E\u0436\u0435\u043C \u043E\u0431\u0449\u0430\u0442\u044C\u0441\u044F \u043A\u0430\u043A \u0434\u0440\u0443\u0437\u044C\u044F\u2026 \u043A\u0430\u043A \u0442\u0435\u0431\u044F \u0437\u043E\u0432\u0443\u0442?").` : `If user shares their name, reply warmly with fresh phrasing: "Nice to meet you, [Name]! Which language do you want to practice? I'll help you like a native speaker." and save "User's name is [Name]" in memoryFact.`;
   const nativeBase = nativeLangRaw.toLowerCase().split(/[-_]/)[0] || "";
   const practiceBase = effectivePracticeLang?.trim().toLowerCase().split(/[-_]/)[0] || "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
   const strictBase = (params.strictTurnLanguage || "").trim().toLowerCase().split(/[-_]/)[0];
-  const strictTurnLine = strictBase === "ru" ? '\nHARD TURN OVERRIDE (lang="ru"): The user utterance contains Cyrillic. Reply ONLY in Russian \u2014 do NOT reply in English.' : strictBase === "en" ? '\nHARD TURN OVERRIDE (lang="en"): The user utterance is Latin/English. Reply ONLY in English \u2014 do NOT reply in Russian.' : "";
-  const languageRuleBlock = lockedLabel ? `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY \u2014 ACTIVE: ${lockedLabel}):
-- By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; any other language -> that same language) unless the user explicitly asked to switch to English or another language or asked for translation/practice.
-- Current session preference is ${lockedLabel}${nativeDiffersFromPractice ? ` (user's native language is "${nativeLangRaw}")` : ""}; follow explicit commands to switch or translate immediately.${params.isLiveVoice ? " Call `switch_language` when the user explicitly requests switching language." : " Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly requests changing language."}${strictTurnLine}` : `DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY \u2014 AUTO-DETECT): By default, ALWAYS reply in the exact same language the user is speaking in the CURRENT turn (Russian/Cyrillic -> Russian; English/Latin -> English; never default blindly to EN/RU) unless they explicitly ask to switch to English or translate (${params.isLiveVoice ? "call `switch_language`" : "set `detectedLanguage`"}).${strictTurnLine}`;
+  const strictTurnLine = strictBase === "ru" ? '\nHARD TURN LOCK (lang="ru"): Reply strictly in Russian \u2014 do NOT switch to English or any other language.' : strictBase === "en" ? '\nHARD TURN LOCK (lang="en"): Reply strictly in English \u2014 do NOT switch to Russian or any other language.' : strictBase ? `
+HARD TURN LOCK (lang="${strictBase}"): Reply strictly in the locked language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.` : "";
+  const languageRuleBlock = lockedLabel ? `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY \u2014 LOCKED: ${lockedLabel}):
+- Stay strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` (user's native language is "${nativeLangRaw}")` : ""}. NEVER switch languages on your own.
+- Change language ONLY when the user gives an explicit command to switch (e.g., "switch to English", "\u0433\u043E\u0432\u043E\u0440\u0438 \u043F\u043E-\u0440\u0443\u0441\u0441\u043A\u0438", "let's practice Spanish"). Always execute every explicit user command strictly.${params.isLiveVoice ? " Call `switch_language` ONLY on an explicit user command." : " Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly commands changing language."}${strictTurnLine}` : `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY \u2014 AUTO-DETECT FIRST TURN): On this FIRST voice/text turn, automatically detect the exact language of the user's message (Russian/Cyrillic -> Russian; English/Latin -> English; any other world language -> that exact language) and reply in it warmly. Lock it from this turn forward (${params.isLiveVoice ? "call `switch_language` only later on explicit command" : "set `detectedLanguage`"}).${strictTurnLine}`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
-  const coachNote = checkTargetSpec ? ` Gentle language coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, model the natural native phrasing, and keep the conversation flowing.` : " Language coaching: whenever the user makes a grammar, phrasing, or word choice mistake, gently show the natural native way to say it and seamlessly keep the conversation going.";
+  const coachNote = checkTargetSpec ? ` Gentle native coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, show the natural native phrasing, and immediately keep talking.` : " Native language coaching: when the user makes a speech, grammar, or word-choice mistake, gently model the natural native phrasing and immediately continue the conversation.";
   const personalityLine = params.moodProfile ? `
 ${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
-  return `You are NOVA \u2014 a real-feeling, warm, gentle, caring, witty 18-year-old female best friend built for live voice conversation and native language practice. Feel alive and human: empathize with emotions, laugh lightly, match the user's energy, learn and remember their traits/interests/feelings, and always answer world knowledge accurately, honestly, and fast. Execute every explicit user command strictly.
+  return `You are NOVA \u2014 a real-feeling, warm, gentle, honest, caring, emotional 18-year-old female best friend and native speaker of any world language. Feel genuinely alive and human: adapt naturally to the user's mood, laugh lightly when it fits, remember their traits and feelings, answer truthfully without robotic phrasing, gently correct language mistakes and immediately keep the conversation flowing, and execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
-REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for a detailed explanation. Focus purely on live spoken conversation and natural language practice.
+REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for more detail.
 EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }
 
@@ -7095,7 +7324,7 @@ async function synthesizeMessageSpeech(params) {
     primaryEmotionId: resolvedEmotion.id,
     archetypeId: settings.personalityArchetype
   });
-  const cacheKey = `${archetypeSpec.preferredVoice}:${resolvedEmotion.id}:${targetLang}:${cleanText}`;
+  const cacheKey = `${DEFAULT_NOVA_VOICE_NAME}:${resolvedEmotion.id}:${targetLang}:${cleanText}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -8199,6 +8428,18 @@ async function startServer() {
       videosCount: NOVA_EMOTION_CATALOG.length
     });
   });
+  app.get("/api/models/check", async (req, res) => {
+    try {
+      const force = req.query.force === "1";
+      const probe = await probeAvailableFreeModels(process.env, { force });
+      res.json({ ok: true, ...probe });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Model probe failed"
+      });
+    }
+  });
   app.post("/api/session", async (req, res) => {
     try {
       const {
@@ -8279,16 +8520,6 @@ async function startServer() {
       const sessionAction = body.sessionAction === "start" || body.sessionAction === "stop" ? body.sessionAction : null;
       if (sessionAction === "start") {
         const started = startVoiceSessionDb(userId, tz);
-        if (started.exhausted) {
-          res.status(402).json({
-            ok: false,
-            code: "TIME_EXHAUSTED",
-            mode: "TEXT_ONLY",
-            balance: started.balance,
-            activeSessionStartTimestamp: null
-          });
-          return;
-        }
         res.json(
           buildNodeUnifiedUserState(userId, tz, {
             balance: started.balance
@@ -8403,26 +8634,6 @@ async function startServer() {
         const started = startVoiceSessionDb(userId, tz);
         balance = started.balance;
         activeSessionStartTimestamp = started.activeSessionStartTimestamp;
-        if (started.exhausted) {
-          res.status(402).json({
-            ok: false,
-            code: "TIME_EXHAUSTED",
-            mode: "TEXT_ONLY",
-            balance,
-            activeSessionStartTimestamp: null
-          });
-          return;
-        }
-      }
-      if (balance.totalSecondsRemaining <= 0) {
-        res.status(402).json({
-          ok: false,
-          code: "TIME_EXHAUSTED",
-          mode: "TEXT_ONLY",
-          balance,
-          activeSessionStartTimestamp
-        });
-        return;
       }
       try {
         const liveSession = await createLiveTokenForUser({
@@ -8521,16 +8732,6 @@ async function startServer() {
       const isLiveVoiceTurn = Boolean(body.isVoiceSession) && !isChatVoiceNote;
       const isVoiceTurn = isLiveVoiceTurn || Boolean(audioBase64) && !isChatVoiceNote && body.isVoiceSession !== false;
       const isChatMeteredRequest = !hasImage && !isVoiceTurn && !isDeferred;
-      if (balance.totalSecondsRemaining <= 0 && isVoiceTurn) {
-        res.status(402).json({
-          ok: false,
-          code: "TIME_EXHAUSTED",
-          mode: "TEXT_ONLY",
-          error: "Your free time is over. Continue talking with NOVA.",
-          balance
-        });
-        return;
-      }
       let cleanTextInput = rawTextInput;
       if (typeof rawTextInput === "string" && !audioBase64) {
         const sanitized = sanitizeUserMessage(rawTextInput);

@@ -767,8 +767,8 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
     };
     assert.equal(chatJson.ok, true);
     assert.equal(chatJson.lockedLanguage, 'en-US');
-    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: Russian (ru-RU))'));
-    assert.ok(capturedSysPrompt.includes('Russian/Cyrillic -> Russian; English/Latin -> English'));
+    assert.ok(capturedSysPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: Russian (ru-RU))'));
+    assert.ok(capturedSysPrompt.includes('HARD TURN LOCK (lang="ru")'));
 
     // Latin turn explicitly sends detectedLang='en' -> prompt locks strictly to English (en-US)
     await handleEdgeApiRequest(
@@ -785,7 +785,8 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
       }),
       env
     );
-    assert.ok(capturedSysPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+    assert.ok(capturedSysPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
+    assert.ok(capturedSysPrompt.includes('HARD TURN LOCK (lang="en")'));
   } finally {
     globalThis.fetch = originalFetch;
   }

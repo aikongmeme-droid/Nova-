@@ -473,29 +473,11 @@ export function waitForVoicesReady(
 
 /**
  * Unlocks mobile WebView / iOS / Android Telegram AudioContext + shared HTMLAudioElement
- * + speechSynthesis synchronously inside a user tap gesture.
+ * synchronously inside a user tap gesture (AI-TTS only — zero browser speechSynthesis).
  */
 export function unlockMobileSpeechSynthesis(): void {
   unlockWebAudioContextOnTap();
   unlockSharedFallbackAudioOnTap();
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    typeof SpeechSynthesisUtterance === 'undefined'
-  ) {
-    return;
-  }
-  try {
-    window.speechSynthesis.cancel();
-    const silentUnlock = new SpeechSynthesisUtterance('');
-    silentUnlock.volume = 0;
-    silentUnlock.rate = 1;
-    silentUnlock.pitch = 1;
-    window.speechSynthesis.speak(silentUnlock);
-    window.speechSynthesis.getVoices();
-  } catch {
-    // ignore WebView synthesis warmup errors
-  }
 }
 
 export const SPEECH_CONFLICT_BACKOFF_MS = 1800;
@@ -665,18 +647,9 @@ export function isSpeechRecognitionSupported(targetWindow?: unknown): boolean {
   return getSpeechRecognitionConstructor(targetWindow) !== null;
 }
 
-export function isSpeechSynthesisSupported(targetWindow?: unknown): boolean {
-  const win =
-    (targetWindow as Record<string, unknown> | undefined) ??
-    (typeof window !== 'undefined'
-      ? (window as unknown as Record<string, unknown>)
-      : undefined);
-  if (!win) return false;
-  return (
-    'speechSynthesis' in win &&
-    Boolean(win.speechSynthesis) &&
-    typeof win.SpeechSynthesisUtterance === 'function'
-  );
+export function isSpeechSynthesisSupported(_targetWindow?: unknown): boolean {
+  // Browser Web Speech TTS fallback is intentionally removed; voice uses AI TTS strictly.
+  return false;
 }
 
 /**
@@ -792,8 +765,8 @@ export class SpeechSyncController {
   }
 
   public unlockAudioOnTap(): void {
-    this.ensureVoicesPreloaded();
-    unlockMobileSpeechSynthesis();
+    unlockWebAudioContextOnTap();
+    unlockSharedFallbackAudioOnTap();
   }
 
   public getLanguage(): string {
@@ -1711,7 +1684,7 @@ export class SpeechSyncController {
 
   public speakWithSynthesis(
     text: string,
-    langOverride?: string | null,
+    _langOverride?: string | null,
     options?: {
       rate?: number;
       pitch?: number;
@@ -1725,282 +1698,18 @@ export class SpeechSyncController {
     }
   ): Promise<SpeechSpeakResult> {
     const cleanSpeech = sanitizeSpeechText(text) || text.trim();
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined' ||
-      !cleanSpeech
-    ) {
-      const errorMessage = 'TTS unavailable: unsupported';
-      options?.onError?.(errorMessage, 'unsupported');
-      return Promise.resolve({
-        completed: false,
-        didStart: false,
-        reason: 'unsupported',
-        errorCode: 'unsupported',
-        errorMessage,
-      });
-    }
-
-    let availableVoices = this.getAvailableVoices();
-    // Strict TTS language lock: always derive playback language directly from the actual text.
-    // Never pass "auto", empty lang, or a mismatched language override to speechSynthesis.
-    const ttsTextLang: 'ru-RU' | 'en-US' = resolveStrictTtsLanguageFromText(cleanSpeech);
-    const targetLang = ttsTextLang;
-    this.isSpeakingNow = true;
-    if (this.recognitionActive) {
-      this.pauseRecognition('SPEAKING');
-    } else {
-      this.loopState = 'SPEAKING';
-    }
-
-    // Cancel any active previous reply cleanly (only when starting a brand-new reply)
-    const hadPreviousUtterance = Boolean(this.activeSynthCleanup);
-    const prevCleanup = this.activeSynthCleanup;
-    this.activeSynthCleanup = null;
-    prevCleanup?.(true);
-
-    const rate = Math.max(0.82, Math.min(1.2, options?.rate ?? NOVA_TENDER_VOICE_RATE));
-    const pitch = Math.max(0.88, Math.min(1.2, options?.pitch ?? NOVA_TENDER_VOICE_PITCH));
-    const volume = Math.max(0.2, Math.min(1, options?.volume ?? 1));
-    const maxTimeoutMs = Math.max(1500, Math.min(30000, options?.maxDurationMs ?? 25000));
-    const startTimeoutMs = Math.max(300, Math.min(5000, options?.startTimeoutMs ?? DEFAULT_TTS_START_TIMEOUT_MS));
-
-    return new Promise((resolve) => {
-      let settled = false;
-      let didStart = false;
-      this.isSpeakingNow = true;
-      const estimatedMs = Math.min(
-        maxTimeoutMs,
-        Math.max(1400, Math.round((cleanSpeech.length * 88) / rate))
-      );
-      const startedAt = Date.now();
-      let boundarySeen = false;
-
-      const utterance = new SpeechSynthesisUtterance(cleanSpeech);
-      utterance.lang = targetLang;
-      utterance.rate = rate;
-      utterance.pitch = pitch;
-      utterance.volume = volume;
-
-      const progressTimer = options?.onProgress
-        ? window.setInterval(() => {
-            if (settled || boundarySeen) return;
-            const elapsed = Date.now() - startedAt;
-            options.onProgress?.(Math.min(0.95, elapsed / Math.max(1200, estimatedMs * 0.72)));
-          }, 180)
-        : null;
-
-      let safetyTimer = 0;
-      let startWatchdogTimer = 0;
-      let chosenVoiceName: string | undefined;
-      let chosenVoiceLang: string | undefined;
-
-      const finish = (
-        fromCancel: boolean,
-        reason: SpeechSpeakResult['reason'] = fromCancel ? 'cancelled' : 'ended',
-        errorCode?: string,
-        errorMessage?: string
-      ) => {
-        if (settled) return;
-        settled = true;
-        if (this.activeSynthCleanup === cleanupProxy) {
-          this.activeSynthCleanup = null;
-          this.isSpeakingNow = false;
-          if (!this.recognitionActive) {
-            this.loopState = 'IDLE';
-          }
-        }
-        window.clearTimeout(safetyTimer);
-        window.clearTimeout(startWatchdogTimer);
-        if (progressTimer !== null) window.clearInterval(progressTimer);
-        utterance.onstart = null;
-        utterance.onend = null;
-        utterance.onerror = null;
-        utterance.onboundary = null;
-        if (!fromCancel && reason === 'ended') {
-          options?.onProgress?.(1);
-        }
-        resolve({
-          completed: reason === 'ended',
-          didStart,
-          reason,
-          resolvedLang: targetLang,
-          ...(chosenVoiceName ? { voiceName: chosenVoiceName } : {}),
-          ...(chosenVoiceLang ? { voiceLang: chosenVoiceLang } : {}),
-          ...(errorCode ? { errorCode } : {}),
-          ...(errorMessage ? { errorMessage } : {}),
-        });
-      };
-
-      const cleanupProxy = (fromCancel: boolean) => {
-        finish(fromCancel, fromCancel ? 'cancelled' : 'ended');
-      };
-
-      this.activeSynthCleanup = cleanupProxy;
-      safetyTimer = window.setTimeout(() => finish(false, 'ended'), estimatedMs);
-
-      if (options?.onProgress) {
-        utterance.onboundary = (ev) => {
-          if (settled || typeof ev.charIndex !== 'number') return;
-          boundarySeen = true;
-          options.onProgress?.(Math.min(1, Math.max(0, ev.charIndex / Math.max(1, cleanSpeech.length))));
-        };
-      }
-
-      utterance.onstart = () => {
-        if (settled) return;
-        didStart = true;
-        window.clearTimeout(startWatchdogTimer);
-        options?.onStart?.();
-      };
-      utterance.onend = () => finish(false, 'ended');
-      utterance.onerror = (ev) => {
-        const rawErr =
-          ev && typeof ev === 'object' && 'error' in ev && typeof (ev as { error?: unknown }).error === 'string'
-            ? (ev as { error: string }).error.trim()
-            : '';
-        if (rawErr === 'canceled' || rawErr === 'interrupted') {
-          finish(true, 'cancelled', rawErr);
-          return;
-        }
-        let liveCount = 0;
-        try {
-          const live = window.speechSynthesis.getVoices();
-          liveCount = Array.isArray(live) ? live.length : 0;
-        } catch {
-          liveCount = this.getAvailableVoices().length;
-        }
-        const noVoice = liveCount === 0;
-        const errorCode = rawErr || (noVoice ? 'no-voice' : 'synthesis-failed');
-        const errorMessage = noVoice
-          ? 'No device voice installed'
-          : rawErr
-            ? `TTS unavailable: ${rawErr}`
-            : 'TTS unavailable';
-        options?.onError?.(errorMessage, errorCode);
-        finish(false, 'error', errorCode, errorMessage);
-      };
-
-      const startSpeakingWithVoices = (voicesList: SpeechSynthesisVoice[]) => {
-        if (settled) return;
-        try {
-          const liveVoices = (() => {
-            try {
-              const v = window.speechSynthesis.getVoices();
-              return Array.isArray(v) && v.length > 0 ? v : voicesList;
-            } catch {
-              return voicesList;
-            }
-          })();
-          const targetBase = targetLang === 'ru-RU' ? 'ru' : 'en';
-          const lockedBase = normalizeVoiceBaseLang(this.lockedDeviceVoiceLang);
-          const perLangUri = this.lockedDeviceVoicesByLang.get(targetBase) ?? null;
-          const reusableUri =
-            perLangUri ||
-            (this.lockedDeviceVoiceURI && lockedBase === targetBase
-              ? this.lockedDeviceVoiceURI
-              : null);
-          const voice = selectStrictVoiceForTextLang(liveVoices, targetLang, reusableUri);
-
-          console.info('[NOVA TTS]', {
-            ttsTextLang: targetLang,
-            selectedVoiceName: voice?.name ?? null,
-            selectedVoiceLang: voice?.lang ?? null,
-            ttsEngine: 'speechSynthesis',
-          });
-
-          if (!voice && liveVoices.length > 0) {
-            const errorMessage =
-              targetLang === 'ru-RU'
-                ? 'На устройстве не установлен русский голос для озвучки'
-                : 'No English device voice installed';
-            options?.onError?.(errorMessage, 'no-matching-voice');
-            finish(false, 'error', 'no-matching-voice', errorMessage);
-            return;
-          }
-
-          if (voice) {
-            utterance.voice = voice;
-            utterance.lang = voice.lang || targetLang;
-            chosenVoiceName = voice.name || undefined;
-            chosenVoiceLang = voice.lang || targetLang;
-            const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
-            const chosenBase = normalizeVoiceBaseLang(voice.lang || targetLang);
-            if (chosenUri && chosenBase === targetBase) {
-              this.lockedDeviceVoicesByLang.set(targetBase, chosenUri);
-              if (chosenUri !== this.lockedDeviceVoiceURI) {
-                this.lockedDeviceVoiceURI = chosenUri;
-                this.lockedDeviceVoiceLang = voice.lang || targetLang;
-                const existing = loadLockedVoiceProfile();
-                saveLockedVoiceProfile({
-                  engine: existing?.engine ?? 'device',
-                  serverVoiceId: NOVA_TENDER_VOICE_NAME,
-                  deviceVoiceURI: chosenUri,
-                  deviceVoiceName: voice.name || null,
-                  lang: voice.lang || targetLang,
-                  rate: NOVA_TENDER_VOICE_RATE,
-                  pitch: NOVA_TENDER_VOICE_PITCH,
-                  lockedAt: existing?.lockedAt ?? Date.now(),
-                });
-              }
-            }
-          } else {
-            utterance.lang = targetLang;
-          }
-
-          if (hadPreviousUtterance || window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-            window.speechSynthesis.cancel();
-          }
-          if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
-            window.speechSynthesis.resume();
-          }
-          const effectiveStartTimeoutMs =
-            liveVoices.length === 0 ? Math.min(startTimeoutMs, 650) : startTimeoutMs;
-          startWatchdogTimer = window.setTimeout(() => {
-            if (settled || didStart) return;
-            try {
-              window.speechSynthesis.cancel();
-            } catch {
-              // ignore cancel errors
-            }
-            let liveCount = 0;
-            try {
-              const live = window.speechSynthesis.getVoices();
-              liveCount = Array.isArray(live) ? live.length : 0;
-            } catch {
-              liveCount = this.getAvailableVoices().length;
-            }
-            const noVoice = liveCount === 0;
-            const timeoutErrorCode = noVoice ? 'no-voice' : 'start-timeout';
-            const timeoutMessage = noVoice
-              ? targetLang === 'ru-RU'
-                ? 'На устройстве не установлен русский голос для озвучки'
-                : 'No device voice installed'
-              : 'TTS unavailable: audio engine did not start';
-            options?.onStartTimeout?.(timeoutMessage);
-            finish(false, 'start-timeout', timeoutErrorCode, timeoutMessage);
-          }, effectiveStartTimeoutMs);
-          window.speechSynthesis.speak(utterance);
-        } catch (err) {
-          const msg = err instanceof Error && err.message ? err.message : 'playback failed';
-          const errorMessage = `TTS unavailable: ${msg}`;
-          options?.onError?.(errorMessage, 'throw');
-          finish(false, 'error', 'throw', errorMessage);
-        }
-      };
-
-      if (availableVoices.length > 0) {
-        startSpeakingWithVoices(availableVoices);
-      } else {
-        void waitForVoicesReady(DEFAULT_VOICES_WAIT_TIMEOUT_MS).then((loaded) => {
-          if (loaded.length > 0) {
-            this.cachedVoices = loaded;
-            availableVoices = loaded;
-          }
-          startSpeakingWithVoices(loaded);
-        });
-      }
+    const resolvedLang = resolveStrictTtsLanguageFromText(cleanSpeech);
+    const errorMessage = /^ru/i.test(resolvedLang)
+      ? "Мой голос на секунду притих — пока читаю тебе субтитрами ✨"
+      : "My voice is resting for a moment — I'm right here in subtitles ✨";
+    options?.onError?.(errorMessage, "browser-tts-disabled");
+    return Promise.resolve({
+      completed: false,
+      didStart: false,
+      reason: "unsupported",
+      errorCode: "browser-tts-disabled",
+      errorMessage,
+      resolvedLang,
     });
   }
 
@@ -2011,40 +1720,22 @@ export class SpeechSyncController {
     this.activeSynthCleanup = null;
     cleanup?.(true);
     if (!this.recognitionActive) {
-      this.loopState = 'IDLE';
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore WebView cancel failures
-      }
+      this.loopState = "IDLE";
     }
   }
 }
 
-const chatLockedVoiceByLang = new Map<'ru' | 'en', string>();
 let activeChatTtsCleanup: (() => void) | null = null;
 
 export function cancelChatMessageTts(): void {
   const cleanup = activeChatTtsCleanup;
   activeChatTtsCleanup = null;
   cleanup?.();
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // ignore cancel errors
-    }
-  }
 }
 
 /**
- * Plays an assistant chat message using free browser speechSynthesis ONLY:
- * - Zero paid API calls, zero microphone activation.
- * - Strict text-based language lock (Cyrillic -> ru-RU, else en-US).
- * - Never reads Cyrillic with a foreign/English voice.
- * - Locks one stable voice URI per language (RU / EN).
+ * Browser speechSynthesis is completely disabled.
+ * NOVA plays all voice replies and Chat Listen audio strictly via server AI TTS (/api/tts).
  */
 export function speakChatMessageWithStrictTts(
   text: string,
@@ -2054,237 +1745,18 @@ export function speakChatMessageWithStrictTts(
     onError?: (message: string, code: string) => void;
   }
 ): Promise<SpeechSpeakResult> {
-  const cleanSpeech = sanitizeSpeechText(text) || String(text || '').trim();
+  const cleanSpeech = sanitizeSpeechText(text) || String(text || "").trim();
   const ttsTextLang = resolveStrictTtsLanguageFromText(cleanSpeech);
-  const targetBase: 'ru' | 'en' = ttsTextLang === 'ru-RU' ? 'ru' : 'en';
-
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    typeof SpeechSynthesisUtterance === 'undefined' ||
-    !cleanSpeech
-  ) {
-    const msg =
-      ttsTextLang === 'ru-RU'
-        ? 'No RU voice on device'
-        : 'Speech playback is unavailable on this device';
-    callbacks?.onError?.(msg, 'unsupported');
-    return Promise.resolve({
-      completed: false,
-      didStart: false,
-      reason: 'unsupported',
-      errorCode: 'unsupported',
-      errorMessage: msg,
-      resolvedLang: ttsTextLang,
-    });
-  }
-
-  cancelChatMessageTts();
-  ensureGlobalVoicesListener();
-
-  return new Promise<SpeechSpeakResult>((resolve) => {
-    let settled = false;
-    let didStart = false;
-    let startTimer = 0;
-    let safetyTimer = 0;
-    let speakDelayTimer = 0;
-
-    const finish = (result: SpeechSpeakResult) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(startTimer);
-      window.clearTimeout(safetyTimer);
-      window.clearTimeout(speakDelayTimer);
-      if (activeChatTtsCleanup === cancelFn) {
-        activeChatTtsCleanup = null;
-      }
-      resolve(result);
-    };
-
-    const cancelFn = () => {
-      finish({
-        completed: false,
-        didStart,
-        reason: 'cancelled',
-        resolvedLang: ttsTextLang,
-      });
-    };
-    activeChatTtsCleanup = cancelFn;
-
-    const startWithVoices = (initialVoices: SpeechSynthesisVoice[]) => {
-      if (settled) return;
-      const live = readAndCacheLiveVoices();
-      const voices: SpeechSynthesisVoice[] = live.length > 0 ? live : initialVoices;
-
-      const savedProfile = loadLockedVoiceProfile();
-      const savedBase = savedProfile ? normalizeVoiceBaseLang(savedProfile.lang) : '';
-      const lockedUri =
-        chatLockedVoiceByLang.get(targetBase) ||
-        (savedProfile?.deviceVoiceURI && savedBase === targetBase
-          ? savedProfile.deviceVoiceURI
-          : null);
-
-      const voice = selectStrictVoiceForTextLang(voices, ttsTextLang, lockedUri);
-      console.info('[NOVA TTS]', {
-        ttsTextLang,
-        selectedVoiceName: voice?.name ?? null,
-        selectedVoiceLang: voice?.lang ?? null,
-        ttsEngine: 'speechSynthesis-chat',
-      });
-
-      if (!voice) {
-        const msg =
-          ttsTextLang === 'ru-RU'
-            ? 'No RU voice on device'
-            : 'No EN voice on device';
-        callbacks?.onError?.(msg, 'no-matching-voice');
-        finish({
-          completed: false,
-          didStart: false,
-          reason: 'error',
-          errorCode: 'no-matching-voice',
-          errorMessage: msg,
-          resolvedLang: ttsTextLang,
-        });
-        return;
-      }
-
-      const chosenUri = (voice as { voiceURI?: string }).voiceURI || voice.name;
-      if (chosenUri) {
-        chatLockedVoiceByLang.set(targetBase, chosenUri);
-      }
-
-      const utterance = new SpeechSynthesisUtterance(cleanSpeech);
-      utterance.lang = voice.lang || ttsTextLang;
-      utterance.voice = voice;
-      utterance.rate = NOVA_TENDER_VOICE_RATE;
-      utterance.pitch = NOVA_TENDER_VOICE_PITCH;
-      utterance.volume = 1;
-
-      const maxPlaybackMs = Math.min(35000, Math.max(4500, Math.round(cleanSpeech.length * 140)));
-
-      utterance.onstart = () => {
-        if (settled) return;
-        didStart = true;
-        window.clearTimeout(startTimer);
-        callbacks?.onStart?.();
-      };
-      utterance.onend = () => {
-        if (settled) return;
-        callbacks?.onEnd?.();
-        finish({
-          completed: true,
-          didStart: true,
-          reason: 'ended',
-          resolvedLang: ttsTextLang,
-          ...(voice.name ? { voiceName: voice.name } : {}),
-          ...(voice.lang ? { voiceLang: voice.lang } : {}),
-        });
-      };
-      utterance.onerror = (ev) => {
-        if (settled) return;
-        const code =
-          ev && typeof ev === 'object' && 'error' in ev && typeof (ev as { error?: unknown }).error === 'string'
-            ? (ev as { error: string }).error
-            : 'synthesis-failed';
-        if (code === 'canceled' || code === 'interrupted') {
-          callbacks?.onEnd?.();
-          finish({
-            completed: false,
-            didStart,
-            reason: 'cancelled',
-            errorCode: code,
-            resolvedLang: ttsTextLang,
-          });
-          return;
-        }
-        const msg =
-          ttsTextLang === 'ru-RU'
-            ? 'No RU voice on device'
-            : 'Could not play voice on this device';
-        callbacks?.onError?.(msg, code);
-        finish({
-          completed: false,
-          didStart,
-          reason: 'error',
-          errorCode: code,
-          errorMessage: msg,
-          resolvedLang: ttsTextLang,
-        });
-      };
-
-      const dispatchSpeak = () => {
-        if (settled) return;
-        try {
-          if (window.speechSynthesis.paused && typeof window.speechSynthesis.resume === 'function') {
-            window.speechSynthesis.resume();
-          }
-          startTimer = window.setTimeout(() => {
-            if (settled || didStart) return;
-            try {
-              window.speechSynthesis.cancel();
-            } catch {
-              // ignore
-            }
-            const msg =
-              ttsTextLang === 'ru-RU'
-                ? 'No RU voice on device'
-                : 'No EN voice on device';
-            callbacks?.onError?.(msg, 'start-timeout');
-            finish({
-              completed: false,
-              didStart: false,
-              reason: 'start-timeout',
-              errorCode: 'start-timeout',
-              errorMessage: msg,
-              resolvedLang: ttsTextLang,
-            });
-          }, 1600);
-          safetyTimer = window.setTimeout(() => {
-            if (settled) return;
-            try {
-              window.speechSynthesis.cancel();
-            } catch {
-              // ignore
-            }
-            callbacks?.onEnd?.();
-            finish({
-              completed: didStart,
-              didStart,
-              reason: 'ended',
-              resolvedLang: ttsTextLang,
-              ...(voice.name ? { voiceName: voice.name } : {}),
-              ...(voice.lang ? { voiceLang: voice.lang } : {}),
-            });
-          }, maxPlaybackMs);
-          window.speechSynthesis.speak(utterance);
-        } catch {
-          const msg =
-            ttsTextLang === 'ru-RU'
-              ? 'No RU voice on device'
-              : 'Could not start speech playback';
-          callbacks?.onError?.(msg, 'throw');
-          finish({
-            completed: false,
-            didStart: false,
-            reason: 'error',
-            errorCode: 'throw',
-            errorMessage: msg,
-            resolvedLang: ttsTextLang,
-          });
-        }
-      };
-
-      // Chrome/Android often drops speak() if called synchronously in the same tick right after cancel()
-      speakDelayTimer = window.setTimeout(dispatchSpeak, 40);
-    };
-
-    const cached = readAndCacheLiveVoices();
-    if (cached.length > 0) {
-      startWithVoices(cached);
-    } else {
-      void waitForVoicesReady(DEFAULT_VOICES_WAIT_TIMEOUT_MS).then(startWithVoices);
-    }
+  const msg = /^ru/i.test(ttsTextLang)
+    ? "Мой голос на секунду притих — пока читаю тебе субтитрами ✨"
+    : "My voice is resting for a moment — I'm right here in subtitles ✨";
+  callbacks?.onError?.(msg, "browser-tts-disabled");
+  return Promise.resolve({
+    completed: false,
+    didStart: false,
+    reason: "unsupported",
+    errorCode: "browser-tts-disabled",
+    errorMessage: msg,
+    resolvedLang: ttsTextLang,
   });
 }
-

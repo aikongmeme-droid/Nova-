@@ -598,7 +598,7 @@ test('POST /api/tts falls back to Cloudflare Workers AI @cf/deepgram/aura-1 with
   assert.equal(seenCalls[0].model, '@cf/deepgram/aura-1');
   assert.deepEqual(seenCalls[0].input, { text: 'Привет! Я рядом.', speaker: 'asteria' });
   assert.equal(data.mimeType, 'audio/mpeg');
-  assert.equal(data.voiceId, 'asteria');
+  assert.equal(data.voiceId, 'Aoede');
   assert.ok(data.audioBase64.length > 0);
 });
 
@@ -683,7 +683,7 @@ test('POST /api/chat returns structured diagnostics (skippedProviders, model, tt
     };
     assert.equal(json.ok, true);
     assert.equal(json.replyLanguage, 'ru-RU');
-    assert.equal(json.lockedLanguage, 'ru-RU');
+    assert.equal(json.lockedLanguage, 'en-US');
     assert.equal(json.diagnostics.detectedInputLanguage, 'ru-RU');
     assert.equal(json.diagnostics.provider, 'gemini');
     assert.ok(json.diagnostics.model);
@@ -699,7 +699,7 @@ test('POST /api/chat returns structured diagnostics (skippedProviders, model, tt
     );
     assert.match(
       (json.diagnostics as { turnLogLine?: string }).turnLogLine || '',
-      /^\[STT: ru, .*\] -> \[LLM: gemini, \d+ms, ru\] -> \[TTS: .+\/ru\]$/
+      /^\[STT: ru, .*\] -> \[LLM: gemini\/[^,]+, \d+ms, ru\] -> \[TTS: .+\/ru\]$/
     );
   } finally {
     globalThis.fetch = origFetch;

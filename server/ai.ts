@@ -1244,7 +1244,7 @@ export async function synthesizeMessageSpeech(params: {
     archetypeId: settings.personalityArchetype,
   });
 
-  const cacheKey = `${archetypeSpec.preferredVoice}:${resolvedEmotion.id}:${targetLang}:${cleanText}`;
+  const cacheKey = `${DEFAULT_NOVA_VOICE_NAME}:${resolvedEmotion.id}:${targetLang}:${cleanText}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     return cached;

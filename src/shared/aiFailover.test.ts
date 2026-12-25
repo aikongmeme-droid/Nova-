@@ -47,8 +47,8 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
   assert.deepEqual(GEMINI_CHAT_MODELS, [
-    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
@@ -63,7 +63,7 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
     'openai/gpt-oss-120b',
     'qwen/qwen3-32b',
   ]);
-  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.1-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
   assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2000);
   assert.equal(GROQ_FAST_TIMEOUT_MS, 2000);
@@ -75,10 +75,10 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
   assert.equal(attempts[0].usedKey, 'key1');
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
   assert.equal(attempts[0].timeoutMs, 2000);
 
-  assert.equal(attempts[1].model, 'gemini-3.1-flash-lite');
+  assert.equal(attempts[1].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[2].model, 'gemini-4-hydrogen');
   assert.equal(attempts[3].model, 'gemini-3.8-flash');
   assert.equal(attempts[4].model, 'gemini-3.6-flash');
@@ -120,7 +120,7 @@ test('buildAiChatAttempts adds all 7 Gemini free-tier models on single GEMINI_AP
 
   assert.equal(attempts.length, 7);
   assert.equal(attempts[0].label, 'primary');
-  assert.equal(attempts[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
   assert.equal(attempts[3].model, 'gemini-3.8-flash');
   assert.equal(attempts[6].provider, 'gemini');
   if (attempts[6].provider === 'gemini') {
@@ -153,7 +153,7 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[0].model, 'gemini-3.8-flash-lite-tts');
   assert.equal(attempts[0].timeoutMs, PRIMARY_TTS_TIMEOUT_MS);
   assert.equal(attempts[1].apiKey, 'pk');
-  assert.equal(attempts[1].model, 'gemini-3.1-flash-tts-preview');
+  assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
 test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 6, and supports omitHistoryBlock', () => {
@@ -198,11 +198,11 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     isLiveVoice: true,
   });
   assert.ok(livePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
-  assert.ok(livePrompt.includes('Привет! Я Nova, мы можем общаться как друг. Для практики языка — как тебя зовут?'));
-  assert.ok(step2Prompt.includes('Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу.'));
-  assert.ok(livePrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE'));
-  assert.ok(livePrompt.includes('exact same language the user is speaking in the CURRENT turn'));
-  assert.ok(livePrompt.includes('Execute every explicit user command strictly'));
+  assert.ok(livePrompt.includes('Я Nova, мы можем общаться как друзья'));
+  assert.ok(step2Prompt.includes('Nice to meet you, [Name]! Which language do you want to practice? I\'ll help you like a native speaker.'));
+  assert.ok(livePrompt.includes('STRICT CONVERSATION LANGUAGE LOCK'));
+  assert.ok(livePrompt.includes('AUTO-DETECT FIRST TURN'));
+  assert.ok(livePrompt.includes('execute every explicit user command strictly'));
   assert.ok(!livePrompt.toLowerCase().includes('food scanner'));
 
   const personalizedPrompt = buildNovaSystemInstruction({
@@ -216,8 +216,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   });
   assert.ok(personalizedPrompt.includes('USER NAME: Alisher'));
   assert.ok(personalizedPrompt.includes('NATIVE LANGUAGE: uz'));
-  assert.ok(personalizedPrompt.includes('PRACTICE LANGUAGE: en-US'));
-  assert.ok(personalizedPrompt.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+  assert.ok(personalizedPrompt.includes('LOCKED CONVERSATION LANGUAGE: en-US'));
+  assert.ok(personalizedPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
 
   const ruNativePracticeEn = buildNovaSystemInstruction({
     memories: [],
@@ -227,7 +227,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     practiceLanguage: 'en-US',
     isLiveVoice: false,
   });
-  assert.ok(ruNativePracticeEn.includes('DEFAULT CURRENT-TURN LANGUAGE RULE (MANDATORY — ACTIVE: English (en-US))'));
+  assert.ok(ruNativePracticeEn.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
   assert.ok(ruNativePracticeEn.includes('user\'s native language is "ru"'));
 
   const knownNameFollowup = buildNovaSystemInstruction({
@@ -239,9 +239,9 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     lockedLanguage: 'uz-UZ',
     isLiveVoice: true,
   });
-  assert.ok(knownNameFollowup.includes("Nice to meet you, Timur. Which language do you want to speak? As a native speaker I'll help you."));
-  assert.ok(knownNameFollowup.includes('Рад познакомиться, Timur. Какой язык хочешь говорить? Как носитель языка я помогу.'));
-  assert.ok(knownNameFollowup.includes('follow explicit commands to switch or translate immediately'));
+  assert.ok(knownNameFollowup.includes("Nice to meet you, Timur! Which language do you want to practice? I'll help you like a native speaker."));
+  assert.ok(knownNameFollowup.includes('Рад познакомиться, Timur! Какой язык хочешь практиковать? Я помогу как носитель языка.'));
+  assert.ok(knownNameFollowup.includes('execute every explicit user command strictly'));
 
   const justAskedUnknownNamePrompt = buildNovaSystemInstruction({
     memories: [],
@@ -256,10 +256,9 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     lockedLanguage: 'uz-UZ',
     isLiveVoice: false,
   });
-  assert.ok(justAskedUnknownNamePrompt.includes("STEP 2: Extract user's name [Name]"));
-  assert.ok(justAskedUnknownNamePrompt.includes("Nice to meet you, [Name]. Which language do you want to speak? As a native speaker I'll help you."));
-  assert.ok(justAskedUnknownNamePrompt.includes('Рад познакомиться, [Name]. Какой язык хочешь говорить? Как носитель языка я помогу.'));
-  assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (first conversation'));
+  assert.ok(justAskedUnknownNamePrompt.includes("STEP 2 (fresh wording"));
+  assert.ok(justAskedUnknownNamePrompt.includes("Nice to meet you, [Name]! Which language do you want to practice? I'll help you like a native speaker."));
+  assert.ok(!justAskedUnknownNamePrompt.includes('STEP 1 (first entry/call'));
 });
 
 test('hasAnyAiProviderConfigured detects single GEMINI_API_KEY or GROQ_API_KEY', () => {
@@ -446,7 +445,7 @@ test('60s provider/model cooldown registry protects free-tier quota across seque
       nowMs: t0,
     });
     const afterModel429 = filterActiveAiAttempts(attempts, t0 + 5000);
-    assert.equal(afterModel429[0].model, 'gemini-3.5-flash-lite');
+    assert.equal(afterModel429[0].model, 'gemini-3.1-flash-lite');
     assert.equal(
       afterModel429.some((a) => a.model === 'gemini-4-hydrogen'),
       false
