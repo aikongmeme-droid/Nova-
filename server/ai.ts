@@ -304,6 +304,7 @@ export async function runNovaChatTurn(params: {
   imageBase64?: string;
   imageMimeType?: string;
   hintLanguage?: string;
+  detectedLang?: 'ru' | 'en';
   practiceLanguage?: string | null;
   nativeLanguage?: string;
   generateVoice?: boolean;
@@ -357,19 +358,36 @@ export async function runNovaChatTurn(params: {
 
   const isFirstTurnAutoDetect =
     params.isFirstTurn === true && params.practiceLanguage === null;
-  const activeBaseLang = isFirstTurnAutoDetect
-    ? null
-    : normalizeToBcp47(params.practiceLanguage) ||
-      settings.lockedLanguage ||
-      null;
-  const preResolvedLang = isFirstTurnAutoDetect
-    ? null
-    : !hasImage && params.textInput?.trim()
-      ? resolveNextConversationLanguage({
-          currentLanguage: activeBaseLang,
-          userText: params.textInput,
-        }).language || 'en-US'
-      : activeBaseLang || 'en-US';
+  const textHasCyrillic = Boolean(params.textInput && /[а-яА-ЯёЁ]/.test(params.textInput));
+  const textHasLatin = Boolean(params.textInput && /[a-zA-Z]/.test(params.textInput));
+  const directScriptLang: string | null = !hasImage
+    ? textHasCyrillic
+      ? 'ru-RU'
+      : params.detectedLang === 'ru'
+        ? 'ru-RU'
+        : params.detectedLang === 'en' && !textHasCyrillic
+          ? 'en-US'
+          : textHasLatin && !textHasCyrillic && !params.practiceLanguage && !settings.lockedLanguage
+            ? 'en-US'
+            : null
+    : null;
+  const activeBaseLang = directScriptLang
+    ? directScriptLang
+    : isFirstTurnAutoDetect
+      ? null
+      : normalizeToBcp47(params.practiceLanguage) ||
+        settings.lockedLanguage ||
+        null;
+  const preResolvedLang = directScriptLang
+    ? directScriptLang
+    : isFirstTurnAutoDetect
+      ? null
+      : !hasImage && params.textInput?.trim()
+        ? resolveNextConversationLanguage({
+            currentLanguage: activeBaseLang,
+            userText: params.textInput,
+          }).language || 'en-US'
+        : activeBaseLang || 'en-US';
   const effectiveNativeLang =
     (typeof params.nativeLanguage === 'string' && params.nativeLanguage.trim()) ||
     'en';
@@ -901,11 +919,12 @@ export async function runNovaChatTurn(params: {
     };
   }
 
-  const effectiveLang =
-    finalLang.language ||
-    normalizeToBcp47(parsed.detectedLanguage) ||
-    activeBaseLang ||
-    'en-US';
+  const effectiveLang = directScriptLang
+    ? directScriptLang
+    : finalLang.language ||
+      normalizeToBcp47(parsed.detectedLanguage) ||
+      activeBaseLang ||
+      'en-US';
   const replyLang =
     hasImage && !finalLang.didSwitch
       ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(parsed.detectedLanguage) || effectiveLang

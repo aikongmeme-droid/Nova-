@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MessageCircle, Sparkles, X } from 'lucide-react';
+import { MessageCircle, Sparkles, Star, X } from 'lucide-react';
 import {
   getEmotionSpec,
   inferEmotionFromText,
@@ -36,6 +36,7 @@ import { ChatDrawer } from './components/ChatDrawer';
 import { MicController, NovaVoiceStatus } from './components/MicController';
 import { NovaVideoStage } from './components/NovaVideoStage';
 import { TapRippleOverlay } from './components/TapRippleOverlay';
+import { TelegramStarsModal } from './components/TelegramStarsModal';
 import {
   getClientIdentity,
   getTelegramWebApp,
@@ -136,6 +137,9 @@ export default function App() {
   const [subtitleTtsError, setSubtitleTtsError] = useState<string | null>(null);
 
   const [chatDrawerOpen, setChatDrawerOpen] = useState<boolean>(false);
+  const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
+  const [paidSecondsRemaining, setPaidSecondsRemaining] = useState<number>(0);
+  const paidSecondsRef = useRef<number>(0);
   const [chatSending, setChatSending] = useState<boolean>(false);
   const [chatCooldownSec, setChatCooldownSec] = useState<number>(0);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -226,8 +230,8 @@ export default function App() {
       telegram_user_id: identityRef.current.telegramUserId ?? null,
       balance: {
         freeSecondsRemaining: 0,
-        paidSecondsRemaining: 0,
-        totalSecondsRemaining: 0,
+        paidSecondsRemaining: paidSecondsRef.current,
+        totalSecondsRemaining: paidSecondsRef.current,
       },
       history: historyRef.current,
       memories: memoriesRef.current,
@@ -573,6 +577,20 @@ export default function App() {
       if (typeof data.sessionToken === 'string' && data.sessionToken && identityRef.current.userId) {
         identityRef.current.sessionToken = data.sessionToken;
         setStoredSessionToken(identityRef.current.userId, data.sessionToken);
+      }
+      const serverBal = data.balance as { paidSecondsRemaining?: unknown; paidSeconds?: unknown } | undefined;
+      const rawPaidSecs =
+        typeof serverBal?.paidSecondsRemaining === 'number'
+          ? serverBal.paidSecondsRemaining
+          : typeof serverBal?.paidSeconds === 'number'
+            ? serverBal.paidSeconds
+            : typeof data.paidSeconds === 'number'
+              ? data.paidSeconds
+              : null;
+      if (rawPaidSecs !== null && Number.isFinite(rawPaidSecs)) {
+        const nextPaid = Math.max(0, Math.floor(rawPaidSecs));
+        paidSecondsRef.current = nextPaid;
+        setPaidSecondsRemaining(nextPaid);
       }
       const resolvedUid = identityRef.current.userId;
       const localSnap = loadLocalUserState(resolvedUid) ?? cachedLocal;
@@ -2475,10 +2493,10 @@ export default function App() {
         </div>
       </div>
 
-      {/* Subtle Top-Right Daily Nova Greeting Accent (unique per day) */}
+      {/* Subtle Top-Right Daily Nova Greeting Accent + Compact Buy Minutes trigger */}
       <div
         data-testid="nova-daily-accent"
-        className="fixed top-[max(1rem,calc(env(safe-area-inset-top)+0.65rem))] right-4 sm:right-6 z-20 max-w-[min(56vw,260px)] pointer-events-none flex flex-col items-end text-right"
+        className="fixed top-[max(1rem,calc(env(safe-area-inset-top)+0.65rem))] right-4 sm:right-6 z-20 max-w-[min(56vw,260px)] pointer-events-none flex flex-col items-end text-right gap-1.5"
       >
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/52 backdrop-blur-xl border border-emerald-300/25 shadow-[0_6px_18px_rgba(0,0,0,0.4)]">
           <Sparkles className="w-3 h-3 text-[#34FF8A] shrink-0" aria-hidden="true" />
@@ -2486,7 +2504,17 @@ export default function App() {
             {dailyAccent.moodBadge}
           </span>
         </div>
-        <p className="mt-1 hidden sm:block text-[11px] font-medium text-white/80 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] leading-snug">
+        <button
+          type="button"
+          onClick={() => setStarsModalOpen(true)}
+          data-testid="buy-minutes-button"
+          aria-label={/^ru/i.test(lockedLanguage ?? nativeLanguage ?? '') ? 'Купить минуты' : 'Buy Minutes'}
+          className="pointer-events-auto min-h-[34px] px-3 py-1 rounded-full bg-black/68 hover:bg-amber-400/20 active:scale-[0.96] backdrop-blur-xl border border-amber-300/45 text-amber-200 hover:text-amber-100 text-[11px] font-semibold tracking-wide inline-flex items-center gap-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.45)] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+        >
+          <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" aria-hidden="true" />
+          <span>Buy Minutes</span>
+        </button>
+        <p className="hidden sm:block text-[11px] font-medium text-white/80 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] leading-snug">
           {dailyAccent.greeting}
         </p>
       </div>
@@ -2536,7 +2564,7 @@ export default function App() {
       />
 
       {/* Fixed Bottom-Right Chat button (safe-area aware, clears bottom call dock) */}
-      {!chatDrawerOpen && (
+      {!chatDrawerOpen && !starsModalOpen && (
         <button
           type="button"
           onClick={() => {
@@ -2637,6 +2665,25 @@ export default function App() {
               error: formatNovaNotice('tts_unavailable', lang),
             };
           }
+        }}
+      />
+
+      {/* Real Telegram Stars (XTR) payment modal */}
+      <TelegramStarsModal
+        open={starsModalOpen}
+        userId={identityRef.current.userId}
+        telegramUserId={identityRef.current.telegramUserId}
+        tgInitData={identityRef.current.tgInitData}
+        sessionToken={identityRef.current.sessionToken}
+        tzOffsetMinutes={identityRef.current.tzOffsetMinutes}
+        paidSecondsRemaining={paidSecondsRemaining}
+        preferredLang={lockedLanguage ?? nativeLanguage}
+        onClose={() => setStarsModalOpen(false)}
+        onPaymentConfirmed={(nextPaidSeconds) => {
+          const safePaid = Math.max(0, Math.floor(nextPaidSeconds));
+          paidSecondsRef.current = safePaid;
+          setPaidSecondsRemaining(safePaid);
+          persistLocalSnapshot();
         }}
       />
 

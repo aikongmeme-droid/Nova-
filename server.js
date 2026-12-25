@@ -4973,12 +4973,12 @@ function getUserSettings(userId) {
     const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
     db.prepare(
       `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, native_language, personality_archetype, personality_traits, updated_at)
-       VALUES (?, 1, 1, 'en-US', '', 'adaptive', ?, ?)`
+       VALUES (?, 1, 1, NULL, '', 'adaptive', ?, ?)`
     ).run(userId, defaultTraitsJson, Date.now());
     return {
       memoryEnabled: true,
       subtitlesEnabled: true,
-      lockedLanguage: "en-US",
+      lockedLanguage: null,
       nativeLanguage: null,
       personalityArchetype: "adaptive",
       personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS }
@@ -4987,7 +4987,7 @@ function getUserSettings(userId) {
   return {
     memoryEnabled: row.memory_enabled === 1,
     subtitlesEnabled: row.subtitles_enabled === 1,
-    lockedLanguage: row.locked_language ?? "en-US",
+    lockedLanguage: row.locked_language ?? null,
     nativeLanguage: row.native_language && row.native_language.trim() ? row.native_language.trim() : null,
     personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
     personalityTraits: parsePersonalityTraits(row.personality_traits)
@@ -6173,7 +6173,9 @@ function verifyTelegramWebAppInitData(initData) {
     const dataCheckString = Array.from(params.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
     const secretKey = crypto3.createHmac("sha256", "WebAppData").update(botToken).digest();
     const expectedHash = crypto3.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
-    if (hash !== expectedHash) {
+    const hashBuf = Buffer.from(hash.toLowerCase(), "utf8");
+    const expectedBuf = Buffer.from(expectedHash.toLowerCase(), "utf8");
+    if (hashBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(hashBuf, expectedBuf)) {
       return { valid: false };
     }
     const userRaw = params.get("user");
@@ -6239,6 +6241,7 @@ async function createTelegramStarsInvoice(params) {
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(1e4),
     body: JSON.stringify({
       title: `NOVA AI \u2014 ${pkg.minutes} Minutes`,
       description: `${pkg.minutes} voice conversation minutes with NOVA (${pkg.stars} Telegram Stars)`,
@@ -6254,7 +6257,8 @@ async function createTelegramStarsInvoice(params) {
     })
   });
   const tgData = await tgResp.json();
-  if (!tgResp.ok || !tgData.ok || !tgData.result) {
+  const isSafeTelegramUrl = typeof tgData.result === "string" && /^https:\/\/t\.me\//i.test(tgData.result.trim());
+  if (!tgResp.ok || !tgData.ok || !tgData.result || !isSafeTelegramUrl) {
     return {
       ok: false,
       configured: true,
@@ -6299,7 +6303,8 @@ async function verifyOrderViaTelegramApi(orderId, tzOffsetMinutes = 0) {
   }
   try {
     const resp = await fetch(
-      `https://api.telegram.org/bot${botToken}/getStarTransactions?limit=100`
+      `https://api.telegram.org/bot${botToken}/getStarTransactions?limit=100`,
+      { signal: AbortSignal.timeout(1e4) }
     );
     const data = await resp.json();
     if (data.ok && data.result?.transactions) {
@@ -6611,8 +6616,11 @@ async function runNovaChatTurn(params) {
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || "image/jpeg").trim() || "image/jpeg";
   const isFirstTurnAutoDetect = params.isFirstTurn === true && params.practiceLanguage === null;
-  const activeBaseLang = isFirstTurnAutoDetect ? null : normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || null;
-  const preResolvedLang = isFirstTurnAutoDetect ? null : !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
+  const textHasCyrillic = Boolean(params.textInput && /[а-яА-ЯёЁ]/.test(params.textInput));
+  const textHasLatin = Boolean(params.textInput && /[a-zA-Z]/.test(params.textInput));
+  const directScriptLang = !hasImage ? textHasCyrillic ? "ru-RU" : params.detectedLang === "ru" ? "ru-RU" : params.detectedLang === "en" && !textHasCyrillic ? "en-US" : textHasLatin && !textHasCyrillic && !params.practiceLanguage && !settings.lockedLanguage ? "en-US" : null : null;
+  const activeBaseLang = directScriptLang ? directScriptLang : isFirstTurnAutoDetect ? null : normalizeToBcp47(params.practiceLanguage) || settings.lockedLanguage || null;
+  const preResolvedLang = directScriptLang ? directScriptLang : isFirstTurnAutoDetect ? null : !hasImage && params.textInput?.trim() ? resolveNextConversationLanguage({
     currentLanguage: activeBaseLang,
     userText: params.textInput
   }).language || "en-US" : activeBaseLang || "en-US";
@@ -7066,7 +7074,7 @@ Respond ONLY with valid JSON (no markdown fences) having keys: userTranscript, r
       languageSwitched: false
     };
   }
-  const effectiveLang = finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || activeBaseLang || "en-US";
+  const effectiveLang = directScriptLang ? directScriptLang : finalLang.language || normalizeToBcp47(parsed.detectedLanguage) || activeBaseLang || "en-US";
   const replyLang = hasImage && !finalLang.didSwitch ? normalizeToBcp47(effectiveNativeLang) || normalizeToBcp47(parsed.detectedLanguage) || effectiveLang : effectiveLang;
   const effectiveArchetype = parsed.requestedArchetype?.trim() ? normalizePersonalityArchetype(parsed.requestedArchetype.trim()) : settings.personalityArchetype;
   let updatedTraits = settings.personalityTraits;
@@ -8781,6 +8789,7 @@ async function startServer() {
       const isFirstTurnAutoDetect = body.isFirstTurn === true && body.lockedLanguage === null;
       const requestedPracticeLang = isFirstTurnAutoDetect ? null : typeof body.lockedLanguage === "string" && body.lockedLanguage.trim() ? body.lockedLanguage.trim() : typeof body.practiceLanguage === "string" && body.practiceLanguage.trim() ? body.practiceLanguage.trim() : typeof body.practice_language === "string" && body.practice_language.trim() ? body.practice_language.trim() : void 0;
       const requestedNativeLang = typeof body.nativeLanguage === "string" && body.nativeLanguage.trim() ? body.nativeLanguage.trim() : typeof body.native_language === "string" && body.native_language.trim() ? body.native_language.trim() : void 0;
+      const incomingDetectedLang = body.detectedLang === "ru" || body.detectedLang === "en" ? body.detectedLang : void 0;
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
@@ -8789,6 +8798,7 @@ async function startServer() {
         imageBase64: hasImage ? rawImageBase64 : void 0,
         imageMimeType: hasImage ? imageMimeType : void 0,
         hintLanguage: typeof hintLanguage === "string" ? hintLanguage : void 0,
+        detectedLang: incomingDetectedLang,
         practiceLanguage: requestedPracticeLang,
         nativeLanguage: requestedNativeLang,
         generateVoice: effectiveGenerateVoice,

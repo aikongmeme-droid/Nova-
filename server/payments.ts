@@ -64,7 +64,9 @@ export function verifyTelegramWebAppInitData(
       .update(dataCheckString)
       .digest('hex');
 
-    if (hash !== expectedHash) {
+    const hashBuf = Buffer.from(hash.toLowerCase(), 'utf8');
+    const expectedBuf = Buffer.from(expectedHash.toLowerCase(), 'utf8');
+    if (hashBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(hashBuf, expectedBuf)) {
       return { valid: false };
     }
 
@@ -156,6 +158,7 @@ export async function createTelegramStarsInvoice(params: {
   const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({
       title: `NOVA AI — ${pkg.minutes} Minutes`,
       description: `${pkg.minutes} voice conversation minutes with NOVA (${pkg.stars} Telegram Stars)`,
@@ -177,7 +180,10 @@ export async function createTelegramStarsInvoice(params: {
     description?: string;
   };
 
-  if (!tgResp.ok || !tgData.ok || !tgData.result) {
+  const isSafeTelegramUrl =
+    typeof tgData.result === 'string' && /^https:\/\/t\.me\//i.test(tgData.result.trim());
+
+  if (!tgResp.ok || !tgData.ok || !tgData.result || !isSafeTelegramUrl) {
     return {
       ok: false,
       configured: true,
@@ -235,7 +241,8 @@ export async function verifyOrderViaTelegramApi(
 
   try {
     const resp = await fetch(
-      `https://api.telegram.org/bot${botToken}/getStarTransactions?limit=100`
+      `https://api.telegram.org/bot${botToken}/getStarTransactions?limit=100`,
+      { signal: AbortSignal.timeout(10000) }
     );
     const data = (await resp.json()) as {
       ok: boolean;

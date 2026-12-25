@@ -687,12 +687,12 @@ export function getUserSettings(userId: string): UserSettings {
     const defaultTraitsJson = JSON.stringify(DEFAULT_PERSONALITY_TRAITS);
     db.prepare(
       `INSERT INTO user_settings (user_id, memory_enabled, subtitles_enabled, locked_language, native_language, personality_archetype, personality_traits, updated_at)
-       VALUES (?, 1, 1, 'en-US', '', 'adaptive', ?, ?)`
+       VALUES (?, 1, 1, NULL, '', 'adaptive', ?, ?)`
     ).run(userId, defaultTraitsJson, Date.now());
     return {
       memoryEnabled: true,
       subtitlesEnabled: true,
-      lockedLanguage: 'en-US',
+      lockedLanguage: null,
       nativeLanguage: null,
       personalityArchetype: 'adaptive',
       personalityTraits: { ...DEFAULT_PERSONALITY_TRAITS },
@@ -702,7 +702,7 @@ export function getUserSettings(userId: string): UserSettings {
   return {
     memoryEnabled: row.memory_enabled === 1,
     subtitlesEnabled: row.subtitles_enabled === 1,
-    lockedLanguage: row.locked_language ?? 'en-US',
+    lockedLanguage: row.locked_language ?? null,
     nativeLanguage: row.native_language && row.native_language.trim() ? row.native_language.trim() : null,
     personalityArchetype: normalizePersonalityArchetype(row.personality_archetype),
     personalityTraits: parsePersonalityTraits(row.personality_traits),

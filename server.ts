@@ -761,6 +761,11 @@ async function startServer() {
             ? body.native_language.trim()
             : undefined;
 
+      const incomingDetectedLang =
+        body.detectedLang === 'ru' || body.detectedLang === 'en'
+          ? (body.detectedLang as 'ru' | 'en')
+          : undefined;
+
       const result = await runNovaChatTurn({
         userId,
         textInput: cleanTextInput,
@@ -769,6 +774,7 @@ async function startServer() {
         imageBase64: hasImage ? rawImageBase64 : undefined,
         imageMimeType: hasImage ? imageMimeType : undefined,
         hintLanguage: typeof hintLanguage === 'string' ? hintLanguage : undefined,
+        detectedLang: incomingDetectedLang,
         practiceLanguage: requestedPracticeLang,
         nativeLanguage: requestedNativeLang,
         generateVoice: effectiveGenerateVoice,
