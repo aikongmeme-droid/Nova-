@@ -46,7 +46,7 @@ import {
   setStoredSessionToken,
 } from './utils/clientIdentity';
 import { formatNovaNotice, getNovaDailyAccent } from './utils/novaGreeting';
-import { resolveFixedEdgeTtsVoice } from './shared/edgeTtsVoices';
+import { DEFAULT_MULTILINGUAL_TTS_VOICE } from './shared/edgeTtsVoices';
 import {
   FAST_END_OF_SPEECH_MS,
   type MicPermissionState,
@@ -181,6 +181,7 @@ export default function App() {
   const fallbackAudioObjectUrlRef = useRef<string | null>(null);
   const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const ttsQueueRef = useRef<ReturnType<typeof createTtsQueuePlayer> | null>(null);
+  const lastTtsErrorRef = useRef<string | null>(null);
   const lastTranscriptRef = useRef<string>('');
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
@@ -1299,27 +1300,19 @@ export default function App() {
       onProgress?: (progress: number) => void,
       signal?: AbortSignal
     ): Promise<boolean> => {
-      const { userId, telegramUserId, tgInitData, sessionToken } = identityRef.current;
-      if (!sessionToken && !tgInitData && !telegramUserId) {
-        console.error('[NOVA TTS ERROR]', {
-          endpoint: '/api/tts',
-          reason: 'missing session identity',
-        });
-        setSubtitleTtsError(formatNovaNotice('tts_unavailable', 'en-US'));
-        return false;
-      }
-
+      lastTtsErrorRef.current = null;
       const result = await ttsQueueRef.current!.enqueue({
         text,
         language,
-        auth: { userId, telegramUserId, tgInitData, sessionToken },
         signal,
         shouldContinue,
         onProgress,
       });
 
       if (!result.ok && result.error !== 'cancelled') {
-        setSubtitleTtsError('Voice is temporarily unavailable — showing subtitles.');
+        const statusMsg = result.error || 'TTS error: ERR';
+        lastTtsErrorRef.current = statusMsg;
+        setSubtitleTtsError(statusMsg);
       }
       return result.ok;
     },
@@ -1733,7 +1726,7 @@ export default function App() {
 
           if (voiceSessionSeqRef.current === turnSessionSeq) {
             setSubtitleNeedsTapToHear(true);
-            setSubtitleTtsError('Voice is temporarily unavailable — showing subtitles.');
+            setSubtitleTtsError(lastTtsErrorRef.current || 'TTS error: ERR');
           }
         })().finally(() => {
           if (
@@ -2400,7 +2393,7 @@ export default function App() {
 
     if (!played && voiceSessionSeqRef.current === mySeq) {
       setSubtitleNeedsTapToHear(true);
-      setSubtitleTtsError('Voice is temporarily unavailable — showing subtitles.');
+      setSubtitleTtsError(lastTtsErrorRef.current || 'TTS error: ERR');
     }
 
     if (
@@ -2612,8 +2605,8 @@ export default function App() {
       data-voice-state={voiceState}
       data-voice-init-phase={voiceInitPhase}
       data-mic-permission={micPermission}
-      data-tts-engine="edge-tts"
-      data-tts-voice={resolveFixedEdgeTtsVoice({ languageHint: lockedLanguage }).voice}
+      data-tts-engine="nova-tts-worker"
+      data-tts-voice={DEFAULT_MULTILINGUAL_TTS_VOICE}
       data-locked-language={lockedLanguage ?? ''}
       data-speech-lang={lockedLanguage ?? speechSyncRef.current.getLanguage()}
       data-emotion-id={emotionId}
@@ -2816,7 +2809,7 @@ export default function App() {
           if (signal.aborted) return { ok: true };
           return ok
             ? { ok: true }
-            : { ok: false, error: 'Voice is temporarily unavailable.' };
+            : { ok: false, error: lastTtsErrorRef.current || 'TTS error: ERR' };
         }}
       />
 

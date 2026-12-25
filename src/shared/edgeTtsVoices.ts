@@ -1,6 +1,12 @@
+export const DEFAULT_MULTILINGUAL_TTS_VOICE = 'en-US-AvaMultilingualNeural';
 export const EDGE_TTS_RU_VOICE = 'ru-RU-SvetlanaNeural';
 export const EDGE_TTS_EN_VOICE = 'en-US-AriaNeural';
 export const EDGE_TTS_OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
+
+export function resolveNovaTtsVoice(explicitVoice?: string | null): string {
+  const trimmed = typeof explicitVoice === 'string' ? explicitVoice.trim() : '';
+  return trimmed || DEFAULT_MULTILINGUAL_TTS_VOICE;
+}
 
 export interface FixedEdgeTtsVoice {
   lang: string;

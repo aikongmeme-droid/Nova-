@@ -1,11 +1,35 @@
-import { resolveFixedEdgeTtsVoice, sanitizeTextForEdgeSsml } from '../shared/edgeTtsVoices';
+import {
+  DEFAULT_MULTILINGUAL_TTS_VOICE,
+  resolveNovaTtsVoice,
+  sanitizeTextForEdgeSsml,
+} from '../shared/edgeTtsVoices';
 
-export const TTS_ENDPOINT = '/api/tts';
+export const TTS_ENDPOINT = 'https://nova-tts.aikongmeme.workers.dev/tts';
+export const TTS_DEFAULT_VOICE = DEFAULT_MULTILINGUAL_TTS_VOICE;
 export const TTS_RETRY_DELAY_MS = 250;
 export const TTS_FETCH_TIMEOUT_MS = 9500;
 
+export function extractTtsErrorCode(err: unknown): string {
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err || '');
+  const httpMatch = msg.match(/\bHTTP\s+(\d{3})\b/i);
+  if (httpMatch) return httpMatch[1];
+  const codeMatch = msg.match(/\b(4\d\d|5\d\d)\b/);
+  if (codeMatch) return codeMatch[1];
+  if (/timeout|timed out|TimeoutError/i.test(msg)) return 'TIMEOUT';
+  if (/empty/i.test(msg)) return 'EMPTY';
+  if (/playback|decode/i.test(msg)) return 'PLAYBACK';
+  if (/abort/i.test(msg)) return 'ABORTED';
+  if (/network|failed to fetch|load failed/i.test(msg)) return 'NETWORK';
+  return 'ERR';
+}
+
+export function formatTtsErrorStatus(code: string): string {
+  return `TTS error: ${code}`;
+}
+
 export interface TtsQueueEnqueueOptions {
   text: string;
+  voice?: string | null;
   language?: string | null;
   auth?: {
     userId?: string;
@@ -26,6 +50,7 @@ export interface TtsQueueResult {
   voice: string;
   lang: string;
   attempts: number;
+  errorCode?: string;
   error?: string;
 }
 
@@ -49,6 +74,8 @@ export interface TtsQueueDeps {
     voice: string;
     lang: string;
     attempts: number;
+    errorCode: string;
+    status: string;
     reason: string;
   }) => void;
   onPlaybackStart?: () => void;
@@ -68,8 +95,9 @@ interface InternalQueueItem {
 /**
  * Single FIFO TTS Queue Player:
  * - Strictly plays ONE phrase at a time in FIFO order (never overlaps).
- * - Uses ONLY POST /api/tts returning MP3 with one fixed female Neural voice per language.
- * - Retries ONCE quickly on the exact same endpoint & voice; never switches to another engine.
+ * - Uses ONLY POST https://nova-tts.aikongmeme.workers.dev/tts returning audio/mpeg.
+ * - Defaults to en-US-AvaMultilingualNeural for ANY language (unless an explicit voice is passed).
+ * - Retries ONCE on the exact same endpoint & voice; never switches to system/device voice.
  */
 export function createTtsQueuePlayer(deps: TtsQueueDeps) {
   const queue: InternalQueueItem[] = [];
@@ -84,7 +112,7 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
   const logError =
     deps.logError ??
     ((payload) => {
-      console.error('[NOVA TTS ERROR]', payload);
+      console.error(`[NOVA TTS] ${payload.status}`, payload);
     });
 
   const runNext = async (): Promise<void> => {
@@ -125,7 +153,7 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
         let attempts = 0;
         let mp3Bytes: ArrayBuffer | null = null;
 
-        // Strictly 1 initial attempt + 1 fast retry on the exact same endpoint & voice
+        // Strictly 1 initial attempt + 1 retry on the exact same endpoint & voice
         for (let attempt = 0; attempt < 2; attempt++) {
           if (isCancelled()) break;
           attempts = attempt + 1;
@@ -141,10 +169,10 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
               mp3Bytes = bytes;
               break;
             }
-            lastError = 'Empty MP3 response from /api/tts';
+            lastError = 'Empty audio/mpeg response';
           } catch (err) {
             if (isCancelled()) break;
-            lastError = err instanceof Error ? err.message : String(err);
+            lastError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
           }
 
           if (attempt === 0 && !isCancelled()) {
@@ -167,21 +195,26 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
 
         if (!mp3Bytes) {
           item.opts.signal?.removeEventListener('abort', externalAbortHandler);
+          const errorCode = extractTtsErrorCode(lastError);
+          const status = formatTtsErrorStatus(errorCode);
           logError({
             endpoint: TTS_ENDPOINT,
             voice: item.voice,
             lang: item.lang,
             attempts,
+            errorCode,
+            status,
             reason: lastError,
           });
-          item.opts.onError?.(lastError);
+          item.opts.onError?.(status);
           currentItem = null;
           item.resolve({
             ok: false,
             voice: item.voice,
             lang: item.lang,
             attempts,
-            error: lastError,
+            errorCode,
+            error: status,
           });
           continue;
         }
@@ -208,20 +241,25 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
         currentItem = null;
 
         if (!played && !isCancelled()) {
+          const errorCode = 'PLAYBACK';
+          const status = formatTtsErrorStatus(errorCode);
           logError({
             endpoint: TTS_ENDPOINT,
             voice: item.voice,
             lang: item.lang,
             attempts,
+            errorCode,
+            status,
             reason: lastError || 'MP3 playback failed',
           });
-          item.opts.onError?.(lastError || 'MP3 playback failed');
+          item.opts.onError?.(status);
           item.resolve({
             ok: false,
             voice: item.voice,
             lang: item.lang,
             attempts,
-            error: lastError || 'MP3 playback failed',
+            errorCode,
+            error: status,
           });
         } else {
           item.resolve({
@@ -240,10 +278,8 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
 
   const enqueue = (opts: TtsQueueEnqueueOptions): Promise<TtsQueueResult> => {
     const cleanText = sanitizeTextForEdgeSsml(opts.text);
-    const { lang, voice } = resolveFixedEdgeTtsVoice({
-      text: cleanText || opts.text,
-      languageHint: opts.language,
-    });
+    const voice = resolveNovaTtsVoice(opts.voice);
+    const lang = typeof opts.language === 'string' && opts.language.trim() ? opts.language.trim() : 'auto';
 
     if (!cleanText) {
       return Promise.resolve({
@@ -251,7 +287,8 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
         voice,
         lang,
         attempts: 0,
-        error: 'Empty text',
+        errorCode: 'EMPTY',
+        error: formatTtsErrorStatus('EMPTY'),
       });
     }
 
@@ -300,7 +337,8 @@ export function createTtsQueuePlayer(deps: TtsQueueDeps) {
 }
 
 /**
- * Default fetch implementation for POST /api/tts returning raw MP3 bytes (audio/mpeg).
+ * Sends POST JSON { text, voice } directly to https://nova-tts.aikongmeme.workers.dev/tts
+ * and returns raw audio/mpeg bytes.
  */
 export async function fetchEdgeTtsMp3(params: {
   text: string;
@@ -320,15 +358,10 @@ export async function fetchEdgeTtsMp3(params: {
     headers: {
       'Content-Type': 'application/json',
       Accept: 'audio/mpeg',
-      ...(params.auth?.sessionToken ? { 'x-nova-session': params.auth.sessionToken } : {}),
     },
     signal: combinedSignal,
     body: JSON.stringify({
-      userId: params.auth?.userId,
-      telegram_user_id: params.auth?.telegramUserId,
-      tgInitData: params.auth?.tgInitData,
       text: params.text,
-      language: params.language,
       voice: params.voice,
     }),
   });
@@ -338,9 +371,15 @@ export async function fetchEdgeTtsMp3(params: {
     throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`);
   }
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType && contentType.includes('application/json')) {
+    const errJson = await res.text().catch(() => '');
+    throw new Error(`HTTP 502: Unexpected JSON response ${errJson.slice(0, 120)}`);
+  }
+
   const buffer = await res.arrayBuffer();
   if (!buffer || buffer.byteLength === 0) {
-    throw new Error('Empty MP3 stream returned from /api/tts');
+    throw new Error('Empty audio/mpeg stream');
   }
   return buffer;
 }
