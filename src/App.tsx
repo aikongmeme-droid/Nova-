@@ -57,7 +57,18 @@ import {
   queryMicPermissionState,
   resolveStrictTtsLanguageFromText,
 } from './utils/speechSync';
-import { createTtsQueuePlayer, fetchEdgeTtsMp3 } from './utils/ttsQueuePlayer';
+import {
+  createTtsQueuePlayer,
+  fetchEdgeTtsMp3,
+  fetchOptionalWorkerMp3,
+} from './utils/ttsQueuePlayer';
+import {
+  formatNoLiveVoiceNotice,
+  getOptionalTtsWorkerUrl,
+  speakNoRobot,
+  stopNoRobotSpeech,
+  warmupLiveVoices,
+} from './utils/speakNoRobot';
 import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
@@ -582,6 +593,7 @@ export default function App() {
 
   const stopFallbackAudio = useCallback(() => {
     ttsQueueRef.current?.cancelAll();
+    stopNoRobotSpeech();
     stopFallbackAudioElement();
   }, [stopFallbackAudioElement]);
 
@@ -1291,6 +1303,11 @@ export default function App() {
     });
   }
 
+  // Silent live-voice cache warmup on start (no audio played)
+  useEffect(() => {
+    void warmupLiveVoices();
+  }, []);
+
   const tryPlayServerTtsFallback = useCallback(
     async (
       text: string,
@@ -1301,22 +1318,69 @@ export default function App() {
       signal?: AbortSignal
     ): Promise<boolean> => {
       lastTtsErrorRef.current = null;
-      const result = await ttsQueueRef.current!.enqueue({
-        text,
-        language,
-        signal,
-        shouldContinue,
-        onProgress,
-      });
+      setSubtitleTtsError(null);
 
-      if (!result.ok && result.error !== 'cancelled') {
-        const statusMsg = result.error || 'TTS error: ERR';
-        lastTtsErrorRef.current = statusMsg;
-        setSubtitleTtsError(statusMsg);
+      // Optional external TTS worker cascade (OFF by default unless TTS_WORKER_URL is set)
+      const optionalWorkerUrl = getOptionalTtsWorkerUrl();
+      if (optionalWorkerUrl) {
+        const abortController = new AbortController();
+        const externalAbort = () => abortController.abort();
+        signal?.addEventListener('abort', externalAbort, { once: true });
+        try {
+          const mp3Bytes = await fetchOptionalWorkerMp3({
+            workerUrl: optionalWorkerUrl,
+            text,
+            language: language || '',
+            signal: abortController.signal,
+          });
+          if (signal?.aborted || (shouldContinue && !shouldContinue())) {
+            return false;
+          }
+          const playedWorker = await playServerAudioBytes(
+            mp3Bytes,
+            'audio/mpeg',
+            shouldContinue,
+            onProgress
+          );
+          if (playedWorker) {
+            return true;
+          }
+        } catch {
+          // On 429, network error, or timeout, fall back immediately to speakNoRobot
+        } finally {
+          signal?.removeEventListener('abort', externalAbort);
+        }
       }
-      return result.ok;
+
+      if (signal?.aborted || (shouldContinue && !shouldContinue())) {
+        return false;
+      }
+
+      // Strict anti-robot client-side browser speech synthesis
+      let blockedLang: string | null = null;
+      const started = await speakNoRobot(
+        text,
+        language || undefined,
+        (lang) => {
+          blockedLang = lang;
+          const notice = formatNoLiveVoiceNotice(lang);
+          lastTtsErrorRef.current = notice;
+          setSubtitleTtsError(notice);
+        },
+        {
+          shouldContinue: () => !signal?.aborted && (shouldContinue ? shouldContinue() : true),
+          onProgress,
+        }
+      );
+
+      if (!started && blockedLang && !lastTtsErrorRef.current) {
+        const notice = formatNoLiveVoiceNotice(blockedLang);
+        lastTtsErrorRef.current = notice;
+        setSubtitleTtsError(notice);
+      }
+      return started;
     },
-    []
+    [playServerAudioBytes]
   );
 
   const runTurnRequest = useCallback(

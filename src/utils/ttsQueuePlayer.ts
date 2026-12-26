@@ -383,3 +383,52 @@ export async function fetchEdgeTtsMp3(params: {
   }
   return buffer;
 }
+
+/**
+ * Optional external worker POST helper.
+ * Used ONLY when TTS_WORKER_URL is explicitly configured (defaults to OFF).
+ */
+export async function fetchOptionalWorkerMp3(params: {
+  workerUrl: string;
+  text: string;
+  language: string;
+  voice?: string;
+  signal: AbortSignal;
+  timeoutMs?: number;
+}): Promise<ArrayBuffer> {
+  const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? 6000);
+  const combinedSignal =
+    typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([params.signal, timeoutSignal])
+      : params.signal;
+
+  const res = await fetch(params.workerUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'audio/mpeg, audio/*;q=0.9',
+    },
+    signal: combinedSignal,
+    body: JSON.stringify({
+      text: params.text,
+      lang: params.language,
+      voice: resolveNovaTtsVoice(params.voice),
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.includes('audio') && !contentType.includes('octet-stream')) {
+    throw new Error(`HTTP 502: Non-audio content-type`);
+  }
+
+  const buffer = await res.arrayBuffer();
+  if (!buffer || buffer.byteLength === 0) {
+    throw new Error('Empty audio/mpeg stream');
+  }
+  return buffer;
+}
+
