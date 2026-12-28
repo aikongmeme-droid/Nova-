@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_NOVATTS_WORKER_URL,
   fetchNovattsSingleChunk,
   normalizeTtsSourceLabel,
   playNovattsChunkedCascade,
   runNovattsDiagnostics,
   selectFemaleBrowserVoice,
+  speakWithInstantFallback,
   splitTextIntoSpeechChunks,
 } from './novaTtsCascade';
 import type { SpeechSynthesisLike, VoiceLike } from './speakNoRobot';
@@ -193,3 +195,57 @@ test('runNovattsDiagnostics reports ok=true with provider=local on 429 when loca
   assert.equal(diag.postStatus, 429);
   assert.deepEqual(diag.details, ['elevenlabs:429', 'edge:503']);
 });
+
+test('speakWithInstantFallback enforces 800ms timeout, falls back on 401/402/500/timeout, and toggles mic hooks', async () => {
+  assert.equal(DEFAULT_FETCH_TIMEOUT_MS, 800);
+
+  for (const status of [401, 402, 500]) {
+    const events: string[] = [];
+    const res = await speakWithInstantFallback('Привет!', {
+      lang: 'ru-RU',
+      playMp3: async () => false,
+      fetchImpl: async () => new Response('err', { status }),
+      onSpeakingStart: (src) => events.push(`start:${src}`),
+      onSpeakingEnd: (src) => events.push(`end:${src}`),
+      speakFallback: async () => true,
+    });
+    assert.equal(res.played, true);
+    assert.deepEqual(events, ['start:local', 'end:local']);
+  }
+
+  // Non-audio 200 (e.g. text/html) also falls back instantly
+  const htmlFallbackEvents: string[] = [];
+  const htmlRes = await speakWithInstantFallback('Hello', {
+    lang: 'en-US',
+    playMp3: async () => false,
+    fetchImpl: async () =>
+      new Response('<html>oops</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    onSpeakingStart: (src) => htmlFallbackEvents.push(`start:${src}`),
+    onSpeakingEnd: (src) => htmlFallbackEvents.push(`end:${src}`),
+    speakFallback: async () => true,
+  });
+  assert.equal(htmlRes.played, true);
+  assert.deepEqual(htmlFallbackEvents, ['start:local', 'end:local']);
+
+  // Timeout aborts via AbortController and switches to local immediately
+  const startMs = Date.now();
+  const timeoutEvents: string[] = [];
+  const timeoutRes = await speakWithInstantFallback('Hola!', {
+    lang: 'es-ES',
+    timeoutMs: 60,
+    playMp3: async () => false,
+    fetchImpl: async (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        });
+      }),
+    onSpeakingStart: (src) => timeoutEvents.push(`start:${src}`),
+    onSpeakingEnd: (src) => timeoutEvents.push(`end:${src}`),
+    speakFallback: async () => true,
+  });
+  assert.equal(timeoutRes.played, true);
+  assert.ok(Date.now() - startMs < 500);
+  assert.deepEqual(timeoutEvents, ['start:local', 'end:local']);
+});
+

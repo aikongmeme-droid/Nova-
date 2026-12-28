@@ -62,8 +62,9 @@ import {
   fetchEdgeTtsMp3,
 } from './utils/ttsQueuePlayer';
 import {
-  playNovattsChunkedCascade,
+  DEFAULT_FETCH_TIMEOUT_MS,
   resolveDefaultNovattsWorkerUrl,
+  speakWithInstantFallback,
   type TtsProviderUsed,
 } from './utils/novaTtsCascade';
 import {
@@ -1329,7 +1330,7 @@ export default function App() {
       lastTtsErrorRef.current = null;
       setSubtitleTtsError(null);
 
-      // Cancel any previous in-flight chunked TTS fetches cleanly
+      // Cancel any previous in-flight TTS fetch cleanly
       if (activeTtsAbortRef.current) {
         activeTtsAbortRef.current.abort();
       }
@@ -1341,16 +1342,23 @@ export default function App() {
       const workerUrl = resolveDefaultNovattsWorkerUrl(getOptionalTtsWorkerUrl());
 
       try {
-        const result = await playNovattsChunkedCascade({
-          text,
+        const result = await speakWithInstantFallback(text, {
           lang: language || undefined,
           workerUrl,
+          timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
           signal: localAbort.signal,
           shouldContinue: () =>
             !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
           playMp3: ({ mp3Bytes, contentType, shouldContinue: keepGoing, onProgress: onChunkProgress }) =>
             playServerAudioBytes(mp3Bytes, contentType || 'audio/mpeg', keepGoing, onChunkProgress),
           onProgress,
+          onSpeakingStart: () => {
+            // Pause microphone / recognition while server audio or browser speechSynthesis talks
+            speechSyncRef.current.setExternalSpeaking(true);
+          },
+          onSpeakingEnd: () => {
+            speechSyncRef.current.setExternalSpeaking(false);
+          },
           onProviderUsed: (provider, meta) => {
             setLastTtsProvider(provider);
             console.info('[NOVA CASCADE] TTS', {
@@ -1368,6 +1376,16 @@ export default function App() {
         }
         return false;
       } finally {
+        speechSyncRef.current.setExternalSpeaking(false);
+        if (
+          !localAbort.signal.aborted &&
+          isActiveRef.current &&
+          statusRef.current !== 'muted' &&
+          statusRef.current !== 'paused' &&
+          statusRef.current !== 'microphone_busy'
+        ) {
+          speechSyncRef.current.resumeRecognition();
+        }
         signal?.removeEventListener('abort', forwardAbort);
         if (activeTtsAbortRef.current === localAbort) {
           activeTtsAbortRef.current = null;
@@ -2862,7 +2880,7 @@ export default function App() {
           speechSyncRef.current.endDictation();
         }}
         onServerTtsFallback={async (text, lang, signal) => {
-          const ok = await tryPlayServerTtsFallback(
+          await tryPlayServerTtsFallback(
             text,
             resolveStrictTtsLanguageFromText(text) || lang,
             null,
@@ -2870,10 +2888,7 @@ export default function App() {
             undefined,
             signal
           );
-          if (signal.aborted) return { ok: true };
-          return ok
-            ? { ok: true }
-            : { ok: false, error: lastTtsErrorRef.current || 'TTS error: ERR' };
+          return { ok: true };
         }}
       />
 

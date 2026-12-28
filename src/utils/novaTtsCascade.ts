@@ -63,6 +63,8 @@ export interface PlayNovattsCascadeParams {
   }) => Promise<boolean>;
   onProgress?: (progress: number) => void;
   onProviderUsed?: (provider: CanonicalTtsSource, meta?: { lang: string; voiceName?: string }) => void;
+  onSpeakingStart?: (source: CanonicalTtsSource, lang: string) => void;
+  onSpeakingEnd?: (source: CanonicalTtsSource, lang: string) => void;
   onBlocked?: (lang: string) => void;
   fetchImpl?: typeof fetch;
   synth?: SpeechSynthesisLike | null;
@@ -88,8 +90,8 @@ export interface NovattsDiagnosticsResult {
   error?: string;
 }
 
-const DEFAULT_FETCH_TIMEOUT_MS = 8500;
-const DIAGNOSTICS_TIMEOUT_MS = 9000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 800;
+const DIAGNOSTICS_TIMEOUT_MS = 2500;
 const LOCAL_VOICE_WAIT_TIMEOUT_MS = 1500;
 
 const FEMALE_VOICE_HINTS = [
@@ -498,29 +500,32 @@ export async function fetchNovattsSingleChunk(params: {
 
     const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
     const isJson = contentType.includes('application/json');
+    const isAudio = contentType === '' || contentType.startsWith('audio/');
 
-    // If worker responds with JSON (even HTTP 200 with { useLocal: true }) -> switch cleanly to local female voice
-    if (!res.ok || isJson) {
-      let error = res.ok ? 'use_local' : `http_${res.status}`;
-      let useLocal = !res.ok && res.status === 429;
+    // Any status !== 200 (401, 402, 429, 5xx), JSON ({ useLocal: true }), or non-audio -> instant local female fallback
+    if (res.status !== 200 || isJson || !isAudio) {
+      let error = res.status === 200 ? 'use_local' : `http_${res.status}`;
+      let useLocal = true;
       let details: NovattsDetailEntry[] | undefined;
-      try {
-        const json = (await res.json()) as {
-          error?: string;
-          useLocal?: boolean;
-          details?: NovattsDetailEntry[];
-        };
-        if (json?.useLocal === true) {
-          useLocal = true;
+      if (isJson) {
+        try {
+          const json = (await res.json()) as {
+            error?: string;
+            useLocal?: boolean;
+            details?: NovattsDetailEntry[];
+          };
+          if (typeof json?.error === 'string' && json.error) {
+            error = json.error;
+          }
+          if (Array.isArray(json?.details)) {
+            details = json.details;
+          }
+          if (json?.useLocal === true) {
+            useLocal = true;
+          }
+        } catch {
+          // non-JSON body
         }
-        if (typeof json?.error === 'string' && json.error) {
-          error = json.error;
-        }
-        if (Array.isArray(json?.details)) {
-          details = json.details;
-        }
-      } catch {
-        // non-JSON body
       }
       return { ok: false, status: res.status, useLocal, error, details };
     }
@@ -631,16 +636,21 @@ export async function playNovattsChunkedCascade(
           const canonical = normalizeTtsSourceLabel(result.provider);
           lastProvider = result.provider;
           params.onProviderUsed?.(canonical, { lang: result.lang || resolvedLang });
+          params.onSpeakingStart?.(canonical, result.lang || resolvedLang);
 
-          const ok = await params.playMp3({
-            mp3Bytes: result.audio,
-            contentType: result.contentType,
-            shouldContinue: canContinue,
-            onProgress: reportChunkProgress,
-          });
-          if (ok) {
-            anyPlayed = true;
-            playedChunk = true;
+          try {
+            const ok = await params.playMp3({
+              mp3Bytes: result.audio,
+              contentType: result.contentType,
+              shouldContinue: canContinue,
+              onProgress: reportChunkProgress,
+            });
+            if (ok) {
+              anyPlayed = true;
+              playedChunk = true;
+            }
+          } finally {
+            params.onSpeakingEnd?.(canonical, result.lang || resolvedLang);
           }
         }
       }
@@ -648,34 +658,44 @@ export async function playNovattsChunkedCascade(
 
     if (!canContinue()) break;
 
-    // 2) Seamless local female voice fallback (no red error, no stop)
+    // 2) Instant local female voice fallback (no red error, no silence, pauses mic during speech)
     if (!playedChunk) {
       if (!pendingFetch && workerUrl && i + 1 < totalChunks) {
         pendingFetch = startFetch(i + 1);
       }
 
       if (customFallback) {
-        const ok = await customFallback(chunk, resolvedLang, params.onBlocked, {
-          shouldContinue: canContinue,
-          onProgress: reportChunkProgress,
-        });
-        if (ok) {
-          anyPlayed = true;
-          lastProvider = 'speakNoRobot';
-          params.onProviderUsed?.('local', { lang: resolvedLang });
+        params.onSpeakingStart?.('local', resolvedLang);
+        try {
+          const ok = await customFallback(chunk, resolvedLang, params.onBlocked, {
+            shouldContinue: canContinue,
+            onProgress: reportChunkProgress,
+          });
+          if (ok) {
+            anyPlayed = true;
+            lastProvider = 'speakNoRobot';
+            params.onProviderUsed?.('local', { lang: resolvedLang });
+          }
+        } finally {
+          params.onSpeakingEnd?.('local', resolvedLang);
         }
       } else {
-        const localRes = await speakLocalFemaleCascade(chunk, resolvedLang, {
-          synth: params.synth,
-          shouldContinue: canContinue,
-          onProgress: reportChunkProgress,
-          onStart: (voice, lang) => {
-            params.onProviderUsed?.('local', { lang, voiceName: voice?.name });
-          },
-        });
-        if (localRes.ok) {
-          anyPlayed = true;
-          lastProvider = 'local';
+        params.onSpeakingStart?.('local', resolvedLang);
+        try {
+          const localRes = await speakLocalFemaleCascade(chunk, resolvedLang, {
+            synth: params.synth,
+            shouldContinue: canContinue,
+            onProgress: reportChunkProgress,
+            onStart: (voice, lang) => {
+              params.onProviderUsed?.('local', { lang, voiceName: voice?.name });
+            },
+          });
+          if (localRes.ok) {
+            anyPlayed = true;
+            lastProvider = 'local';
+          }
+        } finally {
+          params.onSpeakingEnd?.('local', resolvedLang);
         }
       }
     }
@@ -690,6 +710,29 @@ export async function playNovattsChunkedCascade(
     provider: anyPlayed ? lastProvider : 'none',
     lang: resolvedLang,
   };
+}
+
+export interface SpeakWithInstantFallbackOptions
+  extends Omit<PlayNovattsCascadeParams, 'text'> {}
+
+/**
+ * Single shared TTS engine for BOTH Live microphone screen and Chat Listen button.
+ * - Strict 800 ms AbortController timeout on https://novatts.aikongmeme.workers.dev.
+ * - Instant zero-error fallback to local female speechSynthesis on timeout, network error,
+ *   any status !== 200 (401/402/429/5xx), or JSON/non-audio response.
+ * - Fires onSpeakingStart / onSpeakingEnd so speech recognition pauses during playback
+ *   and resumes automatically on end/error for uninterrupted phone-mode dialogue.
+ */
+export async function speakWithInstantFallback(
+  text: string,
+  options: SpeakWithInstantFallbackOptions
+): Promise<{ played: boolean; provider: TtsProviderUsed; lang: string }> {
+  return playNovattsChunkedCascade({
+    ...options,
+    text,
+    workerUrl: resolveDefaultNovattsWorkerUrl(options.workerUrl),
+    timeoutMs: options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+  });
 }
 
 /**
