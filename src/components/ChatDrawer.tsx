@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Loader2,
   MessageCircle,
@@ -15,6 +16,15 @@ import { MAX_CHAT_MESSAGE_LENGTH } from '../shared/inputFilter';
 import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import { formatNovaNotice } from '../utils/novaGreeting';
+import {
+  runNovattsDiagnostics,
+  type NovattsDiagnosticsResult,
+  type TtsProviderUsed,
+} from '../utils/novaTtsCascade';
+import {
+  getOptionalTtsWorkerUrl,
+  TTS_WORKER_URL_STORAGE_KEY,
+} from '../utils/speakNoRobot';
 import { resolveStrictTtsLanguageFromText } from '../utils/speechSync';
 
 interface ChatDrawerProps {
@@ -24,6 +34,8 @@ interface ChatDrawerProps {
   cooldownRemainingSec: number;
   errorMessage: string | null;
   preferredLang?: string | null;
+  lastLlmProvider?: string;
+  lastTtsProvider?: TtsProviderUsed;
   onClose: () => void;
   onSendMessage: (text: string) => Promise<boolean>;
   onClearHistory: () => void;
@@ -127,6 +139,8 @@ export function ChatDrawer({
   onDismissError,
   onBeforeStartDictation,
   onAfterStopDictation,
+  lastLlmProvider,
+  lastTtsProvider,
   onServerTtsFallback,
 }: ChatDrawerProps) {
   const [draft, setDraft] = useState('');
@@ -136,6 +150,10 @@ export function ChatDrawer({
   const [isDictating, setIsDictating] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('ru-RU');
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [workerUrlDraft, setWorkerUrlDraft] = useState(() => getOptionalTtsWorkerUrl() || '');
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagResult, setDiagResult] = useState<NovattsDiagnosticsResult | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -204,6 +222,7 @@ export function ChatDrawer({
       setConfirmClearOpen(false);
       setTtsNotice(null);
       setDictationError(null);
+      setDiagOpen(false);
     }
   }, [open, stopDictation, stopPlayback]);
 
@@ -464,6 +483,24 @@ export function ChatDrawer({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setWorkerUrlDraft((prev) => prev || getOptionalTtsWorkerUrl() || '');
+                setDiagOpen((prev) => !prev);
+              }}
+              data-testid="chat-cascade-diag-toggle"
+              aria-label="Voice and cascade diagnostics"
+              title="Cascade & TTS Worker Diagnostics"
+              className={`min-h-[44px] min-w-[44px] rounded-full border flex items-center justify-center transition-all cursor-pointer shrink-0 active:scale-[0.96] ${
+                diagOpen
+                  ? 'bg-cyan-500/20 border-cyan-300/45 text-cyan-200'
+                  : 'bg-white/[0.06] hover:bg-white/15 border-white/12 text-white/75 hover:text-white'
+              }`}
+            >
+              <Activity className="w-4 h-4" aria-hidden="true" />
+            </button>
             {messages.length > 0 && (
               <button
                 type="button"
@@ -493,6 +530,104 @@ export function ChatDrawer({
             </button>
           </div>
         </header>
+
+        {/* Compact collapsible Cascade & TTS Worker diagnostics strip (zero API key fields) */}
+        {diagOpen && (
+          <div
+            data-testid="chat-cascade-diag-panel"
+            className="shrink-0 relative z-20 mx-3 mt-2.5 p-3 rounded-2xl bg-[#0d1522]/95 border border-white/12 flex flex-col gap-2 text-[11px] text-white/80"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-mono text-white/65">
+                LLM: <strong className="text-cyan-200">{lastLlmProvider || 'gemini/groq'}</strong>
+                {' · '}
+                TTS:{' '}
+                <strong className="text-emerald-300">
+                  {lastTtsProvider && lastTtsProvider !== 'none' ? lastTtsProvider : 'auto'}
+                </strong>
+              </span>
+              <span className="text-[10px] text-white/45">
+                Speechify → ElevenLabs → Edge → Local
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="url"
+                value={workerUrlDraft}
+                onChange={(e) => setWorkerUrlDraft(e.target.value)}
+                placeholder="https://novatts.<subdomain>.workers.dev"
+                data-testid="chat-tts-worker-url-input"
+                aria-label="TTS Worker URL"
+                className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/12 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-cyan-300/45"
+              />
+              <button
+                type="button"
+                disabled={diagRunning}
+                data-testid="chat-tts-worker-check-button"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  const clean = workerUrlDraft.trim();
+                  try {
+                    if (clean) {
+                      window.localStorage.setItem(TTS_WORKER_URL_STORAGE_KEY, clean);
+                    } else {
+                      window.localStorage.removeItem(TTS_WORKER_URL_STORAGE_KEY);
+                    }
+                  } catch {
+                    // ignore storage errors
+                  }
+                  if (!clean) {
+                    setDiagResult({
+                      ok: true,
+                      workerUrl: '',
+                      healthOk: false,
+                      workerName: null,
+                      postStatus: null,
+                      provider: 'speakNoRobot',
+                      latencyMs: 0,
+                      error: 'Using local speakNoRobot fallback',
+                    });
+                    return;
+                  }
+                  setDiagRunning(true);
+                  try {
+                    const res = await runNovattsDiagnostics(clean);
+                    setDiagResult(res);
+                  } finally {
+                    setDiagRunning(false);
+                  }
+                }}
+                className="h-8 px-2.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-300/35 text-cyan-100 font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                {diagRunning ? 'Checking...' : 'Check TTS'}
+              </button>
+            </div>
+            {diagResult && (
+              <div
+                data-testid="chat-tts-diag-result"
+                className={`rounded-lg px-2.5 py-1.5 font-mono text-[10px] leading-relaxed border ${
+                  diagResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
+                    : 'bg-amber-500/10 border-amber-400/25 text-amber-100'
+                }`}
+              >
+                <div>
+                  worker: {diagResult.workerName || '—'} · status: {diagResult.postStatus ?? '—'} ·{' '}
+                  provider: {diagResult.provider || 'none'} ({diagResult.latencyMs}ms)
+                </div>
+                {diagResult.error && <div>info: {diagResult.error}</div>}
+                {Array.isArray(diagResult.details) && diagResult.details.length > 0 && (
+                  <div>
+                    details:{' '}
+                    {diagResult.details
+                      .map((d) => `${d.provider}:${d.reason || d.status || 'err'}`)
+                      .join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* In-app clear history confirmation banner (no window.confirm) */}
         {confirmClearOpen && (

@@ -106,3 +106,23 @@ test('routeAttemptsByQuotaAndTask stays deterministic on light load, balances vo
   });
   assert.equal(after429[after429.length - 1].provider, 'groq');
 });
+
+test('routeAttemptsByQuotaAndTask strictly alternates gemini <-> groq when rotateVoiceProviders is true', () => {
+  const attempts: Array<{ provider: AiProviderId; model: string }> = [
+    { provider: 'gemini', model: 'gemini-2.5-flash-lite' },
+    { provider: 'groq', model: 'llama-3.1-8b-instant' },
+  ];
+  const t0 = 1_700_000_000_000;
+  const order: AiProviderId[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const routed = routeAttemptsByQuotaAndTask(attempts, {
+      taskType: 'voice_chat',
+      estimatedTokens: 200,
+      nowMs: t0 + i * 100,
+      rotateVoiceProviders: true,
+    });
+    order.push(routed[0].provider);
+  }
+  assert.deepEqual(order, ['gemini', 'groq', 'gemini', 'groq']);
+});
+

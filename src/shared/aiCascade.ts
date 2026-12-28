@@ -523,7 +523,7 @@ export async function askNovaCascade(
   const pipeline = routeAttemptsByQuotaAndTask(filterActiveAiAttempts(rawPipeline), {
     taskType,
     estimatedTokens: estimatedInputTokens + maxTokens,
-    rotateVoiceProviders: false,
+    rotateVoiceProviders: Boolean(options?.rotateVoiceProviders),
   });
   const errors: string[] = [];
   const turnStartedAt = Date.now();

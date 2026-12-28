@@ -60,12 +60,14 @@ import {
 import {
   createTtsQueuePlayer,
   fetchEdgeTtsMp3,
-  fetchOptionalWorkerMp3,
 } from './utils/ttsQueuePlayer';
+import {
+  playNovattsChunkedCascade,
+  type TtsProviderUsed,
+} from './utils/novaTtsCascade';
 import {
   formatNoLiveVoiceNotice,
   getOptionalTtsWorkerUrl,
-  speakNoRobot,
   stopNoRobotSpeech,
   warmupLiveVoices,
 } from './utils/speakNoRobot';
@@ -193,6 +195,9 @@ export default function App() {
   const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const ttsQueueRef = useRef<ReturnType<typeof createTtsQueuePlayer> | null>(null);
   const lastTtsErrorRef = useRef<string | null>(null);
+  const activeTtsAbortRef = useRef<AbortController | null>(null);
+  const [lastLlmProvider, setLastLlmProvider] = useState<string>('');
+  const [lastTtsProvider, setLastTtsProvider] = useState<TtsProviderUsed>('none');
   const lastTranscriptRef = useRef<string>('');
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
@@ -592,6 +597,10 @@ export default function App() {
   }, []);
 
   const stopFallbackAudio = useCallback(() => {
+    if (activeTtsAbortRef.current) {
+      activeTtsAbortRef.current.abort();
+      activeTtsAbortRef.current = null;
+    }
     ttsQueueRef.current?.cancelAll();
     stopNoRobotSpeech();
     stopFallbackAudioElement();
@@ -1320,65 +1329,56 @@ export default function App() {
       lastTtsErrorRef.current = null;
       setSubtitleTtsError(null);
 
-      // Optional external TTS worker cascade (OFF by default unless TTS_WORKER_URL is set)
-      const optionalWorkerUrl = getOptionalTtsWorkerUrl();
-      if (optionalWorkerUrl) {
-        const abortController = new AbortController();
-        const externalAbort = () => abortController.abort();
-        signal?.addEventListener('abort', externalAbort, { once: true });
-        try {
-          const mp3Bytes = await fetchOptionalWorkerMp3({
-            workerUrl: optionalWorkerUrl,
-            text,
-            language: language || '',
-            signal: abortController.signal,
-          });
-          if (signal?.aborted || (shouldContinue && !shouldContinue())) {
-            return false;
-          }
-          const playedWorker = await playServerAudioBytes(
-            mp3Bytes,
-            'audio/mpeg',
-            shouldContinue,
-            onProgress
-          );
-          if (playedWorker) {
-            return true;
-          }
-        } catch {
-          // On 429, network error, or timeout, fall back immediately to speakNoRobot
-        } finally {
-          signal?.removeEventListener('abort', externalAbort);
-        }
+      // Cancel any previous in-flight chunked TTS fetches cleanly
+      if (activeTtsAbortRef.current) {
+        activeTtsAbortRef.current.abort();
       }
+      const localAbort = new AbortController();
+      activeTtsAbortRef.current = localAbort;
+      const forwardAbort = () => localAbort.abort();
+      signal?.addEventListener('abort', forwardAbort, { once: true });
 
-      if (signal?.aborted || (shouldContinue && !shouldContinue())) {
-        return false;
-      }
-
-      // Strict anti-robot client-side browser speech synthesis
+      const workerUrl = getOptionalTtsWorkerUrl();
       let blockedLang: string | null = null;
-      const started = await speakNoRobot(
-        text,
-        language || undefined,
-        (lang) => {
-          blockedLang = lang;
-          const notice = formatNoLiveVoiceNotice(lang);
+
+      try {
+        const result = await playNovattsChunkedCascade({
+          text,
+          lang: language || undefined,
+          workerUrl,
+          signal: localAbort.signal,
+          shouldContinue: () =>
+            !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
+          playMp3: ({ mp3Bytes, contentType, shouldContinue: keepGoing, onProgress: onChunkProgress }) =>
+            playServerAudioBytes(mp3Bytes, contentType || 'audio/mpeg', keepGoing, onChunkProgress),
+          onProgress,
+          onProviderUsed: (provider) => {
+            setLastTtsProvider(provider);
+            console.info('[NOVA CASCADE] TTS', { provider, lang: language || 'auto' });
+          },
+          onBlocked: (lang) => {
+            blockedLang = lang;
+            const notice = formatNoLiveVoiceNotice(lang);
+            lastTtsErrorRef.current = notice;
+            setSubtitleTtsError(notice);
+          },
+        });
+
+        if (result.played) {
+          return true;
+        }
+        if (!localAbort.signal.aborted && blockedLang && !lastTtsErrorRef.current) {
+          const notice = formatNoLiveVoiceNotice(blockedLang);
           lastTtsErrorRef.current = notice;
           setSubtitleTtsError(notice);
-        },
-        {
-          shouldContinue: () => !signal?.aborted && (shouldContinue ? shouldContinue() : true),
-          onProgress,
         }
-      );
-
-      if (!started && blockedLang && !lastTtsErrorRef.current) {
-        const notice = formatNoLiveVoiceNotice(blockedLang);
-        lastTtsErrorRef.current = notice;
-        setSubtitleTtsError(notice);
+        return false;
+      } finally {
+        signal?.removeEventListener('abort', forwardAbort);
+        if (activeTtsAbortRef.current === localAbort) {
+          activeTtsAbortRef.current = null;
+        }
       }
-      return started;
     },
     [playServerAudioBytes]
   );
@@ -1734,6 +1734,7 @@ export default function App() {
       const llmLatencyMs =
         typeof data.diagnostics?.llmLatencyMs === 'number' ? data.diagnostics.llmLatencyMs : 0;
       const detectedLang = toShortVoiceLang(replyLang);
+      setLastLlmProvider(String(providerUsed));
       console.info('[NOVA TURN]', { providerUsed, modelUsed, latencyMs: llmLatencyMs, detectedLang });
 
       if (data.reply) {
@@ -2635,6 +2636,7 @@ export default function App() {
             ? data.diagnostics.llmLatencyMs
             : Date.now() - t0;
         const detectedLang = toShortVoiceLang(replyLang);
+        setLastLlmProvider(String(providerUsed));
         console.info('[NOVA Chat Turn]', { providerUsed, modelUsed, latencyMs, detectedLang });
 
         startChatCooldown(2);
@@ -2671,6 +2673,8 @@ export default function App() {
       data-mic-permission={micPermission}
       data-tts-engine="nova-tts-worker"
       data-tts-voice={DEFAULT_MULTILINGUAL_TTS_VOICE}
+      data-llm-provider={lastLlmProvider}
+      data-tts-provider={lastTtsProvider}
       data-locked-language={lockedLanguage ?? ''}
       data-speech-lang={lockedLanguage ?? speechSyncRef.current.getLanguage()}
       data-emotion-id={emotionId}
@@ -2844,6 +2848,8 @@ export default function App() {
         cooldownRemainingSec={chatCooldownSec}
         errorMessage={chatError}
         preferredLang={lockedLanguage ?? nativeLanguage}
+        lastLlmProvider={lastLlmProvider}
+        lastTtsProvider={lastTtsProvider}
         onClose={() => {
           stopFallbackAudio();
           speechSyncRef.current.endDictation();

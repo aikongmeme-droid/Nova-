@@ -182,27 +182,43 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
   }
   const orderedHealthy = [...healthy];
   if (taskType === "voice_chat" && options?.rotateVoiceProviders !== false && orderedHealthy.length > 1) {
-    const fastProviderPriority = ["groq", "gemini", "mistral", "openrouter", "cohere", "cloudflare-ai"];
-    const distinctFastProviders = [];
-    for (const pid of fastProviderPriority) {
-      if (orderedHealthy.some((a) => a.provider === pid)) {
-        distinctFastProviders.push(pid);
+    if (options?.rotateVoiceProviders === true) {
+      const alternatingPair = ["gemini", "groq"];
+      const availableAlternating = alternatingPair.filter(
+        (pid) => orderedHealthy.some((a) => a.provider === pid)
+      );
+      if (availableAlternating.length > 1) {
+        const selectedLeadProvider = availableAlternating[voiceTurnCursor % availableAlternating.length];
+        voiceTurnCursor = (voiceTurnCursor + 1) % 1e4;
+        const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
+        if (leadIdx > 0) {
+          const [chosen] = orderedHealthy.splice(leadIdx, 1);
+          orderedHealthy.unshift(chosen);
+        }
       }
-    }
-    const leadAttempt = orderedHealthy[0];
-    const leadHeadroom = getQuotaHeadroomRatio({
-      provider: leadAttempt.provider,
-      model: leadAttempt.model,
-      estimatedTokens: estTokens,
-      nowMs
-    });
-    if (distinctFastProviders.length > 1 && leadHeadroom < 0.7) {
-      const selectedLeadProvider = distinctFastProviders[voiceTurnCursor % distinctFastProviders.length];
-      voiceTurnCursor = (voiceTurnCursor + 1) % 1e4;
-      const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
-      if (leadIdx > 0) {
-        const [chosen] = orderedHealthy.splice(leadIdx, 1);
-        orderedHealthy.unshift(chosen);
+    } else {
+      const fastProviderPriority = ["groq", "gemini", "mistral", "openrouter", "cohere", "cloudflare-ai"];
+      const distinctFastProviders = [];
+      for (const pid of fastProviderPriority) {
+        if (orderedHealthy.some((a) => a.provider === pid)) {
+          distinctFastProviders.push(pid);
+        }
+      }
+      const leadAttempt = orderedHealthy[0];
+      const leadHeadroom = getQuotaHeadroomRatio({
+        provider: leadAttempt.provider,
+        model: leadAttempt.model,
+        estimatedTokens: estTokens,
+        nowMs
+      });
+      if (distinctFastProviders.length > 1 && leadHeadroom < 0.7) {
+        const selectedLeadProvider = distinctFastProviders[voiceTurnCursor % distinctFastProviders.length];
+        voiceTurnCursor = (voiceTurnCursor + 1) % 1e4;
+        const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
+        if (leadIdx > 0) {
+          const [chosen] = orderedHealthy.splice(leadIdx, 1);
+          orderedHealthy.unshift(chosen);
+        }
       }
     }
   }

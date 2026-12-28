@@ -2672,7 +2672,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const attempts = routeAttemptsByQuotaAndTask(activeAttempts, {
     taskType: resolvedTaskType,
     estimatedTokens: estimatedInputTokens + (hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
-    rotateVoiceProviders: false,
+    rotateVoiceProviders: resolvedTaskType === 'voice_chat',
   });
 
   let groqPreText: string | undefined = params.textInput?.trim() || undefined;
