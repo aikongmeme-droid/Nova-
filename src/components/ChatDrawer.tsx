@@ -620,7 +620,11 @@ export function ChatDrawer({
                   <div>
                     details:{' '}
                     {diagResult.details
-                      .map((d) => `${d.provider}:${d.reason || d.status || 'err'}`)
+                      .map((d) =>
+                        typeof d === 'string'
+                          ? d
+                          : `${d.provider}:${d.error || d.reason || d.status || 'err'}`
+                      )
                       .join(', ')}
                   </div>
                 )}

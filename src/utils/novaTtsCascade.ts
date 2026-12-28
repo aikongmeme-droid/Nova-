@@ -11,7 +11,10 @@ export interface NovattsFailureDetail {
   provider?: string;
   status?: number;
   reason?: string;
+  error?: string;
 }
+
+export type NovattsDetailEntry = string | NovattsFailureDetail;
 
 export type NovattsFetchResult =
   | {
@@ -25,7 +28,7 @@ export type NovattsFetchResult =
       ok: false;
       status: number;
       error: string;
-      details?: NovattsFailureDetail[];
+      details?: NovattsDetailEntry[];
     };
 
 export interface PlayNovattsCascadeParams {
@@ -58,7 +61,7 @@ export interface NovattsDiagnosticsResult {
   providers?: Record<string, { configured?: boolean; model?: string }>;
   postStatus: number | null;
   provider: string | null;
-  details?: NovattsFailureDetail[];
+  details?: NovattsDetailEntry[];
   latencyMs: number;
   error?: string;
 }
@@ -245,11 +248,11 @@ export async function fetchNovattsSingleChunk(params: {
 
     if (!res.ok) {
       let error = `http_${res.status}`;
-      let details: NovattsFailureDetail[] | undefined;
+      let details: NovattsDetailEntry[] | undefined;
       try {
         const json = (await res.json()) as {
           error?: string;
-          details?: NovattsFailureDetail[];
+          details?: NovattsDetailEntry[];
         };
         if (typeof json?.error === 'string' && json.error) {
           error = json.error;
@@ -488,12 +491,12 @@ export async function runNovattsDiagnostics(
       };
     }
 
-    let details: NovattsFailureDetail[] | undefined;
+    let details: NovattsDetailEntry[] | undefined;
     let error = `HTTP ${postStatus}`;
     try {
       const errJson = (await postRes.json()) as {
         error?: string;
-        details?: NovattsFailureDetail[];
+        details?: NovattsDetailEntry[];
       };
       if (typeof errJson?.error === 'string' && errJson.error) {
         error = errJson.error;

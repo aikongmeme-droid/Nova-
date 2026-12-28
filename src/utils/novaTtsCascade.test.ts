@@ -127,5 +127,7 @@ test('runNovattsDiagnostics reports worker health and 429 details without throwi
   assert.equal(diag.healthOk, true);
   assert.equal(diag.workerName, 'nova-tts-cascade');
   assert.equal(diag.postStatus, 429);
-  assert.equal(diag.details?.[0]?.provider, 'speechify');
+  const firstDetail = diag.details?.[0];
+  assert.ok(firstDetail && typeof firstDetail !== 'string');
+  assert.equal(firstDetail.provider, 'speechify');
 });
