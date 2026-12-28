@@ -17,6 +17,9 @@ import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import { formatNovaNotice } from '../utils/novaGreeting';
 import {
+  DEFAULT_NOVATTS_WORKER_URL,
+  normalizeTtsSourceLabel,
+  resolveDefaultNovattsWorkerUrl,
   runNovattsDiagnostics,
   type NovattsDiagnosticsResult,
   type TtsProviderUsed,
@@ -151,7 +154,9 @@ export function ChatDrawer({
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('ru-RU');
   const [diagOpen, setDiagOpen] = useState(false);
-  const [workerUrlDraft, setWorkerUrlDraft] = useState(() => getOptionalTtsWorkerUrl() || '');
+  const [workerUrlDraft, setWorkerUrlDraft] = useState(() =>
+    resolveDefaultNovattsWorkerUrl(getOptionalTtsWorkerUrl())
+  );
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagResult, setDiagResult] = useState<NovattsDiagnosticsResult | null>(null);
 
@@ -543,11 +548,19 @@ export function ChatDrawer({
                 {' · '}
                 TTS:{' '}
                 <strong className="text-emerald-300">
-                  {lastTtsProvider && lastTtsProvider !== 'none' ? lastTtsProvider : 'auto'}
+                  {lastTtsProvider && lastTtsProvider !== 'none'
+                    ? normalizeTtsSourceLabel(lastTtsProvider)
+                    : 'elevenlabs/edge/local'}
                 </strong>
+                {preferredLang ? (
+                  <>
+                    {' · '}
+                    <span className="text-white/70">{preferredLang}</span>
+                  </>
+                ) : null}
               </span>
               <span className="text-[10px] text-white/45">
-                Speechify → ElevenLabs → Edge → Local
+                ElevenLabs → Edge → Local (♀)
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -555,7 +568,7 @@ export function ChatDrawer({
                 type="url"
                 value={workerUrlDraft}
                 onChange={(e) => setWorkerUrlDraft(e.target.value)}
-                placeholder="https://novatts.<subdomain>.workers.dev"
+                placeholder={DEFAULT_NOVATTS_WORKER_URL}
                 data-testid="chat-tts-worker-url-input"
                 aria-label="TTS Worker URL"
                 className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/12 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-cyan-300/45"
@@ -566,32 +579,18 @@ export function ChatDrawer({
                 data-testid="chat-tts-worker-check-button"
                 onClick={async (e) => {
                   e.stopPropagation();
-                  const clean = workerUrlDraft.trim();
+                  const clean = resolveDefaultNovattsWorkerUrl(workerUrlDraft);
+                  setWorkerUrlDraft(clean);
                   try {
-                    if (clean) {
-                      window.localStorage.setItem(TTS_WORKER_URL_STORAGE_KEY, clean);
-                    } else {
-                      window.localStorage.removeItem(TTS_WORKER_URL_STORAGE_KEY);
-                    }
+                    window.localStorage.setItem(TTS_WORKER_URL_STORAGE_KEY, clean);
                   } catch {
                     // ignore storage errors
                   }
-                  if (!clean) {
-                    setDiagResult({
-                      ok: true,
-                      workerUrl: '',
-                      healthOk: false,
-                      workerName: null,
-                      postStatus: null,
-                      provider: 'speakNoRobot',
-                      latencyMs: 0,
-                      error: 'Using local speakNoRobot fallback',
-                    });
-                    return;
-                  }
                   setDiagRunning(true);
                   try {
-                    const res = await runNovattsDiagnostics(clean);
+                    const res = await runNovattsDiagnostics(clean, fetch, {
+                      lang: preferredLang || undefined,
+                    });
                     setDiagResult(res);
                   } finally {
                     setDiagRunning(false);
@@ -612,9 +611,16 @@ export function ChatDrawer({
                 }`}
               >
                 <div>
-                  worker: {diagResult.workerName || '—'} · status: {diagResult.postStatus ?? '—'} ·{' '}
-                  provider: {diagResult.provider || 'none'} ({diagResult.latencyMs}ms)
+                  active: <strong>{diagResult.provider || 'none'}</strong> · lang:{' '}
+                  <strong>{diagResult.activeLang || preferredLang || 'auto'}</strong> · status:{' '}
+                  {diagResult.postStatus ?? '—'} ({diagResult.latencyMs}ms)
                 </div>
+                {diagResult.localVoiceName && (
+                  <div>voice: {diagResult.localVoiceName}</div>
+                )}
+                {diagResult.workerName && (
+                  <div>worker: {diagResult.workerName}</div>
+                )}
                 {diagResult.error && <div>info: {diagResult.error}</div>}
                 {Array.isArray(diagResult.details) && diagResult.details.length > 0 && (
                   <div>

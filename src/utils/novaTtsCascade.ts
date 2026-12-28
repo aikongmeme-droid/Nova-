@@ -1,11 +1,27 @@
-import { normalizeBcp47Tag, detectTtsLanguageFromText, speakNoRobot } from './speakNoRobot';
+import {
+  detectTtsLanguageFromText,
+  getClientSpeechSynthesis,
+  isRobotVoice,
+  matchesBcp47Voice,
+  normalizeBcp47Tag,
+  speakNoRobot,
+  waitForVoicesAsync,
+  type SpeechSynthesisLike,
+  type VoiceLike,
+} from './speakNoRobot';
+
+export const DEFAULT_NOVATTS_WORKER_URL = 'https://novatts.aikongmeme.workers.dev';
 
 export type TtsProviderUsed =
-  | 'speechify'
   | 'elevenlabs'
+  | 'edge'
+  | 'local'
+  | 'speechify'
   | 'edge-tts'
   | 'speakNoRobot'
   | 'none';
+
+export type CanonicalTtsSource = 'elevenlabs' | 'edge' | 'local' | 'none';
 
 export interface NovattsFailureDetail {
   provider?: string;
@@ -21,12 +37,13 @@ export type NovattsFetchResult =
       ok: true;
       audio: ArrayBuffer;
       contentType: string;
-      provider: 'speechify' | 'elevenlabs' | 'edge-tts';
+      provider: 'elevenlabs' | 'edge' | 'speechify';
       lang: string;
     }
   | {
       ok: false;
       status: number;
+      useLocal?: boolean;
       error: string;
       details?: NovattsDetailEntry[];
     };
@@ -45,9 +62,10 @@ export interface PlayNovattsCascadeParams {
     onProgress?: (progress: number) => void;
   }) => Promise<boolean>;
   onProgress?: (progress: number) => void;
-  onProviderUsed?: (provider: TtsProviderUsed) => void;
+  onProviderUsed?: (provider: CanonicalTtsSource, meta?: { lang: string; voiceName?: string }) => void;
   onBlocked?: (lang: string) => void;
   fetchImpl?: typeof fetch;
+  synth?: SpeechSynthesisLike | null;
   timeoutMs?: number;
   maxChunkLen?: number;
   speakFallback?: typeof speakNoRobot;
@@ -60,7 +78,11 @@ export interface NovattsDiagnosticsResult {
   workerName: string | null;
   providers?: Record<string, { configured?: boolean; model?: string }>;
   postStatus: number | null;
-  provider: string | null;
+  provider: CanonicalTtsSource | string | null;
+  activeLang?: string;
+  localFallbackReady?: boolean;
+  localVoiceName?: string | null;
+  useLocal?: boolean;
   details?: NovattsDetailEntry[];
   latencyMs: number;
   error?: string;
@@ -68,11 +90,83 @@ export interface NovattsDiagnosticsResult {
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8500;
 const DIAGNOSTICS_TIMEOUT_MS = 9000;
+const LOCAL_VOICE_WAIT_TIMEOUT_MS = 1500;
+
+const FEMALE_VOICE_HINTS = [
+  'female',
+  'woman',
+  'zira',
+  'aria',
+  'elena',
+  'svetlana',
+  'jenny',
+  'samantha',
+  'victoria',
+  'milena',
+  'katya',
+  'irina',
+  'olga',
+  'anna',
+  'natalia',
+  'maria',
+  'katja',
+  'hedda',
+  'vicki',
+  'hortense',
+  'amélie',
+  'amelie',
+  'audrey',
+  'paulina',
+  'monica',
+  'mónica',
+  'helena',
+  'lucia',
+  'lucía',
+  'elsa',
+  'alice',
+  'luciana',
+  'kyoko',
+  'haruka',
+  'yuna',
+  'sora',
+  'xiaoxiao',
+  'huihui',
+  'yaoyao',
+  'hoda',
+  'salma',
+  'heera',
+  'swara',
+  'yelda',
+  'filiz',
+  'emel',
+  'avamultilingual',
+  'sonia',
+  'libby',
+  'google',
+] as const;
+
+const MALE_VOICE_HINT_RE =
+  /\b(male|man|david|mark|george|pavel|dmitry|dmitri|yuri|maxim|daniel|thomas|hans|stefan|jorge|carlos|diego|luca|paolo|otoya|ichiro|kangkang|naayf|tolga|alex|fred|rishi|aaron|guy|christopher|eric|ryan)\b/i;
+
+export function normalizeTtsSourceLabel(raw: string | null | undefined): CanonicalTtsSource {
+  const val = (raw || '').trim().toLowerCase();
+  if (val === 'elevenlabs' || val.includes('eleven')) return 'elevenlabs';
+  if (val === 'edge' || val === 'edge-tts' || val.includes('edge')) return 'edge';
+  if (val === 'local' || val === 'speaknorobot' || val === 'browser') return 'local';
+  if (val === 'speechify') return 'elevenlabs';
+  return 'none';
+}
+
+export function resolveDefaultNovattsWorkerUrl(configured?: string | null): string {
+  const trimmed = typeof configured === 'string' ? configured.trim().replace(/\/+$/, '') : '';
+  if (trimmed && /^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_NOVATTS_WORKER_URL;
+}
 
 function normalizeWorkerEndpoint(workerUrl: string): string {
-  const trimmed = workerUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  return trimmed;
+  return workerUrl.trim().replace(/\/+$/, '');
 }
 
 function resolvePostEndpoint(workerUrl: string): string {
@@ -91,11 +185,11 @@ function resolveHealthEndpoint(workerUrl: string): string {
   return base;
 }
 
-function parseProviderHeader(raw: string | null): 'speechify' | 'elevenlabs' | 'edge-tts' {
+function parseServerProviderHeader(raw: string | null): 'elevenlabs' | 'edge' | 'speechify' {
   const val = (raw || '').trim().toLowerCase();
-  if (val === 'speechify') return 'speechify';
-  if (val === 'elevenlabs') return 'elevenlabs';
-  return 'edge-tts';
+  if (val.includes('eleven')) return 'elevenlabs';
+  if (val.includes('speechify')) return 'speechify';
+  return 'edge';
 }
 
 function combineAbortSignals(
@@ -121,10 +215,168 @@ function combineAbortSignals(
   };
 }
 
+function voiceText(voice: VoiceLike): string {
+  return `${voice.name || ''} ${voice.voiceURI || ''}`.toLowerCase();
+}
+
+function isFemaleHintVoice(voice: VoiceLike): boolean {
+  const text = voiceText(voice);
+  if (MALE_VOICE_HINT_RE.test(text) && !text.includes('female') && !text.includes('woman')) {
+    return false;
+  }
+  return FEMALE_VOICE_HINTS.some((hint) => text.includes(hint));
+}
+
+function scoreFemaleLocalVoice(voice: VoiceLike, targetLang: string): number {
+  const targetNorm = normalizeBcp47Tag(targetLang).toLowerCase();
+  const voiceNorm = normalizeBcp47Tag(voice.lang).toLowerCase();
+  const text = voiceText(voice);
+
+  let score = 0;
+  // Language match always wins first so pronunciation stays native
+  if (voiceNorm && voiceNorm === targetNorm) score += 200;
+  else if (matchesBcp47Voice(voice.lang, targetLang)) score += 140;
+
+  // Prefer female voices strongly
+  if (/\b(female|woman)\b/i.test(text)) score += 90;
+  else if (isFemaleHintVoice(voice)) score += 65;
+
+  // Explicit male penalty (still selectable only if zero other voice exists)
+  if (MALE_VOICE_HINT_RE.test(text) && !/\b(female|woman)\b/i.test(text)) score -= 85;
+
+  // Quality & naturalness hints
+  if (text.includes('natural') || text.includes('neural')) score += 32;
+  if (text.includes('online') || voice.localService === false) score += 25;
+  if (text.includes('google')) score += 20;
+  if (text.includes('enhanced') || text.includes('premium')) score += 16;
+  if (isRobotVoice(voice)) score -= 50;
+  if (voice.default) score += 5;
+  return score;
+}
+
+/**
+ * Selects the best female local browser voice for any BCP-47 language.
+ * Always returns the closest available voice for that language (never halts playback)
+ * when no exact female name match exists.
+ */
+export function selectFemaleBrowserVoice(
+  voices: VoiceLike[],
+  targetLang: string
+): VoiceLike | null {
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+  const normalizedTarget = normalizeBcp47Tag(targetLang) || 'en-US';
+  const sameLang = voices.filter((v) => v && matchesBcp47Voice(v.lang, normalizedTarget));
+  const pool = sameLang.length > 0 ? sameLang : voices.filter(Boolean);
+  if (pool.length === 0) return null;
+  return [...pool].sort(
+    (a, b) => scoreFemaleLocalVoice(b, normalizedTarget) - scoreFemaleLocalVoice(a, normalizedTarget)
+  )[0];
+}
+
+/**
+ * Local female speechSynthesis playback with zero hard-blocking:
+ * - Auto-detects language from text when omitted (ru, en, es, fr, de, ar, zh, ja, ko, hi, tr, etc.).
+ * - Waits for `voiceschanged` if the voice list is initially empty.
+ * - Picks the best female voice (falling back to the closest voice of the same language).
+ */
+export async function speakLocalFemaleCascade(
+  text: string,
+  lang?: string | null,
+  options: {
+    synth?: SpeechSynthesisLike | null;
+    timeoutMs?: number;
+    shouldContinue?: () => boolean;
+    onStart?: (voice: VoiceLike | null, resolvedLang: string) => void;
+    onProgress?: (progress: number) => void;
+    createUtterance?: (text: string) => SpeechSynthesisUtterance;
+  } = {}
+): Promise<{ ok: boolean; lang: string; voiceName: string | null }> {
+  const cleanText = String(text || '').trim();
+  const resolvedLang =
+    normalizeBcp47Tag(lang) || detectTtsLanguageFromText(cleanText) || 'en-US';
+
+  if (!cleanText) {
+    return { ok: false, lang: resolvedLang, voiceName: null };
+  }
+  if (options.shouldContinue && !options.shouldContinue()) {
+    return { ok: false, lang: resolvedLang, voiceName: null };
+  }
+
+  const synth = options.synth !== undefined ? options.synth : getClientSpeechSynthesis();
+  if (!synth) {
+    return { ok: false, lang: resolvedLang, voiceName: null };
+  }
+
+  try {
+    synth.cancel();
+  } catch {
+    // ignore cancel errors
+  }
+
+  const voices = await waitForVoicesAsync(synth, options.timeoutMs ?? LOCAL_VOICE_WAIT_TIMEOUT_MS);
+  if (options.shouldContinue && !options.shouldContinue()) {
+    return { ok: false, lang: resolvedLang, voiceName: null };
+  }
+
+  const pickedVoice = selectFemaleBrowserVoice(voices, resolvedLang);
+  const utteranceFactory =
+    options.createUtterance ?? ((value: string) => new SpeechSynthesisUtterance(value));
+  const utterance = utteranceFactory(cleanText);
+  if (pickedVoice) {
+    utterance.voice = pickedVoice as SpeechSynthesisVoice;
+    utterance.lang = pickedVoice.lang || resolvedLang;
+  } else {
+    utterance.lang = resolvedLang;
+  }
+  utterance.rate = 1.0;
+  utterance.pitch = 1.02;
+
+  return new Promise<{ ok: boolean; lang: string; voiceName: string | null }>((resolve) => {
+    let settled = false;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    const estDurationMs = Math.max(850, Math.min(30000, cleanText.length * 62));
+    const startedAt = Date.now();
+    const voiceName = pickedVoice?.name || null;
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (progressTimer) {
+        clearInterval(progressTimer);
+        progressTimer = null;
+      }
+      if (ok) {
+        options.onProgress?.(1);
+      }
+      resolve({ ok, lang: resolvedLang, voiceName });
+    };
+
+    utterance.onstart = () => {
+      options.onStart?.(pickedVoice, resolvedLang);
+      if (options.onProgress) {
+        progressTimer = setInterval(() => {
+          const pct = Math.min(0.95, (Date.now() - startedAt) / estDurationMs);
+          options.onProgress?.(pct);
+        }, 120);
+      }
+    };
+
+    utterance.onend = () => finish(true);
+    utterance.onerror = () => finish(false);
+
+    try {
+      synth.speak(utterance);
+      options.onStart?.(pickedVoice, resolvedLang);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 /**
  * Splits a reply into short speakable sentences so the first chunk can start playing immediately
- * while subsequent sentences are generated in parallel or sequentially.
- * Preserves decimals (e.g. 3.14) and common abbreviations.
+ * while subsequent sentences are fetched in parallel.
+ * Preserves decimals (e.g. 3.14).
  */
 export function splitTextIntoSpeechChunks(text: string, maxChunkLen = 200): string[] {
   const normalized = String(text || '')
@@ -137,7 +389,6 @@ export function splitTextIntoSpeechChunks(text: string, maxChunkLen = 200): stri
     return [normalized];
   }
 
-  // Split after sentence terminators (Latin, CJK, Arabic) while avoiding decimals like 3.14
   const rawParts: string[] = [];
   let buffer = '';
   for (let i = 0; i < normalized.length; i += 1) {
@@ -162,7 +413,6 @@ export function splitTextIntoSpeechChunks(text: string, maxChunkLen = 200): stri
     rawParts.push(buffer.trim());
   }
 
-  // Pack very short consecutive fragments slightly, and split overly long sentences on commas/spaces
   const chunks: string[] = [];
   for (const part of rawParts) {
     if (part.length <= safeMax) {
@@ -207,8 +457,8 @@ export function splitTextIntoSpeechChunks(text: string, maxChunkLen = 200): stri
 }
 
 /**
- * Fetches a single chunk from the isolated `novatts` worker.
- * Always starts fresh on the server cascade (never freezes a failed provider on the client).
+ * Fetches a single chunk from the `novatts` worker.
+ * Handles BOTH binary audio responses (`audio/*`) and JSON `{ useLocal: true }` (even with HTTP 200).
  */
 export async function fetchNovattsSingleChunk(params: {
   workerUrl: string;
@@ -221,7 +471,7 @@ export async function fetchNovattsSingleChunk(params: {
 }): Promise<NovattsFetchResult> {
   const endpoint = resolvePostEndpoint(params.workerUrl);
   if (!endpoint) {
-    return { ok: false, status: 0, error: 'missing_worker_url' };
+    return { ok: false, status: 0, useLocal: true, error: 'missing_worker_url' };
   }
 
   const fetchFn = params.fetchImpl ?? fetch;
@@ -246,14 +496,23 @@ export async function fetchNovattsSingleChunk(params: {
       signal,
     });
 
-    if (!res.ok) {
-      let error = `http_${res.status}`;
+    const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+
+    // If worker responds with JSON (even HTTP 200 with { useLocal: true }) -> switch cleanly to local female voice
+    if (!res.ok || isJson) {
+      let error = res.ok ? 'use_local' : `http_${res.status}`;
+      let useLocal = !res.ok && res.status === 429;
       let details: NovattsDetailEntry[] | undefined;
       try {
         const json = (await res.json()) as {
           error?: string;
+          useLocal?: boolean;
           details?: NovattsDetailEntry[];
         };
+        if (json?.useLocal === true) {
+          useLocal = true;
+        }
         if (typeof json?.error === 'string' && json.error) {
           error = json.error;
         }
@@ -261,30 +520,36 @@ export async function fetchNovattsSingleChunk(params: {
           details = json.details;
         }
       } catch {
-        // non-JSON error body
+        // non-JSON body
       }
-      return { ok: false, status: res.status, error, details };
+      return { ok: false, status: res.status, useLocal, error, details };
     }
 
     const audio = await res.arrayBuffer();
     if (audio.byteLength === 0) {
-      return { ok: false, status: res.status, error: 'empty_audio' };
+      return { ok: false, status: res.status, useLocal: true, error: 'empty_audio' };
     }
 
     return {
       ok: true,
       audio,
       contentType: res.headers.get('Content-Type') || 'audio/mpeg',
-      provider: parseProviderHeader(res.headers.get('X-TTS-Provider')),
+      provider: parseServerProviderHeader(res.headers.get('X-TTS-Provider')),
       lang: res.headers.get('X-TTS-Lang') || params.lang,
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      return { ok: false, status: 0, error: params.signal?.aborted ? 'aborted' : 'timeout' };
+      return {
+        ok: false,
+        status: 0,
+        useLocal: !params.signal?.aborted,
+        error: params.signal?.aborted ? 'aborted' : 'timeout',
+      };
     }
     return {
       ok: false,
       status: 0,
+      useLocal: true,
       error: err instanceof Error ? err.message : 'network_error',
     };
   } finally {
@@ -293,12 +558,11 @@ export async function fetchNovattsSingleChunk(params: {
 }
 
 /**
- * Plays a reply sentence-by-sentence in strict FIFO order with low first-word latency:
- * - Prefetches the next sentence from `novatts` while the current sentence is playing.
- * - Every request restarts from step 1 on `novatts` (Speechify -> ElevenLabs -> Edge TTS).
- * - On HTTP 429 (`all_providers_failed`), network error, or timeout, immediately switches
- *   that chunk to local `speakNoRobot(chunk, lang, onBlocked)`.
- * - Immediately stops on barge-in (`signal` abort or `shouldContinue() === false`).
+ * Continuous phone-mode TTS cascade:
+ * 1) Splits replies into short phrases in FIFO order and prefetches phrase N+1 while phrase N plays.
+ * 2) Tries `novatts` (default: https://novatts.aikongmeme.workers.dev) -> ElevenLabs / Edge TTS.
+ * 3) On `{ useLocal: true }`, HTTP 200 JSON, HTTP 429, error, timeout, or network failure:
+ *    silently switches immediately to local female `speechSynthesis` with zero red error and zero pause.
  */
 export async function playNovattsChunkedCascade(
   params: PlayNovattsCascadeParams
@@ -319,14 +583,13 @@ export async function playNovattsChunkedCascade(
   }
 
   const chunks = splitTextIntoSpeechChunks(cleanText, params.maxChunkLen ?? 200);
-  const workerUrl = (params.workerUrl || '').trim();
-  const speakFallback = params.speakFallback ?? speakNoRobot;
+  const workerUrl = resolveDefaultNovattsWorkerUrl(params.workerUrl);
+  const customFallback = params.speakFallback;
   const totalChunks = chunks.length;
 
   let anyPlayed = false;
   let lastProvider: TtsProviderUsed = 'none';
 
-  // Prefetch helper so sentence N+1 fetches while sentence N plays
   const startFetch = (idx: number): Promise<NovattsFetchResult> | null => {
     if (!workerUrl || idx >= totalChunks) return null;
     return fetchNovattsSingleChunk({
@@ -355,7 +618,7 @@ export async function playNovattsChunkedCascade(
 
     let playedChunk = false;
 
-    // 1) Try isolated novatts cascade (restarts from Speechify on every chunk/request)
+    // 1) Server novatts cascade (ElevenLabs -> Edge TTS)
     if (workerUrl) {
       const currentFetch = pendingFetch ?? startFetch(i);
       pendingFetch = null;
@@ -364,10 +627,10 @@ export async function playNovattsChunkedCascade(
         if (!canContinue()) break;
 
         if (result.ok) {
-          // Immediately kick off prefetch for the next chunk while playing this one
           pendingFetch = startFetch(i + 1);
+          const canonical = normalizeTtsSourceLabel(result.provider);
           lastProvider = result.provider;
-          params.onProviderUsed?.(result.provider);
+          params.onProviderUsed?.(canonical, { lang: result.lang || resolvedLang });
 
           const ok = await params.playMp3({
             mp3Bytes: result.audio,
@@ -385,19 +648,35 @@ export async function playNovattsChunkedCascade(
 
     if (!canContinue()) break;
 
-    // 2) On 429 / network error / timeout / unset workerUrl -> immediate speakNoRobot fallback
+    // 2) Seamless local female voice fallback (no red error, no stop)
     if (!playedChunk) {
       if (!pendingFetch && workerUrl && i + 1 < totalChunks) {
         pendingFetch = startFetch(i + 1);
       }
-      const ok = await speakFallback(chunk, resolvedLang, params.onBlocked, {
-        shouldContinue: canContinue,
-        onProgress: reportChunkProgress,
-      });
-      if (ok) {
-        anyPlayed = true;
-        lastProvider = 'speakNoRobot';
-        params.onProviderUsed?.('speakNoRobot');
+
+      if (customFallback) {
+        const ok = await customFallback(chunk, resolvedLang, params.onBlocked, {
+          shouldContinue: canContinue,
+          onProgress: reportChunkProgress,
+        });
+        if (ok) {
+          anyPlayed = true;
+          lastProvider = 'speakNoRobot';
+          params.onProviderUsed?.('local', { lang: resolvedLang });
+        }
+      } else {
+        const localRes = await speakLocalFemaleCascade(chunk, resolvedLang, {
+          synth: params.synth,
+          shouldContinue: canContinue,
+          onProgress: reportChunkProgress,
+          onStart: (voice, lang) => {
+            params.onProviderUsed?.('local', { lang, voiceName: voice?.name });
+          },
+        });
+        if (localRes.ok) {
+          anyPlayed = true;
+          lastProvider = 'local';
+        }
       }
     }
   }
@@ -414,31 +693,33 @@ export async function playNovattsChunkedCascade(
 }
 
 /**
- * Fast diagnostic probe for `novatts` (zero key leaks, wrapped in AbortController):
- * 1) GET health endpoint verifying `worker === "nova-tts-cascade"`.
- * 2) Test POST returning `X-TTS-Provider` on 200 or `details` on 429.
+ * Diagnostic probe for `novatts` (zero key leaks, AbortController timeout).
+ * If the worker responds with `{ useLocal: true }`, HTTP 429, error, or timeout,
+ * and a local browser female voice is available, reports `ok: true` with `provider: 'local'`
+ * so Check TTS never treats local fallback as a blocking error.
  */
 export async function runNovattsDiagnostics(
   workerUrl: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options: { lang?: string | null; synth?: SpeechSynthesisLike | null } = {}
 ): Promise<NovattsDiagnosticsResult> {
   const startedAt = Date.now();
-  const cleanUrl = normalizeWorkerEndpoint(workerUrl);
-  if (!cleanUrl) {
-    return {
-      ok: false,
-      workerUrl: '',
-      healthOk: false,
-      workerName: null,
-      postStatus: null,
-      provider: null,
-      latencyMs: 0,
-      error: 'TTS_WORKER_URL is empty',
-    };
-  }
-
+  const cleanUrl = resolveDefaultNovattsWorkerUrl(workerUrl);
+  const probeLang = normalizeBcp47Tag(options.lang) || 'ru-RU';
   const healthUrl = resolveHealthEndpoint(cleanUrl);
   const { signal, cleanup } = combineAbortSignals(undefined, DIAGNOSTICS_TIMEOUT_MS);
+
+  const inspectLocalVoice = async (): Promise<{ ready: boolean; voiceName: string | null }> => {
+    const synth = options.synth !== undefined ? options.synth : getClientSpeechSynthesis();
+    if (!synth) return { ready: false, voiceName: null };
+    try {
+      const voices = await waitForVoicesAsync(synth, 900);
+      const best = selectFemaleBrowserVoice(voices, probeLang);
+      return { ready: Boolean(best), voiceName: best?.name || null };
+    } catch {
+      return { ready: false, voiceName: null };
+    }
+  };
 
   try {
     let healthOk = false;
@@ -453,11 +734,12 @@ export async function runNovattsDiagnostics(
       });
       if (healthRes.ok) {
         const healthJson = (await healthRes.json()) as {
+          ok?: boolean;
           worker?: string;
           providers?: Record<string, { configured?: boolean; model?: string }>;
         };
         workerName = typeof healthJson?.worker === 'string' ? healthJson.worker : null;
-        healthOk = workerName === 'nova-tts-cascade';
+        healthOk = workerName === 'nova-tts-cascade' || healthJson?.ok === true;
         if (healthJson?.providers && typeof healthJson.providers === 'object') {
           providers = healthJson.providers;
         }
@@ -472,13 +754,17 @@ export async function runNovattsDiagnostics(
         'Content-Type': 'application/json',
         'Accept': 'audio/mpeg, audio/*, application/json',
       },
-      body: JSON.stringify({ text: 'OK', lang: 'en-US' }),
+      body: JSON.stringify({ text: 'OK', lang: probeLang, language: probeLang }),
       signal,
     });
 
     const postStatus = postRes.status;
-    if (postRes.ok) {
-      const provider = postRes.headers.get('X-TTS-Provider') || 'unknown';
+    const contentType = (postRes.headers.get('Content-Type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+
+    if (postRes.ok && !isJson) {
+      const provider = normalizeTtsSourceLabel(postRes.headers.get('X-TTS-Provider') || 'elevenlabs');
+      const activeLang = postRes.headers.get('X-TTS-Lang') || probeLang;
       return {
         ok: true,
         workerUrl: cleanUrl,
@@ -486,18 +772,24 @@ export async function runNovattsDiagnostics(
         workerName,
         providers,
         postStatus,
-        provider,
+        provider: provider === 'none' ? 'elevenlabs' : provider,
+        activeLang,
         latencyMs: Date.now() - startedAt,
       };
     }
 
     let details: NovattsDetailEntry[] | undefined;
-    let error = `HTTP ${postStatus}`;
+    let useLocal = postStatus === 429;
+    let error = isJson ? 'use_local' : `HTTP ${postStatus}`;
     try {
       const errJson = (await postRes.json()) as {
         error?: string;
+        useLocal?: boolean;
         details?: NovattsDetailEntry[];
       };
+      if (errJson?.useLocal === true) {
+        useLocal = true;
+      }
       if (typeof errJson?.error === 'string' && errJson.error) {
         error = errJson.error;
       }
@@ -508,6 +800,26 @@ export async function runNovattsDiagnostics(
       // ignore non-JSON body
     }
 
+    const local = await inspectLocalVoice();
+    if (local.ready) {
+      return {
+        ok: true,
+        workerUrl: cleanUrl,
+        healthOk,
+        workerName,
+        providers,
+        postStatus,
+        provider: 'local',
+        activeLang: probeLang,
+        localFallbackReady: true,
+        localVoiceName: local.voiceName,
+        useLocal,
+        details,
+        latencyMs: Date.now() - startedAt,
+        error: useLocal ? 'Active local female voice fallback' : undefined,
+      };
+    }
+
     return {
       ok: false,
       workerUrl: cleanUrl,
@@ -515,12 +827,39 @@ export async function runNovattsDiagnostics(
       workerName,
       providers,
       postStatus,
-      provider: null,
+      provider: 'local',
+      activeLang: probeLang,
+      localFallbackReady: false,
+      localVoiceName: null,
+      useLocal,
       details,
       latencyMs: Date.now() - startedAt,
       error,
     };
   } catch (err) {
+    const local = await inspectLocalVoice();
+    const errText =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'timeout'
+          : err.message
+        : 'network_error';
+    if (local.ready) {
+      return {
+        ok: true,
+        workerUrl: cleanUrl,
+        healthOk: false,
+        workerName: null,
+        postStatus: null,
+        provider: 'local',
+        activeLang: probeLang,
+        localFallbackReady: true,
+        localVoiceName: local.voiceName,
+        useLocal: true,
+        latencyMs: Date.now() - startedAt,
+        error: `Local female voice ready (${errText})`,
+      };
+    }
     return {
       ok: false,
       workerUrl: cleanUrl,
@@ -528,13 +867,10 @@ export async function runNovattsDiagnostics(
       workerName: null,
       postStatus: null,
       provider: null,
+      activeLang: probeLang,
+      localFallbackReady: false,
       latencyMs: Date.now() - startedAt,
-      error:
-        err instanceof Error
-          ? err.name === 'AbortError'
-            ? 'timeout'
-            : err.message
-          : 'network_error',
+      error: errText,
     };
   } finally {
     cleanup();

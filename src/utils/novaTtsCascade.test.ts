@@ -1,10 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_NOVATTS_WORKER_URL,
+  fetchNovattsSingleChunk,
+  normalizeTtsSourceLabel,
   playNovattsChunkedCascade,
   runNovattsDiagnostics,
+  selectFemaleBrowserVoice,
   splitTextIntoSpeechChunks,
 } from './novaTtsCascade';
+import type { SpeechSynthesisLike, VoiceLike } from './speakNoRobot';
+
+function makeMockSynth(voices: VoiceLike[]): SpeechSynthesisLike {
+  return {
+    getVoices: () => voices,
+    cancel: () => {},
+    speak: (utterance) => {
+      utterance.onstart?.({} as SpeechSynthesisEvent);
+      setTimeout(() => utterance.onend?.({} as SpeechSynthesisEvent), 2);
+    },
+  };
+}
+
+test('DEFAULT_NOVATTS_WORKER_URL points to novatts.aikongmeme.workers.dev and normalizes source labels', () => {
+  assert.equal(DEFAULT_NOVATTS_WORKER_URL, 'https://novatts.aikongmeme.workers.dev');
+  assert.equal(normalizeTtsSourceLabel('elevenlabs'), 'elevenlabs');
+  assert.equal(normalizeTtsSourceLabel('edge-tts'), 'edge');
+  assert.equal(normalizeTtsSourceLabel('edge'), 'edge');
+  assert.equal(normalizeTtsSourceLabel('speakNoRobot'), 'local');
+  assert.equal(normalizeTtsSourceLabel('local'), 'local');
+});
 
 test('splitTextIntoSpeechChunks splits multilingual replies cleanly and preserves decimals', () => {
   const en = splitTextIntoSpeechChunks(
@@ -23,7 +48,42 @@ test('splitTextIntoSpeechChunks splits multilingual replies cleanly and preserve
   assert.deepEqual(short, ['Привет!']);
 });
 
-test('playNovattsChunkedCascade plays chunks in FIFO order and switches immediately to speakNoRobot on 429', async () => {
+test('selectFemaleBrowserVoice prefers female voice for language and falls back to closest voice without blocking', () => {
+  const voices: VoiceLike[] = [
+    { name: 'Microsoft Pavel Desktop', lang: 'ru-RU', localService: true },
+    { name: 'Microsoft Svetlana Online (Natural)', lang: 'ru-RU', localService: false },
+    { name: 'Microsoft David Desktop', lang: 'en-US', localService: true },
+    { name: 'Microsoft Zira Desktop', lang: 'en-US', localService: true },
+  ];
+  assert.equal(selectFemaleBrowserVoice(voices, 'ru-RU')?.name, 'Microsoft Svetlana Online (Natural)');
+  assert.equal(selectFemaleBrowserVoice(voices, 'en-US')?.name, 'Microsoft Zira Desktop');
+
+  // If no female match exists for language, still picks closest voice in that language (no halt)
+  const fallbackOnly: VoiceLike[] = [
+    { name: 'Custom Uzbek Voice', lang: 'uz-UZ', localService: true },
+  ];
+  assert.equal(selectFemaleBrowserVoice(fallbackOnly, 'uz-UZ')?.name, 'Custom Uzbek Voice');
+});
+
+test('fetchNovattsSingleChunk treats HTTP 200 JSON { useLocal: true } as silent local switch', async () => {
+  const res = await fetchNovattsSingleChunk({
+    workerUrl: 'https://novatts.example.com',
+    text: 'Привет',
+    lang: 'ru-RU',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ useLocal: true, details: ['elevenlabs:quota', 'edge:timeout'] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+  });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.useLocal, true);
+    assert.deepEqual(res.details, ['elevenlabs:quota', 'edge:timeout']);
+  }
+});
+
+test('playNovattsChunkedCascade plays chunks in FIFO order and switches immediately to local female on 429 or useLocal', async () => {
   const playedMp3Chunks: number[] = [];
   const spokenFallback: Array<{ text: string; lang: string }> = [];
   const providersSeen: string[] = [];
@@ -31,19 +91,18 @@ test('playNovattsChunkedCascade plays chunks in FIFO order and switches immediat
 
   const mockFetch: typeof fetch = async () => {
     fetchCount += 1;
-    // Chunk 1 succeeds via speechify, chunk 2 returns 429 -> instant speakNoRobot fallback
     if (fetchCount === 1) {
       return new Response(new Uint8Array([1, 2, 3]), {
         status: 200,
         headers: {
           'Content-Type': 'audio/mpeg',
-          'X-TTS-Provider': 'speechify',
+          'X-TTS-Provider': 'elevenlabs',
           'X-TTS-Lang': 'ru-RU',
         },
       });
     }
     return new Response(
-      JSON.stringify({ ok: false, error: 'all_providers_failed', details: [] }),
+      JSON.stringify({ useLocal: true, error: 'all_providers_failed', details: ['elevenlabs:429'] }),
       { status: 429, headers: { 'Content-Type': 'application/json' } }
     );
   };
@@ -69,7 +128,7 @@ test('playNovattsChunkedCascade plays chunks in FIFO order and switches immediat
   assert.equal(playedMp3Chunks.length, 1);
   assert.equal(spokenFallback.length, 1);
   assert.equal(spokenFallback[0].lang, 'ru-RU');
-  assert.deepEqual(providersSeen, ['speechify', 'speakNoRobot']);
+  assert.deepEqual(providersSeen, ['elevenlabs', 'local']);
 });
 
 test('playNovattsChunkedCascade aborts immediately on barge-in signal', async () => {
@@ -100,34 +159,37 @@ test('playNovattsChunkedCascade aborts immediately on barge-in signal', async ()
   assert.equal(spoken, 0);
 });
 
-test('runNovattsDiagnostics reports worker health and 429 details without throwing', async () => {
+test('runNovattsDiagnostics reports ok=true with provider=local on 429 when local female voice is available', async () => {
   const mockFetch: typeof fetch = async (_input, init) => {
     if ((init?.method || 'GET') === 'GET') {
       return new Response(
-        JSON.stringify({
-          ok: true,
-          worker: 'nova-tts-cascade',
-          providers: { speechify: { configured: true, model: 'simba-multilingual' } },
-        }),
+        JSON.stringify({ ok: true, worker: 'nova-tts-cascade' }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
     return new Response(
       JSON.stringify({
-        ok: false,
+        useLocal: true,
         error: 'all_providers_failed',
-        details: [{ provider: 'speechify', status: 429, reason: 'http_429' }],
+        details: ['elevenlabs:429', 'edge:503'],
       }),
       { status: 429, headers: { 'Content-Type': 'application/json' } }
     );
   };
 
-  const diag = await runNovattsDiagnostics('https://novatts.example.com', mockFetch);
-  assert.equal(diag.ok, false);
-  assert.equal(diag.healthOk, true);
-  assert.equal(diag.workerName, 'nova-tts-cascade');
+  const mockSynth = makeMockSynth([
+    { name: 'Microsoft Elena Online (Natural)', lang: 'ru-RU', localService: false },
+  ]);
+
+  const diag = await runNovattsDiagnostics('https://novatts.example.com', mockFetch, {
+    lang: 'ru-RU',
+    synth: mockSynth,
+  });
+  assert.equal(diag.ok, true);
+  assert.equal(diag.provider, 'local');
+  assert.equal(diag.activeLang, 'ru-RU');
+  assert.equal(diag.localFallbackReady, true);
+  assert.equal(diag.localVoiceName, 'Microsoft Elena Online (Natural)');
   assert.equal(diag.postStatus, 429);
-  const firstDetail = diag.details?.[0];
-  assert.ok(firstDetail && typeof firstDetail !== 'string');
-  assert.equal(firstDetail.provider, 'speechify');
+  assert.deepEqual(diag.details, ['elevenlabs:429', 'edge:503']);
 });

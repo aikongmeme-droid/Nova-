@@ -63,10 +63,10 @@ import {
 } from './utils/ttsQueuePlayer';
 import {
   playNovattsChunkedCascade,
+  resolveDefaultNovattsWorkerUrl,
   type TtsProviderUsed,
 } from './utils/novaTtsCascade';
 import {
-  formatNoLiveVoiceNotice,
   getOptionalTtsWorkerUrl,
   stopNoRobotSpeech,
   warmupLiveVoices,
@@ -1338,8 +1338,7 @@ export default function App() {
       const forwardAbort = () => localAbort.abort();
       signal?.addEventListener('abort', forwardAbort, { once: true });
 
-      const workerUrl = getOptionalTtsWorkerUrl();
-      let blockedLang: string | null = null;
+      const workerUrl = resolveDefaultNovattsWorkerUrl(getOptionalTtsWorkerUrl());
 
       try {
         const result = await playNovattsChunkedCascade({
@@ -1352,25 +1351,20 @@ export default function App() {
           playMp3: ({ mp3Bytes, contentType, shouldContinue: keepGoing, onProgress: onChunkProgress }) =>
             playServerAudioBytes(mp3Bytes, contentType || 'audio/mpeg', keepGoing, onChunkProgress),
           onProgress,
-          onProviderUsed: (provider) => {
+          onProviderUsed: (provider, meta) => {
             setLastTtsProvider(provider);
-            console.info('[NOVA CASCADE] TTS', { provider, lang: language || 'auto' });
-          },
-          onBlocked: (lang) => {
-            blockedLang = lang;
-            const notice = formatNoLiveVoiceNotice(lang);
-            lastTtsErrorRef.current = notice;
-            setSubtitleTtsError(notice);
+            console.info('[NOVA CASCADE] TTS', {
+              provider,
+              lang: meta?.lang || language || 'auto',
+              voice: meta?.voiceName,
+            });
           },
         });
 
         if (result.played) {
+          setSubtitleTtsError(null);
+          lastTtsErrorRef.current = null;
           return true;
-        }
-        if (!localAbort.signal.aborted && blockedLang && !lastTtsErrorRef.current) {
-          const notice = formatNoLiveVoiceNotice(blockedLang);
-          lastTtsErrorRef.current = notice;
-          setSubtitleTtsError(notice);
         }
         return false;
       } finally {
@@ -1789,9 +1783,9 @@ export default function App() {
             }
           }
 
-          if (voiceSessionSeqRef.current === turnSessionSeq) {
-            setSubtitleNeedsTapToHear(true);
-            setSubtitleTtsError(lastTtsErrorRef.current || 'TTS error: ERR');
+          if (voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
+            setSubtitleNeedsTapToHear(false);
+            setSubtitleTtsError(null);
           }
         })().finally(() => {
           if (
