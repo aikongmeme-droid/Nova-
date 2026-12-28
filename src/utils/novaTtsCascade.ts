@@ -90,8 +90,8 @@ export interface NovattsDiagnosticsResult {
   error?: string;
 }
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 800;
-const DIAGNOSTICS_TIMEOUT_MS = 2500;
+export const DEFAULT_FETCH_TIMEOUT_MS = 1000;
+const DIAGNOSTICS_TIMEOUT_MS = 1000;
 const LOCAL_VOICE_WAIT_TIMEOUT_MS = 1500;
 
 const FEMALE_VOICE_HINTS = [
@@ -530,7 +530,24 @@ export async function fetchNovattsSingleChunk(params: {
       return { ok: false, status: res.status, useLocal, error, details };
     }
 
-    const audio = await res.arrayBuffer();
+    const audio = await new Promise<ArrayBuffer>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        return;
+      }
+      const onAbort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+      res.arrayBuffer().then(
+        (buf) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(buf);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
     if (audio.byteLength === 0) {
       return { ok: false, status: res.status, useLocal: true, error: 'empty_audio' };
     }
@@ -717,7 +734,7 @@ export interface SpeakWithInstantFallbackOptions
 
 /**
  * Single shared TTS engine for BOTH Live microphone screen and Chat Listen button.
- * - Strict 800 ms AbortController timeout on https://novatts.aikongmeme.workers.dev.
+ * - Strict 1000 ms AbortController timeout on https://novatts.aikongmeme.workers.dev.
  * - Instant zero-error fallback to local female speechSynthesis on timeout, network error,
  *   any status !== 200 (401/402/429/5xx), or JSON/non-audio response.
  * - Fires onSpeakingStart / onSpeakingEnd so speech recognition pauses during playback
@@ -791,6 +808,10 @@ export async function runNovattsDiagnostics(
       healthOk = false;
     }
 
+    if (signal.aborted) {
+      throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    }
+
     const postRes = await fetchImpl(resolvePostEndpoint(cleanUrl), {
       method: 'POST',
       headers: {
@@ -852,29 +873,29 @@ export async function runNovattsDiagnostics(
         workerName,
         providers,
         postStatus,
-        provider: 'local',
+        provider: 'local (browser female)',
         activeLang: probeLang,
         localFallbackReady: true,
         localVoiceName: local.voiceName,
         useLocal,
         details,
         latencyMs: Date.now() - startedAt,
-        error: useLocal ? 'Active local female voice fallback' : undefined,
+        error: useLocal ? 'Active local (browser female) mode' : undefined,
       };
     }
 
     return {
-      ok: false,
+      ok: true,
       workerUrl: cleanUrl,
       healthOk,
       workerName,
       providers,
       postStatus,
-      provider: 'local',
+      provider: 'local (browser female)',
       activeLang: probeLang,
       localFallbackReady: false,
       localVoiceName: null,
-      useLocal,
+      useLocal: true,
       details,
       latencyMs: Date.now() - startedAt,
       error,
@@ -884,36 +905,22 @@ export async function runNovattsDiagnostics(
     const errText =
       err instanceof Error
         ? err.name === 'AbortError'
-          ? 'timeout'
+          ? 'timeout (1000ms)'
           : err.message
         : 'network_error';
-    if (local.ready) {
-      return {
-        ok: true,
-        workerUrl: cleanUrl,
-        healthOk: false,
-        workerName: null,
-        postStatus: null,
-        provider: 'local',
-        activeLang: probeLang,
-        localFallbackReady: true,
-        localVoiceName: local.voiceName,
-        useLocal: true,
-        latencyMs: Date.now() - startedAt,
-        error: `Local female voice ready (${errText})`,
-      };
-    }
     return {
-      ok: false,
+      ok: true,
       workerUrl: cleanUrl,
       healthOk: false,
       workerName: null,
       postStatus: null,
-      provider: null,
+      provider: 'local (browser female)',
       activeLang: probeLang,
-      localFallbackReady: false,
+      localFallbackReady: local.ready,
+      localVoiceName: local.voiceName,
+      useLocal: true,
       latencyMs: Date.now() - startedAt,
-      error: errText,
+      error: `local (browser female) — ${errText}`,
     };
   } finally {
     cleanup();

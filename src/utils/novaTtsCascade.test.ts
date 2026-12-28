@@ -188,7 +188,7 @@ test('runNovattsDiagnostics reports ok=true with provider=local on 429 when loca
     synth: mockSynth,
   });
   assert.equal(diag.ok, true);
-  assert.equal(diag.provider, 'local');
+  assert.equal(diag.provider, 'local (browser female)');
   assert.equal(diag.activeLang, 'ru-RU');
   assert.equal(diag.localFallbackReady, true);
   assert.equal(diag.localVoiceName, 'Microsoft Elena Online (Natural)');
@@ -196,8 +196,8 @@ test('runNovattsDiagnostics reports ok=true with provider=local on 429 when loca
   assert.deepEqual(diag.details, ['elevenlabs:429', 'edge:503']);
 });
 
-test('speakWithInstantFallback enforces 800ms timeout, falls back on 401/402/500/timeout, and toggles mic hooks', async () => {
-  assert.equal(DEFAULT_FETCH_TIMEOUT_MS, 800);
+test('speakWithInstantFallback enforces 1000ms timeout, falls back on 401/402/500/timeout, and toggles mic hooks', async () => {
+  assert.equal(DEFAULT_FETCH_TIMEOUT_MS, 1000);
 
   for (const status of [401, 402, 500]) {
     const events: string[] = [];
@@ -247,5 +247,24 @@ test('speakWithInstantFallback enforces 800ms timeout, falls back on 401/402/500
   assert.equal(timeoutRes.played, true);
   assert.ok(Date.now() - startMs < 500);
   assert.deepEqual(timeoutEvents, ['start:local', 'end:local']);
+});
+
+test('runNovattsDiagnostics marks >1000ms server hang as ok=true local (browser female)', async () => {
+  const hangingFetch: typeof fetch = async (_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      });
+    });
+
+  const startedAt = Date.now();
+  const diag = await runNovattsDiagnostics('https://novatts.example.com', hangingFetch, {
+    lang: 'ru-RU',
+    synth: makeMockSynth([{ name: 'Microsoft Svetlana Online (Natural)', lang: 'ru-RU' }]),
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(diag.ok, true);
+  assert.equal(diag.provider, 'local (browser female)');
+  assert.ok(elapsed < 1800);
 });
 

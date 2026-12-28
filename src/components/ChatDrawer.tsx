@@ -549,7 +549,9 @@ export function ChatDrawer({
                 TTS:{' '}
                 <strong className="text-emerald-300">
                   {lastTtsProvider && lastTtsProvider !== 'none'
-                    ? normalizeTtsSourceLabel(lastTtsProvider)
+                    ? normalizeTtsSourceLabel(lastTtsProvider) === 'local'
+                      ? 'local (browser female)'
+                      : normalizeTtsSourceLabel(lastTtsProvider)
                     : 'elevenlabs/edge/local'}
                 </strong>
                 {preferredLang ? (
