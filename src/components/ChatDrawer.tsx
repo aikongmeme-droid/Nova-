@@ -16,18 +16,6 @@ import { MAX_CHAT_MESSAGE_LENGTH } from '../shared/inputFilter';
 import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import { formatNovaNotice } from '../utils/novaGreeting';
-import {
-  DEFAULT_NOVATTS_WORKER_URL,
-  normalizeTtsSourceLabel,
-  resolveDefaultNovattsWorkerUrl,
-  runNovattsDiagnostics,
-  type NovattsDiagnosticsResult,
-  type TtsProviderUsed,
-} from '../utils/novaTtsCascade';
-import {
-  getOptionalTtsWorkerUrl,
-  TTS_WORKER_URL_STORAGE_KEY,
-} from '../utils/speakNoRobot';
 import { resolveStrictTtsLanguageFromText } from '../utils/speechSync';
 
 interface ChatDrawerProps {
@@ -38,7 +26,7 @@ interface ChatDrawerProps {
   errorMessage: string | null;
   preferredLang?: string | null;
   lastLlmProvider?: string;
-  lastTtsProvider?: TtsProviderUsed;
+  lastTtsProvider?: 'local' | 'text' | 'none';
   onClose: () => void;
   onSendMessage: (text: string) => Promise<boolean>;
   onClearHistory: () => void;
@@ -154,11 +142,6 @@ export function ChatDrawer({
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('ru-RU');
   const [diagOpen, setDiagOpen] = useState(false);
-  const [workerUrlDraft, setWorkerUrlDraft] = useState(() =>
-    resolveDefaultNovattsWorkerUrl(getOptionalTtsWorkerUrl())
-  );
-  const [diagRunning, setDiagRunning] = useState(false);
-  const [diagResult, setDiagResult] = useState<NovattsDiagnosticsResult | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -492,7 +475,6 @@ export function ChatDrawer({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                setWorkerUrlDraft((prev) => prev || getOptionalTtsWorkerUrl() || '');
                 setDiagOpen((prev) => !prev);
               }}
               data-testid="chat-cascade-diag-toggle"
@@ -536,108 +518,33 @@ export function ChatDrawer({
           </div>
         </header>
 
-        {/* Compact collapsible Cascade & TTS Worker diagnostics strip (zero API key fields) */}
+        {/* Compact collapsible local voice & LLM status strip (zero server TTS calls) */}
         {diagOpen && (
           <div
             data-testid="chat-cascade-diag-panel"
-            className="shrink-0 relative z-20 mx-3 mt-2.5 p-3 rounded-2xl bg-[#0d1522]/95 border border-white/12 flex flex-col gap-2 text-[11px] text-white/80"
+            className="shrink-0 relative z-20 mx-3 mt-2.5 p-3 rounded-2xl bg-[#0d1522]/95 border border-white/12 flex items-center justify-between gap-2 flex-wrap text-[11px] text-white/80"
           >
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="font-mono text-white/65">
-                LLM: <strong className="text-cyan-200">{lastLlmProvider || 'gemini/groq'}</strong>
-                {' · '}
-                TTS:{' '}
-                <strong className="text-emerald-300">
-                  {lastTtsProvider && lastTtsProvider !== 'none'
-                    ? normalizeTtsSourceLabel(lastTtsProvider) === 'local'
-                      ? 'local (browser female)'
-                      : normalizeTtsSourceLabel(lastTtsProvider)
-                    : 'elevenlabs/edge/local'}
-                </strong>
-                {preferredLang ? (
-                  <>
-                    {' · '}
-                    <span className="text-white/70">{preferredLang}</span>
-                  </>
-                ) : null}
-              </span>
-              <span className="text-[10px] text-white/45">
-                ElevenLabs → Edge → Local (♀)
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="url"
-                value={workerUrlDraft}
-                onChange={(e) => setWorkerUrlDraft(e.target.value)}
-                placeholder={DEFAULT_NOVATTS_WORKER_URL}
-                data-testid="chat-tts-worker-url-input"
-                aria-label="TTS Worker URL"
-                className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/12 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-cyan-300/45"
-              />
-              <button
-                type="button"
-                disabled={diagRunning}
-                data-testid="chat-tts-worker-check-button"
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  const clean = resolveDefaultNovattsWorkerUrl(workerUrlDraft);
-                  setWorkerUrlDraft(clean);
-                  try {
-                    window.localStorage.setItem(TTS_WORKER_URL_STORAGE_KEY, clean);
-                  } catch {
-                    // ignore storage errors
-                  }
-                  setDiagRunning(true);
-                  try {
-                    const res = await runNovattsDiagnostics(clean, fetch, {
-                      lang: preferredLang || undefined,
-                    });
-                    setDiagResult(res);
-                  } finally {
-                    setDiagRunning(false);
-                  }
-                }}
-                className="h-8 px-2.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-300/35 text-cyan-100 font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
-              >
-                {diagRunning ? 'Checking...' : 'Check TTS'}
-              </button>
-            </div>
-            {diagResult && (
-              <div
-                data-testid="chat-tts-diag-result"
-                className={`rounded-lg px-2.5 py-1.5 font-mono text-[10px] leading-relaxed border ${
-                  diagResult.ok
-                    ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
-                    : 'bg-amber-500/10 border-amber-400/25 text-amber-100'
-                }`}
-              >
-                <div>
-                  active: <strong>{diagResult.provider || 'none'}</strong> · lang:{' '}
-                  <strong>{diagResult.activeLang || preferredLang || 'auto'}</strong> · status:{' '}
-                  {diagResult.postStatus ?? '—'} ({diagResult.latencyMs}ms)
-                </div>
-                {diagResult.localVoiceName && (
-                  <div>voice: {diagResult.localVoiceName}</div>
-                )}
-                {diagResult.workerName && (
-                  <div>worker: {diagResult.workerName}</div>
-                )}
-                {diagResult.error && <div>info: {diagResult.error}</div>}
-                {Array.isArray(diagResult.details) && diagResult.details.length > 0 && (
-                  <div>
-                    details:{' '}
-                    {diagResult.details
-                      .map((d) =>
-                        typeof d === 'string'
-                          ? d
-                          : `${d.provider}:${d.error || d.reason || d.status || 'err'}`
-                      )
-                      .join(', ')}
-                  </div>
-                )}
-              </div>
-            )}
+            <span className="font-mono text-white/65">
+              LLM: <strong className="text-cyan-200">{lastLlmProvider || 'gemini/groq'}</strong>
+              {' · '}
+              TTS:{' '}
+              <strong className="text-emerald-300">
+                {lastTtsProvider && lastTtsProvider !== 'none'
+                  ? lastTtsProvider === 'local'
+                    ? 'local (browser female)'
+                    : 'text'
+                  : 'local (browser female)'}
+              </strong>
+              {preferredLang ? (
+                <>
+                  {' · '}
+                  <span className="text-white/70">{preferredLang}</span>
+                </>
+              ) : null}
+            </span>
+            <span className="text-[10px] text-white/45">
+              100% browser · 0% server load
+            </span>
           </div>
         )}
 

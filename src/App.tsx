@@ -51,27 +51,15 @@ import {
   FAST_END_OF_SPEECH_MS,
   type MicPermissionState,
   SpeechSyncController,
-  getSharedAudioContext,
-  getSharedFallbackAudioElement,
   isSpeechRecognitionSupported,
   queryMicPermissionState,
   resolveStrictTtsLanguageFromText,
 } from './utils/speechSync';
 import {
-  createTtsQueuePlayer,
-  fetchEdgeTtsMp3,
-} from './utils/ttsQueuePlayer';
-import {
-  DEFAULT_FETCH_TIMEOUT_MS,
-  resolveDefaultNovattsWorkerUrl,
-  speakWithInstantFallback,
-  type TtsProviderUsed,
-} from './utils/novaTtsCascade';
-import {
-  getOptionalTtsWorkerUrl,
-  stopNoRobotSpeech,
-  warmupLiveVoices,
-} from './utils/speakNoRobot';
+  speakInstant,
+  stopAllVoice,
+  warmupVoice,
+} from './utils/novaFastVoice';
 import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
@@ -194,11 +182,9 @@ export default function App() {
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
   const fallbackAudioObjectUrlRef = useRef<string | null>(null);
   const fallbackAudioBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const ttsQueueRef = useRef<ReturnType<typeof createTtsQueuePlayer> | null>(null);
   const lastTtsErrorRef = useRef<string | null>(null);
-  const activeTtsAbortRef = useRef<AbortController | null>(null);
   const [lastLlmProvider, setLastLlmProvider] = useState<string>('');
-  const [lastTtsProvider, setLastTtsProvider] = useState<TtsProviderUsed>('none');
+  const [lastTtsProvider, setLastTtsProvider] = useState<'local' | 'text' | 'none'>('none');
   const lastTranscriptRef = useRef<string>('');
   const practiceLanguageVersionRef = useRef<number>(0);
   const lastVoiceTranscriptRef = useRef<{ text: string; at: number } | null>(null);
@@ -598,12 +584,7 @@ export default function App() {
   }, []);
 
   const stopFallbackAudio = useCallback(() => {
-    if (activeTtsAbortRef.current) {
-      activeTtsAbortRef.current.abort();
-      activeTtsAbortRef.current = null;
-    }
-    ttsQueueRef.current?.cancelAll();
-    stopNoRobotSpeech();
+    stopAllVoice();
     stopFallbackAudioElement();
   }, [stopFallbackAudioElement]);
 
@@ -1180,144 +1161,7 @@ export default function App() {
     return () => window.clearTimeout(resetTimer);
   }, [refreshServerBillingState, secondsUntilDailyReset]);
 
-  const playServerAudioBytes = useCallback(
-    async (
-      audioBytes: ArrayBuffer,
-      mimeType = 'audio/mpeg',
-      shouldContinue?: () => boolean,
-      onProgress?: (progress: number) => void
-    ): Promise<boolean> => {
-      if (!audioBytes || audioBytes.byteLength === 0 || (shouldContinue && !shouldContinue())) {
-        return false;
-      }
-      try {
-        stopFallbackAudioElement();
-        speechSyncRef.current.setExternalSpeaking(true);
-        const blob = new Blob([audioBytes], { type: mimeType || 'audio/mpeg' });
-        const blobUrl = URL.createObjectURL(blob);
-        fallbackAudioObjectUrlRef.current = blobUrl;
-
-        const sharedEl = getSharedFallbackAudioElement();
-        if (sharedEl) {
-          fallbackAudioRef.current = sharedEl;
-          try {
-            sharedEl.removeAttribute('data-unlocking');
-            sharedEl.muted = false;
-            sharedEl.volume = 1;
-            sharedEl.preload = 'auto';
-            sharedEl.src = blobUrl;
-            await new Promise<void>((resolve, reject) => {
-              let settled = false;
-              const safetyTimer = window.setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  onProgress?.(1);
-                  resolve();
-                }
-              }, 22000);
-              const done = (err?: unknown) => {
-                if (settled) return;
-                settled = true;
-                window.clearTimeout(safetyTimer);
-                sharedEl.ontimeupdate = null;
-                if (err) reject(err);
-                else {
-                  onProgress?.(1);
-                  resolve();
-                }
-              };
-              sharedEl.ontimeupdate = () => {
-                if (!settled && sharedEl.duration > 0 && Number.isFinite(sharedEl.duration)) {
-                  onProgress?.(Math.min(1, Math.max(0, sharedEl.currentTime / sharedEl.duration)));
-                }
-              };
-              sharedEl.onended = () => done();
-              sharedEl.onerror = () => done(new Error('Audio element playback failed'));
-              const playPromise = sharedEl.play();
-              if (playPromise && typeof playPromise.then === 'function') {
-                playPromise.catch(done);
-              }
-            });
-            return true;
-          } catch {
-            sharedEl.ontimeupdate = null;
-            // Fall through to AudioContext buffer decoding of the exact same MP3 bytes
-          }
-        }
-
-        const ctx = getSharedAudioContext();
-        if (!ctx || (shouldContinue && !shouldContinue())) {
-          return false;
-        }
-        if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
-        }
-        if (ctx.state !== 'running') {
-          return false;
-        }
-        const audioBuffer = await ctx.decodeAudioData(audioBytes.slice(0));
-        if (shouldContinue && !shouldContinue()) {
-          return false;
-        }
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const totalMs = Math.max(400, Math.ceil(audioBuffer.duration * 1000));
-          const startedAt = Date.now();
-          const progressTimer = onProgress
-            ? window.setInterval(() => {
-                if (settled) return;
-                onProgress(Math.min(0.98, (Date.now() - startedAt) / totalMs));
-              }, 120)
-            : null;
-          const safetyTimer = window.setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              if (progressTimer !== null) window.clearInterval(progressTimer);
-              onProgress?.(1);
-              resolve();
-            }
-          }, Math.min(25000, totalMs + 1500));
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(ctx.destination);
-          fallbackAudioBufferSourceRef.current = source;
-          source.onended = () => {
-            if (!settled) {
-              settled = true;
-              window.clearTimeout(safetyTimer);
-              if (progressTimer !== null) window.clearInterval(progressTimer);
-              onProgress?.(1);
-              resolve();
-            }
-          };
-          source.start(0);
-        });
-        return true;
-      } catch {
-        return false;
-      } finally {
-        speechSyncRef.current.setExternalSpeaking(false);
-        stopFallbackAudioElement();
-      }
-    },
-    [stopFallbackAudioElement]
-  );
-
-  // Single FIFO TTS queue player shared across voice call, replay, and Chat Listen
-  if (!ttsQueueRef.current) {
-    ttsQueueRef.current = createTtsQueuePlayer({
-      fetchMp3: fetchEdgeTtsMp3,
-      playMp3: ({ mp3Bytes, shouldContinue, onProgress }) =>
-        playServerAudioBytes(mp3Bytes, 'audio/mpeg', shouldContinue, onProgress),
-      stopCurrentPlayback: stopFallbackAudioElement,
-    });
-  }
-
-  // Silent live-voice cache warmup on start (no audio played)
-  useEffect(() => {
-    void warmupLiveVoices();
-  }, []);
-
+  // 100% local browser voice playback (novaFastVoice.ts) with automatic mic pause/resume
   const tryPlayServerTtsFallback = useCallback(
     async (
       text: string,
@@ -1330,69 +1174,45 @@ export default function App() {
       lastTtsErrorRef.current = null;
       setSubtitleTtsError(null);
 
-      // Cancel any previous in-flight TTS fetch cleanly
-      if (activeTtsAbortRef.current) {
-        activeTtsAbortRef.current.abort();
+      if (signal?.aborted || (shouldContinue && !shouldContinue())) {
+        return false;
       }
-      const localAbort = new AbortController();
-      activeTtsAbortRef.current = localAbort;
-      const forwardAbort = () => localAbort.abort();
-      signal?.addEventListener('abort', forwardAbort, { once: true });
 
-      const workerUrl = resolveDefaultNovattsWorkerUrl(getOptionalTtsWorkerUrl());
+      const handleAbort = () => stopAllVoice();
+      signal?.addEventListener('abort', handleAbort, { once: true });
 
       try {
-        const result = await speakWithInstantFallback(text, {
+        await speakInstant(text, {
           lang: language || undefined,
-          workerUrl,
-          timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
-          signal: localAbort.signal,
-          shouldContinue: () =>
-            !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
-          playMp3: ({ mp3Bytes, contentType, shouldContinue: keepGoing, onProgress: onChunkProgress }) =>
-            playServerAudioBytes(mp3Bytes, contentType || 'audio/mpeg', keepGoing, onChunkProgress),
-          onProgress,
-          onSpeakingStart: () => {
-            // Pause microphone / recognition while server audio or browser speechSynthesis talks
+          onStart: (source) => {
+            setLastTtsProvider(source);
             speechSyncRef.current.setExternalSpeaking(true);
+            onProgress?.(0.15);
           },
-          onSpeakingEnd: () => {
+          onEnd: (source) => {
+            setLastTtsProvider(source);
             speechSyncRef.current.setExternalSpeaking(false);
+            onProgress?.(1);
           },
-          onProviderUsed: (provider, meta) => {
-            setLastTtsProvider(provider);
-            console.info('[NOVA CASCADE] TTS', {
-              provider,
-              lang: meta?.lang || language || 'auto',
-              voice: meta?.voiceName,
-            });
+          onMicResume: () => {
+            speechSyncRef.current.setExternalSpeaking(false);
+            if (
+              !signal?.aborted &&
+              isActiveRef.current &&
+              statusRef.current !== 'muted' &&
+              statusRef.current !== 'paused' &&
+              statusRef.current !== 'microphone_busy'
+            ) {
+              speechSyncRef.current.resumeRecognition();
+            }
           },
         });
-
-        if (result.played) {
-          setSubtitleTtsError(null);
-          lastTtsErrorRef.current = null;
-          return true;
-        }
-        return false;
+        return !signal?.aborted;
       } finally {
-        speechSyncRef.current.setExternalSpeaking(false);
-        if (
-          !localAbort.signal.aborted &&
-          isActiveRef.current &&
-          statusRef.current !== 'muted' &&
-          statusRef.current !== 'paused' &&
-          statusRef.current !== 'microphone_busy'
-        ) {
-          speechSyncRef.current.resumeRecognition();
-        }
-        signal?.removeEventListener('abort', forwardAbort);
-        if (activeTtsAbortRef.current === localAbort) {
-          activeTtsAbortRef.current = null;
-        }
+        signal?.removeEventListener('abort', handleAbort);
       }
     },
-    [playServerAudioBytes]
+    []
   );
 
   const runTurnRequest = useCallback(
@@ -1903,8 +1723,9 @@ export default function App() {
       setStarsModalOpen(true);
       return;
     }
-    // Unlock AudioContext + shared <audio> element synchronously inside user tap gesture (no speechSynthesis)
+    // Unlock AudioContext + warm up local browser speechSynthesis voices inside user tap gesture
     speechSyncRef.current.unlockAudioOnTap();
+    warmupVoice();
     releaseActiveMicStream();
     fallbackRecorderRef.current.cancel();
     setFallbackRecording(false);
@@ -2683,7 +2504,7 @@ export default function App() {
       data-voice-state={voiceState}
       data-voice-init-phase={voiceInitPhase}
       data-mic-permission={micPermission}
-      data-tts-engine="nova-tts-worker"
+      data-tts-engine="nova-fast-voice"
       data-tts-voice={DEFAULT_MULTILINGUAL_TTS_VOICE}
       data-llm-provider={lastLlmProvider}
       data-tts-provider={lastTtsProvider}
