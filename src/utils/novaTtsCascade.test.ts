@@ -128,3 +128,23 @@ test('runNovattsDiagnostics handles timeout cleanly within ~1200ms', async () =>
   assert.equal(diag.activeLang, 'ru-RU');
   assert.equal(diag.provider, 'local/text fallback');
 });
+
+test('worker returning 200 text/plain Hello World triggers clear diagnostic error and safe fallback', async () => {
+  const stubFetch: typeof fetch = async () =>
+    new Response('Hello World!', {
+      status: 200,
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    });
+
+  const fetched = await fetchWorkerTtsAudio({ text: 'Привет!', fetchImpl: stubFetch });
+  assert.equal(fetched.ok, false);
+  if (!fetched.ok) {
+    assert.equal(fetched.error, 'non_audio_response');
+    assert.equal(fetched.useLocal, true);
+  }
+
+  const diag = await runNovattsDiagnostics(undefined, stubFetch, 'ru-RU');
+  assert.equal(diag.healthOk, false);
+  assert.equal(diag.error, 'worker_returned_text_not_audio');
+  assert.equal(diag.provider, 'local/text fallback');
+});

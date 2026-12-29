@@ -24,7 +24,7 @@ import {
   type NovattsDiagnosticsResult,
   type TtsSourceUsed,
 } from '../utils/novaTtsCascade';
-import { resolveStrictTtsLanguageFromText } from '../utils/speechSync';
+import { detectLanguage } from '../utils/novaFastVoice';
 
 interface ChatDrawerProps {
   open: boolean;
@@ -41,10 +41,10 @@ interface ChatDrawerProps {
   onDismissError?: () => void;
   onBeforeStartDictation?: () => Promise<void> | void;
   onAfterStopDictation?: () => void;
-  /** Optional server /api/tts fallback returning true when playback finished or false if unavailable. */
+  /** Optional TTS worker cascade handler returning ok when handled. */
   onServerTtsFallback?: (
     text: string,
-    lang: 'ru-RU' | 'en-US',
+    lang: string,
     signal: AbortSignal
   ) => Promise<{ ok: boolean; error?: string }>;
 }
@@ -278,7 +278,7 @@ export function ChatDrawer({
       stopDictation(true);
       stopPlayback();
       const mySeq = activeListenSeqRef.current;
-      const targetLang = resolveStrictTtsLanguageFromText(content);
+      const targetLang = detectLanguage(content);
       setSpeakingMessageKey(msgKey);
 
       void (async () => {
@@ -595,7 +595,11 @@ export function ChatDrawer({
             {diagResult && (
               <div
                 data-testid="chat-tts-diag-result"
-                className="rounded-lg px-2.5 py-1.5 font-mono text-[10px] leading-relaxed border bg-emerald-500/10 border-emerald-400/25 text-emerald-200"
+                className={`rounded-lg px-2.5 py-1.5 font-mono text-[10px] leading-relaxed border ${
+                  diagResult.error
+                    ? 'bg-amber-500/10 border-amber-400/30 text-amber-200'
+                    : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
+                }`}
               >
                 <div>
                   active: <strong>{diagResult.provider}</strong> · lang:{' '}

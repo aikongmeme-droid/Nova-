@@ -31,6 +31,8 @@ const MALE_HINTS = [
   "takeshi", "ichiro", "yunxi", "yunjian", "kangkang", "maged", "tarik",
 ];
 
+const ROBOTIC_HINTS = ["espeak", "festival", "mbrola", "flite"];
+
 let cachedVoices: SpeechSynthesisVoice[] = [];
 let currentRunId = 0;
 
@@ -43,10 +45,12 @@ export function detectLanguage(text: string): string {
 
   // Кириллица
   if (/[\u0400-\u04FF]/.test(s)) {
-    if (/[ўғқҳ]/i.test(s)) return "uz-UZ";
-    if (/[ієїґ]/i.test(s)) return "uk-UA";
-    if (/[әіңғүұқөһ]/i.test(s)) return "kk-KZ";
-    if (/[ўі]/i.test(s)) return "be-BY";
+    if (/[єїґ]/i.test(s)) return "uk-UA";
+    if (/[әңүұөһ]/i.test(s)) return "kk-KZ";
+    if (/[ў]/i.test(s) && /[і]/i.test(s)) return "be-BY";
+    if (/[ўҳ]/i.test(s)) return "uz-UZ";
+    if (/[қғ]/i.test(s)) return "uz-UZ";
+    if (/[і]/i.test(s)) return "uk-UA";
     return "ru-RU";
   }
 
@@ -90,8 +94,8 @@ export function detectLanguage(text: string): string {
   // Греческий
   if (/[\u0370-\u03FF]/.test(s)) return "el-GR";
 
-  // Латиница с диакритикой
-  if (/[ğüşöçıİĞÜŞÖÇ]/.test(s)) return "tr-TR";
+  // Латиница с диакритикой (уникальные турецкие символы проверяем до общих ä/ö/ü)
+  if (/[ğşçıİĞŞÇİ]/.test(s)) return "tr-TR";
   if (/[äöüßÄÖÜ]/.test(s)) return "de-DE";
   if (/[éèêëàâîïôùûç]/i.test(s)) return "fr-FR";
   if (/[ñáéíóú¿¡]/i.test(s)) return "es-ES";
@@ -100,7 +104,13 @@ export function detectLanguage(text: string): string {
   if (/[ąćęłńóśźż]/i.test(s)) return "pl-PL";
   if (/[ăâîșț]/i.test(s)) return "ro-RO";
   if (/[đơư]/i.test(s)) return "vi-VN";
-  if (/[o‘o'g‘g'ʻʼ]/i.test(s) && /\b(men|sen|salom|qanday|yaxshi|rahmat)\b/i.test(s)) {
+  if (
+    /[o‘o'g‘g'ʻʼ]/i.test(s) &&
+    /\b(men|sen|siz|salom|qanday|yaxshi|rahmat|qayerda|qachon|bilan|uchun)\b/i.test(s)
+  ) {
+    return "uz-UZ";
+  }
+  if (/\b(salom|assalomu|alaykum|qandaysiz|yaxshimisiz|rahmat)\b/i.test(s)) {
     return "uz-UZ";
   }
 
@@ -120,14 +130,31 @@ function getVoicesFast(): Promise<SpeechSynthesisVoice[]> {
     return Promise.resolve(cachedVoices);
   }
   return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const finish = () => {
-      cachedVoices = window.speechSynthesis.getVoices();
-      window.speechSynthesis.removeEventListener("voiceschanged", finish);
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        cachedVoices = window.speechSynthesis.getVoices();
+        window.speechSynthesis.removeEventListener("voiceschanged", finish);
+      } catch {
+        // ignore listener cleanup errors
+      }
       resolve(cachedVoices);
     };
-    window.speechSynthesis.addEventListener("voiceschanged", finish);
+    try {
+      window.speechSynthesis.addEventListener("voiceschanged", finish);
+    } catch {
+      finish();
+      return;
+    }
     // Не ждём долго — максимум 250 мс, чтобы не было задержки
-    setTimeout(finish, 250);
+    timer = setTimeout(finish, 250);
   });
 }
 
@@ -151,6 +178,7 @@ function pickFemaleVoice(
     else if (vLang.startsWith(base)) s += 15;
     if (FEMALE_HINTS.some((h) => name.includes(h))) s += 60;
     if (MALE_HINTS.some((h) => name.includes(h))) s -= 60;
+    if (ROBOTIC_HINTS.some((h) => name.includes(h))) s -= 40;
     if (v.localService) s += 10; // локальный голос стартует мгновенно
     return s;
   };
@@ -173,6 +201,9 @@ export function warmupVoice(): void {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
   try {
     cachedVoices = window.speechSynthesis.getVoices();
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+    }
     const silent = new SpeechSynthesisUtterance(" ");
     silent.volume = 0;
     window.speechSynthesis.speak(silent);
@@ -188,7 +219,9 @@ export function stopAllVoice(): void {
   currentRunId++;
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
     try {
-      window.speechSynthesis.cancel();
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
     } catch {
       // игнорируем
     }
@@ -224,13 +257,28 @@ export async function speakInstant(
 
   const voice = pickFemaleVoice(voices, lang);
   const chunks = splitToFastChunks(cleanText);
+  if (chunks.length === 0) {
+    options.onStart?.("text");
+    options.onEnd?.("text");
+    options.onMicResume?.();
+    return;
+  }
 
+  let anyChunkSpoken = false;
   options.onStart?.("local");
 
   try {
+    if (window.speechSynthesis.paused) {
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // ignore resume restrictions
+      }
+    }
+
     for (const chunk of chunks) {
       if (runId !== currentRunId) break;
-      await new Promise<void>((resolve) => {
+      const chunkOk = await new Promise<boolean>((resolve) => {
         const utter = new SpeechSynthesisUtterance(chunk);
         utter.lang = voice?.lang || lang;
         if (voice) utter.voice = voice;
@@ -238,30 +286,38 @@ export async function speakInstant(
         utter.pitch = options.pitch ?? 1.1;
 
         let done = false;
-        const finish = () => {
+        let started = false;
+        const finish = (ok: boolean) => {
           if (done) return;
           done = true;
           clearTimeout(watchdog);
-          resolve();
+          resolve(ok);
         };
 
-        utter.onend = finish;
-        utter.onerror = finish;
+        utter.onstart = () => {
+          started = true;
+        };
+        utter.onend = () => finish(true);
+        utter.onerror = () => finish(started);
 
         // Страховка: если браузер проглотил фразу, не держим микрофон вечно
         const maxWait = Math.min(Math.max(chunk.length * 140, 2500), 15000);
-        const watchdog = setTimeout(finish, maxWait);
+        const watchdog = setTimeout(() => finish(started), maxWait);
 
         try {
           window.speechSynthesis.speak(utter);
         } catch {
-          finish();
+          finish(false);
         }
       });
+      if (chunkOk) {
+        anyChunkSpoken = true;
+      }
     }
 
     if (runId === currentRunId) {
-      options.onEnd?.("local");
+      const endSource: "local" | "text" = anyChunkSpoken ? "local" : "text";
+      options.onEnd?.(endSource);
       options.onMicResume?.();
     }
   } catch {

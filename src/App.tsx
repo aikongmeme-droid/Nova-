@@ -55,9 +55,9 @@ import {
   getSharedFallbackAudioElement,
   isSpeechRecognitionSupported,
   queryMicPermissionState,
-  resolveStrictTtsLanguageFromText,
 } from './utils/speechSync';
 import {
+  detectLanguage,
   stopAllVoice,
   warmupVoice,
 } from './utils/novaFastVoice';
@@ -1710,7 +1710,7 @@ export default function App() {
         }
       };
 
-      const replyLang = resolveStrictTtsLanguageFromText(data.reply || '');
+      const replyLang = detectLanguage(data.reply || '');
       const providerUsed =
         data.diagnostics?.providerUsed || data.diagnostics?.provider || data.provider || 'gemini';
       const modelUsed = data.diagnostics?.modelUsed || 'gemini-3.1-flash-lite';
@@ -2404,7 +2404,7 @@ export default function App() {
     const replyText = lastAiReplyRef.current?.text || subtitleText.trim();
     if (!replyText) return;
 
-    const replayLang = resolveStrictTtsLanguageFromText(replyText);
+    const replayLang = detectLanguage(replyText);
     const replayEmotionId =
       lastAiReplyRef.current?.emotionId || currentEmotionRef.current;
 
@@ -2515,7 +2515,7 @@ export default function App() {
       setChatSending(true);
       setChatError(null);
       const turnTs = Date.now();
-      const userMsgLang = resolveStrictTtsLanguageFromText(clean);
+      const userMsgLang = detectLanguage(clean);
       const userEntry: HistoryMessage = {
         id: turnTs,
         role: 'user',
@@ -2587,7 +2587,7 @@ export default function App() {
         hydrateServerBilling(data as Record<string, unknown>);
 
         const assistantTs = Math.max(turnTs + 1, Date.now());
-        const replyLang = resolveStrictTtsLanguageFromText(data.reply);
+        const replyLang = detectLanguage(data.reply);
         const assistantEntry: HistoryMessage = {
           id: assistantTs,
           role: 'assistant',
@@ -2854,7 +2854,7 @@ export default function App() {
         onServerTtsFallback={async (text, lang, signal) => {
           await tryPlayServerTtsFallback(
             text,
-            resolveStrictTtsLanguageFromText(text) || lang,
+            detectLanguage(text) || lang,
             null,
             () => !signal.aborted,
             undefined,

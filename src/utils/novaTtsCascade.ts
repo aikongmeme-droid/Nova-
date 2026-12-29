@@ -289,7 +289,12 @@ export async function fetchWorkerTtsAudio(params: {
     const isAudio = contentType === '' || contentType.startsWith('audio/');
 
     if (res.status !== 200 || isJson || !isAudio) {
-      let error = res.status === 200 ? 'use_local' : `http_${res.status}`;
+      let error =
+        res.status !== 200
+          ? `http_${res.status}`
+          : isJson
+            ? 'use_local'
+            : 'non_audio_response';
       let details: NovattsDetailEntry[] | undefined;
       if (isJson) {
         try {
@@ -540,7 +545,12 @@ export async function runNovattsDiagnostics(
     }
 
     let details: NovattsDetailEntry[] | undefined;
-    let error = isJson ? 'use_local' : `HTTP ${pRes.status}`;
+    const isPlainText = contentType.includes('text/plain');
+    let error = isJson
+      ? 'use_local'
+      : pRes.status === 200 && isPlainText
+        ? 'worker_returned_text_not_audio'
+        : `HTTP ${pRes.status}`;
     if (isJson) {
       try {
         const errJson = (await pRes.json()) as {
