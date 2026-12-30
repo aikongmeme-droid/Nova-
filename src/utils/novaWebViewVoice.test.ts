@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { NovaWebViewVoice, detectWebViewLang } from './novaWebViewVoice';
+
+test('detectWebViewLang recognizes Uzbek Cyrillic, Russian, CJK, Arabic, English, and fallbackLang', () => {
+  assert.equal(detectWebViewLang('Салом, қандайсиз?'), 'uz-UZ');
+  assert.equal(detectWebViewLang('Привет, как дела?'), 'ru-RU');
+  assert.equal(detectWebViewLang('你好世界'), 'zh-CN');
+  assert.equal(detectWebViewLang('こんにちは'), 'ja-JP');
+  assert.equal(detectWebViewLang('안녕하세요'), 'ko-KR');
+  assert.equal(detectWebViewLang('مرحبا'), 'ar-SA');
+  assert.equal(detectWebViewLang('Hello world'), 'en-US');
+  assert.equal(detectWebViewLang('Hello world', 'fr-FR'), 'fr-FR');
+});
+
+test('NovaWebViewVoice splits text into sentence chunks and selects female voice', () => {
+  const voice = new NovaWebViewVoice();
+  assert.deepEqual(voice.splitText('First sentence. Second!   Third?'), [
+    'First sentence.',
+    'Second!',
+    'Third?',
+  ]);
+  assert.deepEqual(voice.splitText('   '), []);
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    speechSynthesis: {
+      getVoices: () => [
+        { name: 'David', lang: 'en-US', voiceURI: 'david' },
+        { name: 'Aria', lang: 'en-US', voiceURI: 'en-us-aria' },
+      ],
+      onvoiceschanged: null,
+    },
+  };
+  try {
+    const v = new NovaWebViewVoice();
+    assert.equal(v.pickFemaleVoice('en-US')?.name, 'Aria');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('NovaWebViewVoice calls AndroidTTS and iOS webkit native bridges cleanly', () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const androidCalls: Array<[string, string, string?]> = [];
+  const iosCalls: Array<{ text: string; lang: string; gender: string }> = [];
+
+  try {
+    (globalThis as Record<string, unknown>).window = {
+      AndroidTTS: {
+        speak: (text: string, lang: string, gender?: string) => {
+          androidCalls.push([text, lang, gender]);
+        },
+      },
+    };
+    const v1 = new NovaWebViewVoice();
+    assert.equal(v1._nativeSpeak('Привет', 'ru-RU'), true);
+    assert.deepEqual(androidCalls, [['Привет', 'ru-RU', 'female']]);
+
+    (globalThis as Record<string, unknown>).window = {
+      webkit: {
+        messageHandlers: {
+          novaTTS: {
+            postMessage: (payload: { text: string; lang: string; gender: string }) => {
+              iosCalls.push(payload);
+            },
+          },
+        },
+      },
+    };
+    const v2 = new NovaWebViewVoice();
+    assert.equal(v2._nativeSpeak('Hello', 'en-US'), true);
+    assert.deepEqual(iosCalls, [{ text: 'Hello', lang: 'en-US', gender: 'female' }]);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('NovaWebViewVoice pauses/resumes mic and stop() resets state cleanly', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let paused = 0;
+  let resumed = 0;
+  const states: boolean[] = [];
+
+  (globalThis as Record<string, unknown>).window = {
+    stopListening: () => {
+      paused += 1;
+    },
+    startListening: () => {
+      resumed += 1;
+    },
+  };
+
+  try {
+    const v = new NovaWebViewVoice();
+    v.onState = (s) => states.push(s);
+    v._pauseMic();
+    assert.equal(paused, 1);
+
+    v.speaking = true;
+    v.stop();
+    assert.equal(v.speaking, false);
+    assert.deepEqual(states, [false]);
+
+    v._resumeMic();
+    await new Promise((r) => setTimeout(r, 340));
+    assert.equal(resumed, 1);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});

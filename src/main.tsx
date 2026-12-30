@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
+import { initNovaWebViewVoice } from './utils/novaWebViewVoice';
 
 function renderStartupErrorScreen(errorLike: unknown): void {
   const rootEl = document.getElementById('root');
@@ -42,6 +43,7 @@ function renderStartupErrorScreen(errorLike: unknown): void {
 }
 
 if (typeof window !== 'undefined') {
+  initNovaWebViewVoice();
   window.addEventListener('error', (event) => {
     renderStartupErrorScreen(event.error || event.message);
   });

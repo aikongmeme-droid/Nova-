@@ -696,6 +696,7 @@ export function ChatDrawer({
                   return (
                     <div
                       key={msgKey}
+                      data-message-id={msgKey}
                       className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       <div
@@ -727,6 +728,7 @@ export function ChatDrawer({
                               handleToggleListen(msgKey, msg.content);
                             }}
                             data-testid="chat-listen-button"
+                            data-nova-listen="true"
                             aria-label={isPlayingThis ? 'Stop listening' : 'Listen'}
                             className={`relative z-20 pointer-events-auto min-h-[36px] min-w-[36px] px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 transition-all cursor-pointer active:scale-95 ${
                               isPlayingThis

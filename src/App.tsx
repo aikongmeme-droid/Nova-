@@ -597,8 +597,32 @@ export default function App() {
       activeTtsAbortRef.current = null;
     }
     stopAllVoice();
+    window.novaVoice?.stop();
     stopFallbackAudioElement();
   }, [stopFallbackAudioElement]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    window.stopListening = () => {
+      speechSyncRef.current.setExternalSpeaking(true);
+      speechSyncRef.current.pauseRecognition();
+    };
+    window.startListening = () => {
+      speechSyncRef.current.setExternalSpeaking(false);
+      if (
+        isActiveRef.current &&
+        statusRef.current !== 'muted' &&
+        statusRef.current !== 'paused' &&
+        statusRef.current !== 'microphone_busy'
+      ) {
+        speechSyncRef.current.resumeRecognition();
+      }
+    };
+    return () => {
+      delete window.stopListening;
+      delete window.startListening;
+    };
+  }, []);
 
   const releaseActiveMicStream = useCallback(() => {
     releaseMicStreamSingleton();
