@@ -139,3 +139,84 @@ test('installLocalOnlyNovattsGuard intercepts novatts/workers.dev fetches and pa
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('NovaWebViewVoice penalizes robotic/male voices and speak() tracks progress and sources', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const origUtterance = (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
+
+  const spoken: Array<{ text: string; lang: string; voiceName?: string }> = [];
+  class FakeUtterance {
+    public text: string;
+    public lang = '';
+    public voice: { name: string } | null = null;
+    public rate = 1;
+    public pitch = 1;
+    public volume = 1;
+    public onstart: (() => void) | null = null;
+    public onend: (() => void) | null = null;
+    public onerror: (() => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = FakeUtterance;
+  (globalThis as Record<string, unknown>).window = {
+    speechSynthesis: {
+      paused: false,
+      speaking: false,
+      pending: false,
+      getVoices: () => [
+        { name: 'eSpeak Russian', lang: 'ru-RU', voiceURI: 'espeak-ru', localService: true },
+        { name: 'Dmitry', lang: 'ru-RU', voiceURI: 'dmitry', localService: true },
+        { name: 'Svetlana', lang: 'ru-RU', voiceURI: 'ru-ru-svetlana', localService: true },
+      ],
+      resume: () => {},
+      cancel: () => {},
+      speak: (u: FakeUtterance) => {
+        if (u.volume > 0) {
+          spoken.push({ text: u.text, lang: u.lang, voiceName: u.voice?.name });
+        }
+        u.onstart?.();
+        setTimeout(() => u.onend?.(), 5);
+      },
+      onvoiceschanged: null,
+    },
+  };
+
+  try {
+    const v = new NovaWebViewVoice();
+    assert.equal(v.pickFemaleVoice('ru-RU')?.name, 'Svetlana');
+
+    const progress: number[] = [];
+    const res = await v.speak('Привет. Как дела?', undefined, {
+      onProgress: (p) => progress.push(p),
+    });
+    assert.equal(res.played, true);
+    assert.equal(res.aborted, false);
+    assert.equal(res.source, 'local');
+    assert.equal(res.lang, 'ru-RU');
+    assert.deepEqual(
+      spoken.map((s) => ({ text: s.text, voiceName: s.voiceName })),
+      [
+        { text: 'Привет.', voiceName: 'Svetlana' },
+        { text: 'Как дела?', voiceName: 'Svetlana' },
+      ]
+    );
+    assert.deepEqual(progress, [0.5, 1]);
+
+    // When speechSynthesis is unavailable, returns honest source: 'text'
+    delete (globalThis as Record<string, unknown>).window;
+    const silent = new NovaWebViewVoice();
+    const resText = await silent.speak('Hello there', 'en-US');
+    assert.equal(resText.played, false);
+    assert.equal(resText.source, 'text');
+    assert.equal(resText.lang, 'en-US');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+    if (origUtterance === undefined) delete (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
+    else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
+  }
+});
+

@@ -35,18 +35,10 @@ export function TopTimerBar({
   return (
     <div
       data-testid="top-timer-bar"
-      className="pointer-events-auto flex flex-wrap items-center gap-1.5 sm:gap-2"
+      className="nova-timer-wrap pointer-events-auto"
     >
-      {/* Server-backed countdown timer & Free / Paid balance */}
-      <div
-        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-xl border shadow-[0_8px_24px_rgba(0,0,0,0.48)] ${
-          isExhausted
-            ? 'bg-rose-950/75 border-rose-400/45 text-rose-100'
-            : isLow
-              ? 'bg-amber-950/70 border-amber-400/45 text-amber-100'
-              : 'bg-black/62 border-white/15 text-white'
-        }`}
-      >
+      {/* Clean transparent countdown timer (no square/pill background) */}
+      <div className="inline-flex items-center gap-2 min-w-0">
         <span
           aria-hidden="true"
           className={`w-2 h-2 rounded-full shrink-0 ${
@@ -54,19 +46,21 @@ export function TopTimerBar({
               ? 'bg-rose-400'
               : isCallActive
                 ? 'bg-[#00FF66] animate-pulse'
-                : 'bg-emerald-300'
+                : 'bg-[#00FF66]'
           }`}
         />
         <span
           data-testid="timer-countdown"
-          className="text-xs sm:text-[13px] font-bold tabular-nums tracking-wide"
+          className={`nova-countdown text-sm sm:text-base ${
+            isExhausted ? '!text-rose-400' : isLow ? '!text-amber-300' : ''
+          }`}
         >
           {formatCountdownSeconds(totalSafe)}
         </span>
-        <span className="hidden sm:inline text-white/25">|</span>
+        <span className="hidden sm:inline text-white/30">|</span>
         <span
           data-testid="timer-free-paid"
-          className="hidden sm:inline text-[11px] font-medium text-white/75 tabular-nums whitespace-nowrap"
+          className="hidden sm:inline text-[11px] font-medium text-white/80 tabular-nums whitespace-nowrap drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]"
           title={
             typeof secondsUntilDailyReset === 'number'
               ? `Daily free limit resets in ${format24hCountdown(secondsUntilDailyReset)}`
@@ -77,29 +71,30 @@ export function TopTimerBar({
         </span>
       </div>
 
-      {/* Buy Minutes (Telegram Stars / XTR) */}
-      <button
-        type="button"
-        onClick={onBuyMinutes}
-        data-testid="buy-minutes-button"
-        aria-label="Buy Minutes"
-        className="min-h-[34px] px-3 py-1 rounded-full bg-black/68 hover:bg-amber-400/20 active:scale-[0.96] backdrop-blur-xl border border-amber-300/45 text-amber-200 hover:text-amber-100 text-[11px] font-semibold tracking-wide inline-flex items-center gap-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.45)] transition-all cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-      >
-        <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" aria-hidden="true" />
-        <span>Buy Minutes</span>
-      </button>
+      {/* Right-aligned Buy Minutes & History actions */}
+      <div className="ml-auto flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={onBuyMinutes}
+          data-testid="buy-minutes-button"
+          aria-label="Buy Minutes"
+          className="nova-buy-minutes-btn min-h-[34px] bg-black/68 hover:bg-amber-400/20 active:scale-[0.96] backdrop-blur-xl border border-amber-300/45 text-amber-200 hover:text-amber-100 inline-flex items-center gap-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.45)] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+        >
+          <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" aria-hidden="true" />
+          <span>Buy Minutes</span>
+        </button>
 
-      {/* Server-backed Billing & Usage History button */}
-      <button
-        type="button"
-        onClick={onOpenHistory}
-        data-testid="billing-history-button"
-        aria-label="History & Payments"
-        title="History & Payments"
-        className="min-h-[34px] min-w-[34px] px-2 rounded-full bg-black/62 hover:bg-white/14 active:scale-[0.96] backdrop-blur-xl border border-white/18 text-white/85 hover:text-white inline-flex items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.45)] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66]"
-      >
-        <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-      </button>
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          data-testid="billing-history-button"
+          aria-label="History & Payments"
+          title="History & Payments"
+          className="min-h-[34px] min-w-[34px] px-2 rounded-full bg-black/62 hover:bg-white/14 active:scale-[0.96] backdrop-blur-xl border border-white/18 text-white/85 hover:text-white inline-flex items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.45)] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66]"
+        >
+          <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 }

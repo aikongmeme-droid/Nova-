@@ -1,17 +1,52 @@
-// NovaWebViewVoice — WebView-safe voice module with female voice selection,
-// sentence chunking, Android/iOS native TTS bridges, mic pause/resume hooks,
-// and capture-phase Listen button interception.
+// NovaWebViewVoice — 100% WebView-ready multilingual female-only voice engine.
+// Supports any world language (via detectLanguage), Android/iOS native TTS bridges,
+// continuous phone-like mic pause/resume (300ms), and zero external worker/CORS dependencies.
+
+import { detectLanguage } from './novaFastVoice';
 
 export const FEMALE_PATTERNS: readonly string[] = [
-  'female', 'woman', 'girl', 'zira', 'aria', 'jenny', 'ava', 'sonia',
-  'svetlana', 'dariya', 'milena', 'elena', 'irina', 'katya', 'madina',
-  'samantha', 'victoria', 'karen', 'moira', 'tessa', 'fiona', 'veena',
-  'elvira', 'denise', 'elsa', 'emel', 'xiaoxiao', 'nanami', 'yuna', 'sunhi',
+  'female', 'woman', 'girl', 'zira', 'aria', 'jenny', 'ava', 'sonia', 'libby',
+  'svetlana', 'dariya', 'elena', 'irina', 'katya', 'milena', 'anna', 'maria',
+  'sofia', 'yulia', 'olga', 'alena', 'tatiana', 'madina', 'natasha', 'clara',
+  'samantha', 'victoria', 'karen', 'moira', 'tessa', 'fiona', 'veena', 'olivia',
+  'elvira', 'denise', 'elsa', 'emel', 'filiz', 'yelda', 'helena', 'sabina',
+  'hortense', 'amelie', 'amélie', 'pauline', 'alice', 'federica', 'lucia',
+  'monica', 'paulina', 'camila', 'vitoria', 'fernanda', 'zofia', 'laila', 'salma',
+  'xiaoxiao', 'mei-jia', 'tingting', 'nanami', 'kyoko', 'haruka', 'ayumi',
+  'yuna', 'sunhi', 'ji-min', 'lekha', 'neerja', 'heera', 'kanya', 'swara',
+  'google русский', 'google uk english female', 'google us english',
 ];
+
+const MALE_PATTERNS: readonly string[] = [
+  'male', 'man', 'guy', 'david', 'mark', 'ryan', 'george', 'daniel', 'arthur',
+  'thomas', 'james', 'john', 'alex', 'dmitry', 'pavel', 'yuri', 'maxim', 'ivan',
+  'jorge', 'diego', 'carlos', 'antoine', 'henri', 'luca', 'matteo', 'stefan',
+  'takeshi', 'ichiro', 'yunxi', 'yunjian', 'kangkang', 'maged', 'tarik',
+];
+
+const ROBOTIC_PATTERNS: readonly string[] = ['espeak', 'festival', 'mbrola', 'flite'];
 
 export interface NovaWebViewVoiceQueueItem {
   text: string;
   lang: string;
+  groupId: number;
+}
+
+export interface NovaWebViewSpeakResult {
+  played: boolean;
+  aborted: boolean;
+  source: 'local' | 'native' | 'text';
+  lang: string;
+}
+
+interface SpeakGroupTracker {
+  total: number;
+  done: number;
+  playedAny: boolean;
+  source: 'local' | 'native' | 'text';
+  lang: string;
+  onProgress?: (progress: number) => void;
+  onDone?: (result: NovaWebViewSpeakResult) => void;
 }
 
 declare global {
@@ -36,16 +71,15 @@ declare global {
 }
 
 export function detectWebViewLang(text: string, fallbackLang?: string): string {
-  if (fallbackLang && typeof fallbackLang === 'string') return fallbackLang;
-  const t = String(text || '');
-  // Check Uzbek Cyrillic before generic Cyrillic so mixed letters aren't misdetected as Russian.
-  if (/[ўқғҳ]/i.test(t)) return 'uz-UZ';
-  if (/[а-яё]/i.test(t)) return 'ru-RU';
-  if (/[\u4e00-\u9fff]/.test(t)) return 'zh-CN';
-  if (/[\u3040-\u30ff]/.test(t)) return 'ja-JP';
-  if (/[\uac00-\ud7af]/.test(t)) return 'ko-KR';
-  if (/[\u0600-\u06ff]/.test(t)) return 'ar-SA';
-  return 'en-US';
+  if (
+    fallbackLang &&
+    typeof fallbackLang === 'string' &&
+    fallbackLang.trim() &&
+    fallbackLang.trim().toLowerCase() !== 'auto'
+  ) {
+    return fallbackLang.trim();
+  }
+  return detectLanguage(text);
 }
 
 export class NovaWebViewVoice {
@@ -57,6 +91,10 @@ export class NovaWebViewVoice {
   public unlocked = false;
   public currentTimer: ReturnType<typeof setTimeout> | null = null;
   public onState: (isPlaying: boolean) => void = () => {};
+  private runId = 0;
+  private nextGroupId = 1;
+  private groups = new Map<number, SpeakGroupTracker>();
+  private micResumeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     this.synth =
@@ -84,11 +122,43 @@ export class NovaWebViewVoice {
     }
   }
 
+  private _waitForVoices(timeoutMs = 250): Promise<SpeechSynthesisVoice[]> {
+    this._refreshVoices();
+    if (!this.synth || this.voices.length > 0) {
+      return Promise.resolve(this.voices);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._refreshVoices();
+        try {
+          this.synth?.removeEventListener?.('voiceschanged', finish);
+        } catch {
+          // ignore
+        }
+        resolve(this.voices);
+      };
+      try {
+        this.synth?.addEventListener?.('voiceschanged', finish);
+      } catch {
+        finish();
+        return;
+      }
+      const timer = setTimeout(finish, timeoutMs);
+    });
+  }
+
   public unlock(): void {
     if (this.unlocked) return;
     this.unlocked = true;
     if (!this.synth || typeof SpeechSynthesisUtterance === 'undefined') return;
     try {
+      if (this.synth.paused) {
+        this.synth.resume();
+      }
       const u = new SpeechSynthesisUtterance(' ');
       u.volume = 0;
       this.synth.speak(u);
@@ -100,20 +170,27 @@ export class NovaWebViewVoice {
 
   public pickFemaleVoice(lang: string): SpeechSynthesisVoice | null {
     this._refreshVoices();
-    const target = String(lang || 'en').toLowerCase();
+    if (!this.voices.length) return null;
+    const target = String(lang || 'en-US').toLowerCase();
     const prefix = target.split('-')[0];
-    const byLang = this.voices.filter(
-      (v) =>
-        Boolean(v.lang) &&
-        (v.lang.toLowerCase() === target || v.lang.toLowerCase().startsWith(prefix))
-    );
-    const pool = byLang.length ? byLang : this.voices;
-    if (!pool.length) return null;
-    const female = pool.find((v) => {
+    const exact = this.voices.filter((v) => (v.lang || '').toLowerCase() === target);
+    const byPrefix = this.voices.filter((v) => (v.lang || '').toLowerCase().startsWith(prefix));
+    const pool = exact.length ? exact : byPrefix.length ? byPrefix : this.voices;
+
+    const score = (v: SpeechSynthesisVoice): number => {
       const n = `${v.name || ''} ${v.voiceURI || ''}`.toLowerCase();
-      return FEMALE_PATTERNS.some((p) => n.includes(p));
-    });
-    return female || pool[0];
+      const vl = (v.lang || '').toLowerCase();
+      let s = 0;
+      if (vl === target) s += 30;
+      else if (vl.startsWith(prefix)) s += 15;
+      if (FEMALE_PATTERNS.some((p) => n.includes(p))) s += 70;
+      if (MALE_PATTERNS.some((p) => n.includes(p))) s -= 70;
+      if (ROBOTIC_PATTERNS.some((p) => n.includes(p))) s -= 50;
+      if (v.localService) s += 10;
+      return s;
+    };
+
+    return [...pool].sort((a, b) => score(b) - score(a))[0] || null;
   }
 
   public splitText(text: string): string[] {
@@ -127,14 +204,33 @@ export class NovaWebViewVoice {
   }
 
   public stop(): void {
+    this.runId += 1;
     this.queue = [];
     this.speaking = false;
     if (this.currentTimer !== null) {
       clearTimeout(this.currentTimer);
       this.currentTimer = null;
     }
+    if (this.micResumeTimer !== null) {
+      clearTimeout(this.micResumeTimer);
+      this.micResumeTimer = null;
+    }
+
+    const pending = Array.from(this.groups.values());
+    this.groups.clear();
+    for (const grp of pending) {
+      grp.onDone?.({
+        played: grp.playedAny,
+        aborted: true,
+        source: grp.source,
+        lang: grp.lang,
+      });
+    }
+
     try {
-      if (this.synth) this.synth.cancel();
+      if (this.synth && (this.synth.speaking || this.synth.pending)) {
+        this.synth.cancel();
+      }
     } catch {
       // ignore cancel errors
     }
@@ -142,16 +238,61 @@ export class NovaWebViewVoice {
   }
 
   public say(text: string, lang?: string): void {
+    void this.speak(text, lang);
+  }
+
+  public async speak(
+    text: string,
+    lang?: string,
+    options?: {
+      shouldContinue?: () => boolean;
+      onProgress?: (progress: number) => void;
+    }
+  ): Promise<NovaWebViewSpeakResult> {
     this.unlock();
     const finalLang = detectWebViewLang(text, lang);
     const chunks = this.splitText(text);
-    if (!chunks.length) return;
+    if (!chunks.length) {
+      this._resumeMic();
+      return { played: false, aborted: false, source: 'text', lang: finalLang };
+    }
+
     this.stop();
-    this.queue = chunks.map((t) => ({ text: t, lang: finalLang }));
-    this._next();
+    const myRunId = this.runId;
+
+    if (options?.shouldContinue && !options.shouldContinue()) {
+      return { played: false, aborted: true, source: 'text', lang: finalLang };
+    }
+
+    // Brief async voice discovery so female voices load on first WebView speak
+    if (this.synth && this.voices.length === 0) {
+      await this._waitForVoices(250);
+    }
+    if (myRunId !== this.runId || (options?.shouldContinue && !options.shouldContinue())) {
+      return { played: false, aborted: true, source: 'text', lang: finalLang };
+    }
+
+    return new Promise<NovaWebViewSpeakResult>((resolve) => {
+      const groupId = this.nextGroupId++;
+      this.groups.set(groupId, {
+        total: chunks.length,
+        done: 0,
+        playedAny: false,
+        source: 'text',
+        lang: finalLang,
+        onProgress: options?.onProgress,
+        onDone: resolve,
+      });
+      this.queue = chunks.map((t) => ({ text: t, lang: finalLang, groupId }));
+      this._next(myRunId);
+    });
   }
 
   public _pauseMic(): void {
+    if (this.micResumeTimer !== null) {
+      clearTimeout(this.micResumeTimer);
+      this.micResumeTimer = null;
+    }
     if (typeof window === 'undefined') return;
     try {
       if (typeof window.stopListening === 'function') window.stopListening();
@@ -165,7 +306,11 @@ export class NovaWebViewVoice {
 
   public _resumeMic(): void {
     if (!this.continuous || typeof window === 'undefined') return;
-    setTimeout(() => {
+    if (this.micResumeTimer !== null) {
+      clearTimeout(this.micResumeTimer);
+    }
+    this.micResumeTimer = setTimeout(() => {
+      this.micResumeTimer = null;
       if (this.speaking) return;
       try {
         if (typeof window.startListening === 'function') window.startListening();
@@ -202,32 +347,84 @@ export class NovaWebViewVoice {
     return false;
   }
 
-  public _next(): void {
+  private _finishChunk(
+    groupId: number,
+    played: boolean,
+    source: 'local' | 'native' | 'text',
+    myRunId: number
+  ): void {
+    if (myRunId !== this.runId) return;
+    const grp = this.groups.get(groupId);
+    if (grp) {
+      grp.done += 1;
+      if (played) {
+        grp.playedAny = true;
+        grp.source = source;
+      }
+      grp.onProgress?.(Math.min(1, grp.done / grp.total));
+      if (grp.done >= grp.total) {
+        this.groups.delete(groupId);
+        grp.onDone?.({
+          played: grp.playedAny,
+          aborted: false,
+          source: grp.playedAny ? grp.source : 'text',
+          lang: grp.lang,
+        });
+      }
+    }
+    this._next(myRunId);
+  }
+
+  public _next(expectedRunId?: number): void {
+    const myRunId = expectedRunId ?? this.runId;
+    if (myRunId !== this.runId) return;
+
     const item = this.queue.shift();
     if (!item) {
       this.speaking = false;
+      if (this.currentTimer !== null) {
+        clearTimeout(this.currentTimer);
+        this.currentTimer = null;
+      }
       this.onState(false);
       this._resumeMic();
       return;
     }
+
     this.speaking = true;
     this.onState(true);
     this._pauseMic();
 
-    const fallbackMs = Math.max(2500, item.text.length * 110);
+    const fallbackMs = Math.min(Math.max(2500, item.text.length * 110), 15000);
     if (this.currentTimer !== null) {
       clearTimeout(this.currentTimer);
     }
-    this.currentTimer = setTimeout(() => this._next(), fallbackMs);
+
+    let chunkSettled = false;
+    let chunkStarted = false;
+    const settle = (played: boolean, source: 'local' | 'native' | 'text') => {
+      if (chunkSettled || myRunId !== this.runId) return;
+      chunkSettled = true;
+      if (this.currentTimer !== null) {
+        clearTimeout(this.currentTimer);
+        this.currentTimer = null;
+      }
+      this._finishChunk(item.groupId, played, source, myRunId);
+    };
 
     if (!this.synth || this.voices.length === 0) {
-      if (this._nativeSpeak(item.text, item.lang)) return;
+      if (this._nativeSpeak(item.text, item.lang)) {
+        this.currentTimer = setTimeout(() => settle(true, 'native'), fallbackMs);
+        return;
+      }
     }
 
     if (!this.synth || typeof SpeechSynthesisUtterance === 'undefined') {
-      this._next();
+      settle(false, 'text');
       return;
     }
+
+    this.currentTimer = setTimeout(() => settle(chunkStarted, chunkStarted ? 'local' : 'text'), fallbackMs);
 
     try {
       if (this.synth.paused) {
@@ -237,38 +434,40 @@ export class NovaWebViewVoice {
         this.synth.cancel();
       }
       const u = new SpeechSynthesisUtterance(item.text);
-      u.lang = item.lang;
+      const voice = this.pickFemaleVoice(item.lang);
+      u.lang = voice?.lang || item.lang;
+      if (voice) u.voice = voice;
       u.rate = 1.0;
       u.pitch = 1.08;
-      const voice = this.pickFemaleVoice(item.lang);
-      if (voice) u.voice = voice;
-      u.onend = () => {
-        if (this.currentTimer !== null) {
-          clearTimeout(this.currentTimer);
-          this.currentTimer = null;
-        }
-        this._next();
+      u.onstart = () => {
+        chunkStarted = true;
       };
+      u.onend = () => settle(true, 'local');
       u.onerror = () => {
-        if (this.currentTimer !== null) {
-          clearTimeout(this.currentTimer);
-          this.currentTimer = null;
+        if (this._nativeSpeak(item.text, item.lang)) {
+          settle(true, 'native');
+        } else {
+          settle(chunkStarted, chunkStarted ? 'local' : 'text');
         }
-        this._nativeSpeak(item.text, item.lang);
-        this._next();
       };
       setTimeout(() => {
-        if (!this.speaking) return;
+        if (chunkSettled || myRunId !== this.runId || !this.speaking) return;
         try {
           this.synth?.speak(u);
         } catch {
-          this._nativeSpeak(item.text, item.lang);
-          this._next();
+          if (this._nativeSpeak(item.text, item.lang)) {
+            settle(true, 'native');
+          } else {
+            settle(false, 'text');
+          }
         }
       }, 30);
     } catch {
-      this._nativeSpeak(item.text, item.lang);
-      this._next();
+      if (this._nativeSpeak(item.text, item.lang)) {
+        settle(true, 'native');
+      } else {
+        settle(false, 'text');
+      }
     }
   }
 }
@@ -326,17 +525,23 @@ export function initNovaWebViewVoice(): NovaWebViewVoice | null {
   const novaVoice = new NovaWebViewVoice();
   window.novaVoice = novaVoice;
 
-  // Capture-phase interceptor for standalone "Check TTS" and Chat "Listen" / "Слушать" buttons
+  // Capture-phase interceptor ONLY for non-React / external Listen or Check TTS buttons.
+  // React ChatDrawer buttons handle speaking/Stop state directly via window.novaVoice.
   document.addEventListener(
     'click',
     (e) => {
       const target = e.target as Element | null;
       const btn = target?.closest?.('button, [role="button"]') as HTMLElement | null;
       if (!btn) return;
+      if (
+        btn.dataset.testid === 'chat-listen-button' ||
+        btn.dataset.testid === 'chat-tts-worker-check-button'
+      ) {
+        return;
+      }
       const label = (btn.textContent || '').trim().toLowerCase();
 
-      // React-managed Check TTS button handles its own state cleanly without DOM clobbering.
-      if (label.includes('check tts') && btn.dataset.testid !== 'chat-tts-worker-check-button') {
+      if (label.includes('check tts')) {
         e.preventDefault();
         e.stopPropagation();
         const box = btn.parentElement?.parentElement?.querySelector(
