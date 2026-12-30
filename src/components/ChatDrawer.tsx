@@ -25,6 +25,7 @@ import {
   type TtsSourceUsed,
 } from '../utils/novaTtsCascade';
 import { detectLanguage } from '../utils/novaFastVoice';
+import { isLocalWebViewOnlyMode } from '../utils/novaWebViewVoice';
 
 interface ChatDrawerProps {
   open: boolean;
@@ -541,9 +542,11 @@ export function ChatDrawer({
                 {' · '}
                 TTS:{' '}
                 <strong className="text-emerald-300">
-                  {lastTtsProvider && lastTtsProvider !== 'none'
-                    ? lastTtsProvider
-                    : 'nova-tts-cascade'}
+                  {isLocalWebViewOnlyMode()
+                    ? 'local_webview_only'
+                    : lastTtsProvider && lastTtsProvider !== 'none'
+                      ? lastTtsProvider
+                      : 'nova-tts-cascade'}
                 </strong>
                 {preferredLang ? (
                   <>
@@ -553,7 +556,7 @@ export function ChatDrawer({
                 ) : null}
               </span>
               <span className="text-[10px] text-white/45">
-                novatts → local → text
+                {isLocalWebViewOnlyMode() ? 'novatts disabled' : 'novatts → local → text'}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -572,6 +575,19 @@ export function ChatDrawer({
                 data-testid="chat-tts-worker-check-button"
                 onClick={async (e) => {
                   e.stopPropagation();
+                  if (isLocalWebViewOnlyMode()) {
+                    setDiagResult({
+                      ok: true,
+                      workerUrl: resolveNovattsWorkerUrl(workerUrlDraft),
+                      healthOk: false,
+                      workerName: 'novatts disabled',
+                      postStatus: 200,
+                      provider: 'local_webview_only',
+                      activeLang: preferredLang || 'auto',
+                      latencyMs: 0,
+                    });
+                    return;
+                  }
                   const clean = resolveNovattsWorkerUrl(workerUrlDraft);
                   setWorkerUrlDraft(clean);
                   try {

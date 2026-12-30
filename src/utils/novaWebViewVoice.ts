@@ -17,6 +17,7 @@ export interface NovaWebViewVoiceQueueItem {
 declare global {
   interface Window {
     __novaWebViewVoiceInit?: boolean;
+    __novaLocalOnlyInit?: boolean;
     __novaRecognition?: { start?: () => void; stop?: () => void };
     novaVoice?: NovaWebViewVoice;
     stopListening?: () => void;
@@ -272,10 +273,51 @@ export class NovaWebViewVoice {
   }
 }
 
+export function isLocalWebViewOnlyMode(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__novaLocalOnlyInit);
+}
+
+/**
+ * Intercepts browser fetch() requests targeting novatts or workers.dev so the app
+ * runs strictly in local_webview_only mode with zero CORS or network_error noise.
+ */
+export function installLocalOnlyNovattsGuard(): void {
+  if (typeof window === 'undefined' || window.__novaLocalOnlyInit) {
+    return;
+  }
+  const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  if (!origFetch) return;
+  window.__novaLocalOnlyInit = true;
+
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : typeof input?.url === 'string'
+            ? input.url
+            : '';
+    if (url.includes('novatts') || url.includes('workers.dev')) {
+      return new Response(
+        JSON.stringify({ ok: false, disabled: true, mode: 'local_webview_only' }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }
+    return origFetch(input, init);
+  };
+}
+
 export function initNovaWebViewVoice(): NovaWebViewVoice | null {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return null;
   }
+
+  installLocalOnlyNovattsGuard();
+
   if (window.__novaWebViewVoiceInit && window.novaVoice) {
     return window.novaVoice;
   }
@@ -284,7 +326,7 @@ export function initNovaWebViewVoice(): NovaWebViewVoice | null {
   const novaVoice = new NovaWebViewVoice();
   window.novaVoice = novaVoice;
 
-  // Capture-phase interceptor for Chat "Listen" / "Слушать" buttons
+  // Capture-phase interceptor for standalone "Check TTS" and Chat "Listen" / "Слушать" buttons
   document.addEventListener(
     'click',
     (e) => {
@@ -292,6 +334,20 @@ export function initNovaWebViewVoice(): NovaWebViewVoice | null {
       const btn = target?.closest?.('button, [role="button"]') as HTMLElement | null;
       if (!btn) return;
       const label = (btn.textContent || '').trim().toLowerCase();
+
+      // React-managed Check TTS button handles its own state cleanly without DOM clobbering.
+      if (label.includes('check tts') && btn.dataset.testid !== 'chat-tts-worker-check-button') {
+        e.preventDefault();
+        e.stopPropagation();
+        const box = btn.parentElement?.parentElement?.querySelector(
+          'pre, code, div[class*="status"], div[class*="info"], div:last-child'
+        );
+        if (box && box !== btn.parentElement) {
+          box.textContent = 'active: local_webview_only · novatts disabled';
+        }
+        return;
+      }
+
       const isListen =
         btn.dataset.novaListen === 'true' ||
         label === 'listen' ||

@@ -112,3 +112,30 @@ test('NovaWebViewVoice pauses/resumes mic and stop() resets state cleanly', asyn
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('installLocalOnlyNovattsGuard intercepts novatts/workers.dev fetches and passes others through', async () => {
+  const { installLocalOnlyNovattsGuard } = await import('./novaWebViewVoice');
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let passthroughUrl = '';
+  const fakeWin: { fetch: typeof fetch; __novaLocalOnlyInit?: boolean } = {
+    fetch: async (input) => {
+      passthroughUrl = String(input);
+      return new Response('ok', { status: 200 });
+    },
+  };
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    installLocalOnlyNovattsGuard();
+    const r1 = await fakeWin.fetch('https://novatts.aikongmeme.workers.dev/tts', { method: 'POST' });
+    const j1 = (await r1.json()) as { ok: boolean; disabled: boolean; mode: string };
+    assert.equal(r1.status, 200);
+    assert.deepEqual(j1, { ok: false, disabled: true, mode: 'local_webview_only' });
+
+    const r2 = await fakeWin.fetch('/api/chat', { method: 'POST' });
+    assert.equal(r2.status, 200);
+    assert.equal(passthroughUrl, '/api/chat');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
