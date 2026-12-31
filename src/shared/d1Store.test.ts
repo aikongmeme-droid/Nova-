@@ -767,7 +767,7 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
     };
     assert.equal(chatJson.ok, true);
     assert.equal(chatJson.lockedLanguage, 'en-US');
-    assert.ok(capturedSysPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: Russian (ru-RU))'));
+    assert.ok(capturedSysPrompt.includes('AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: Russian (ru-RU))'));
     assert.ok(capturedSysPrompt.includes('HARD TURN LOCK (lang="ru")'));
 
     // Latin turn explicitly sends detectedLang='en' -> prompt locks strictly to English (en-US)
@@ -785,7 +785,7 @@ test('D1 user with Russian native_language defaults practice_language to en-US a
       }),
       env
     );
-    assert.ok(capturedSysPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
+    assert.ok(capturedSysPrompt.includes('AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: English (en-US))'));
     assert.ok(capturedSysPrompt.includes('HARD TURN LOCK (lang="en")'));
   } finally {
     globalThis.fetch = originalFetch;

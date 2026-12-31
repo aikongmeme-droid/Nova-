@@ -134,6 +134,37 @@ test('installLocalOnlyNovattsGuard intercepts novatts/workers.dev fetches and pa
     const r2 = await fakeWin.fetch('/api/chat', { method: 'POST' });
     assert.equal(r2.status, 200);
     assert.equal(passthroughUrl, '/api/chat');
+
+    // Getter-only configurable window.fetch must not throw and should still intercept
+    const origGetterFetch: typeof fetch = async (input) => {
+      passthroughUrl = `getter:${String(input)}`;
+      return new Response('ok', { status: 200 });
+    };
+    const getterWin: { fetch?: typeof fetch; __novaLocalOnlyInit?: boolean } = {};
+    Object.defineProperty(getterWin, 'fetch', {
+      get: () => origGetterFetch,
+      configurable: true,
+      enumerable: true,
+    });
+    (globalThis as Record<string, unknown>).window = getterWin;
+    installLocalOnlyNovattsGuard();
+    const r3 = await getterWin.fetch!('https://novatts.aikongmeme.workers.dev/tts');
+    const j3 = (await r3.json()) as { ok: boolean; disabled: boolean; mode: string };
+    assert.deepEqual(j3, { ok: false, disabled: true, mode: 'local_webview_only' });
+    const r4 = await getterWin.fetch!('/api/health');
+    assert.equal(r4.status, 200);
+    assert.equal(passthroughUrl, 'getter:/api/health');
+
+    // Non-configurable getter-only window.fetch must never throw on startup
+    const lockedWin: { fetch?: typeof fetch; __novaLocalOnlyInit?: boolean } = {};
+    Object.defineProperty(lockedWin, 'fetch', {
+      get: () => origGetterFetch,
+      configurable: false,
+      enumerable: true,
+    });
+    (globalThis as Record<string, unknown>).window = lockedWin;
+    assert.doesNotThrow(() => installLocalOnlyNovattsGuard());
+    assert.equal(lockedWin.__novaLocalOnlyInit, true);
   } finally {
     if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
     else (globalThis as Record<string, unknown>).window = origWindow;
@@ -219,4 +250,55 @@ test('NovaWebViewVoice penalizes robotic/male voices and speak() tracks progress
     else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
   }
 });
+
+test('NovaWebViewVoice strictly excludes male voices and never misclassifies Samantha or Female labels', async () => {
+  const { isLikelyFemaleVoice, isLikelyMaleVoice } = await import('./novaWebViewVoice');
+  assert.equal(isLikelyMaleVoice({ name: 'Samantha', voiceURI: 'samantha' }), false);
+  assert.equal(isLikelyFemaleVoice({ name: 'Samantha', voiceURI: 'samantha' }), true);
+  assert.equal(
+    isLikelyMaleVoice({ name: 'Google UK English Female', voiceURI: 'google-uk-female' }),
+    false
+  );
+  assert.equal(
+    isLikelyFemaleVoice({ name: 'Google UK English Female', voiceURI: 'google-uk-female' }),
+    true
+  );
+  assert.equal(isLikelyMaleVoice({ name: 'David', voiceURI: 'david' }), true);
+  assert.equal(isLikelyMaleVoice({ name: 'Mark', voiceURI: 'mark' }), true);
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  try {
+    (globalThis as Record<string, unknown>).window = {
+      speechSynthesis: {
+        getVoices: () => [
+          { name: 'David', lang: 'en-US', voiceURI: 'david', localService: true },
+          { name: 'Samantha', lang: 'en-US', voiceURI: 'samantha', localService: false },
+          { name: 'Google UK English Female', lang: 'en-GB', voiceURI: 'uk-female', localService: false },
+        ],
+        onvoiceschanged: null,
+      },
+    };
+    const v = new NovaWebViewVoice();
+    assert.equal(v.pickFemaleVoice('en-US')?.name, 'Samantha');
+    assert.equal(v.pickFemaleVoice('en-GB')?.name, 'Google UK English Female');
+
+    // Male-only list strictly returns null (male voices completely excluded)
+    (globalThis as Record<string, unknown>).window = {
+      speechSynthesis: {
+        getVoices: () => [
+          { name: 'David', lang: 'en-US', voiceURI: 'david', localService: true },
+          { name: 'Mark', lang: 'en-US', voiceURI: 'mark', localService: true },
+          { name: 'Daniel', lang: 'en-GB', voiceURI: 'daniel', localService: true },
+        ],
+        onvoiceschanged: null,
+      },
+    };
+    const maleOnly = new NovaWebViewVoice();
+    assert.equal(maleOnly.pickFemaleVoice('en-US'), null);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 

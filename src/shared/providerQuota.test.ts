@@ -126,3 +126,65 @@ test('routeAttemptsByQuotaAndTask strictly alternates gemini <-> groq when rotat
   assert.deepEqual(order, ['gemini', 'groq', 'gemini', 'groq']);
 });
 
+test('routeAttemptsByQuotaAndTask keeps partner key at index 1 and seamlessly fails over & resumes alternation', () => {
+  const attempts: Array<{ provider: AiProviderId; model: string }> = [
+    { provider: 'gemini', model: 'gemini-2.5-flash-lite' },
+    { provider: 'mistral', model: 'mistral-small-latest' },
+    { provider: 'groq', model: 'llama-3.1-8b-instant' },
+  ];
+  const t0 = 1_700_000_000_000;
+  const r1 = routeAttemptsByQuotaAndTask(attempts, {
+    taskType: 'voice_chat',
+    estimatedTokens: 200,
+    nowMs: t0,
+    rotateVoiceProviders: true,
+  });
+  assert.deepEqual(
+    r1.map((a) => a.provider),
+    ['gemini', 'groq', 'mistral']
+  );
+
+  const r2 = routeAttemptsByQuotaAndTask(attempts, {
+    taskType: 'voice_chat',
+    estimatedTokens: 200,
+    nowMs: t0 + 50,
+    rotateVoiceProviders: true,
+  });
+  assert.deepEqual(
+    r2.map((a) => a.provider),
+    ['groq', 'gemini', 'mistral']
+  );
+
+  // Groq hits 429 -> Gemini immediately takes the lead seamlessly
+  recordProviderFailure({
+    provider: 'groq',
+    model: 'llama-3.1-8b-instant',
+    status: 429,
+    nowMs: t0 + 100,
+  });
+  const duringCooldown = routeAttemptsByQuotaAndTask(attempts, {
+    taskType: 'voice_chat',
+    estimatedTokens: 200,
+    nowMs: t0 + 200,
+    rotateVoiceProviders: true,
+  });
+  assert.equal(duringCooldown[0].provider, 'gemini');
+  assert.equal(duringCooldown[duringCooldown.length - 1].provider, 'groq');
+
+  // After cooldown expires, alternation between Gemini and Groq resumes
+  const afterCooldown1 = routeAttemptsByQuotaAndTask(attempts, {
+    taskType: 'voice_chat',
+    estimatedTokens: 200,
+    nowMs: t0 + 120_000,
+    rotateVoiceProviders: true,
+  });
+  const afterCooldown2 = routeAttemptsByQuotaAndTask(attempts, {
+    taskType: 'voice_chat',
+    estimatedTokens: 200,
+    nowMs: t0 + 120_100,
+    rotateVoiceProviders: true,
+  });
+  assert.notEqual(afterCooldown1[0].provider, afterCooldown2[0].provider);
+});
+
+

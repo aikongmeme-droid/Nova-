@@ -283,11 +283,20 @@ export function routeAttemptsByQuotaAndTask<
       if (availableAlternating.length > 1) {
         const selectedLeadProvider =
           availableAlternating[voiceTurnCursor % availableAlternating.length];
+        const partnerProvider =
+          availableAlternating[(voiceTurnCursor + 1) % availableAlternating.length];
         voiceTurnCursor = (voiceTurnCursor + 1) % 10_000;
         const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
         if (leadIdx > 0) {
           const [chosen] = orderedHealthy.splice(leadIdx, 1);
           orderedHealthy.unshift(chosen);
+        }
+        const partnerIdx = orderedHealthy.findIndex(
+          (a, idx) => idx > 0 && a.provider === partnerProvider
+        );
+        if (partnerIdx > 1) {
+          const [partner] = orderedHealthy.splice(partnerIdx, 1);
+          orderedHealthy.splice(1, 0, partner);
         }
       }
     } else {

@@ -22,9 +22,29 @@ const MALE_PATTERNS: readonly string[] = [
   'thomas', 'james', 'john', 'alex', 'dmitry', 'pavel', 'yuri', 'maxim', 'ivan',
   'jorge', 'diego', 'carlos', 'antoine', 'henri', 'luca', 'matteo', 'stefan',
   'takeshi', 'ichiro', 'yunxi', 'yunjian', 'kangkang', 'maged', 'tarik',
+  'fred', 'juan', 'hans', 'nicolas', 'aaron', 'rishi', 'eddy', 'reed', 'rocko',
+  'sandy', 'oliver',
 ];
 
+const MALE_REGEX = new RegExp(`\\b(${MALE_PATTERNS.join('|')})\\b`, 'i');
+const FEMALE_WORD_REGEX = /\bfemale\b/i;
+
 const ROBOTIC_PATTERNS: readonly string[] = ['espeak', 'festival', 'mbrola', 'flite'];
+
+export function isLikelyMaleVoice(
+  voice: Pick<SpeechSynthesisVoice, 'name' | 'voiceURI'>
+): boolean {
+  const n = `${voice.name || ''} ${voice.voiceURI || ''}`.toLowerCase();
+  return MALE_REGEX.test(n) && !FEMALE_WORD_REGEX.test(n);
+}
+
+export function isLikelyFemaleVoice(
+  voice: Pick<SpeechSynthesisVoice, 'name' | 'voiceURI'>
+): boolean {
+  if (isLikelyMaleVoice(voice)) return false;
+  const n = `${voice.name || ''} ${voice.voiceURI || ''}`.toLowerCase();
+  return FEMALE_PATTERNS.some((p) => n.includes(p));
+}
 
 export interface NovaWebViewVoiceQueueItem {
   text: string;
@@ -171,11 +191,33 @@ export class NovaWebViewVoice {
   public pickFemaleVoice(lang: string): SpeechSynthesisVoice | null {
     this._refreshVoices();
     if (!this.voices.length) return null;
+    // Strictly exclude male-identified voices from ever being selected
+    const nonMaleVoices = this.voices.filter((v) => !isLikelyMaleVoice(v));
+    if (!nonMaleVoices.length) return null;
+
     const target = String(lang || 'en-US').toLowerCase();
     const prefix = target.split('-')[0];
-    const exact = this.voices.filter((v) => (v.lang || '').toLowerCase() === target);
-    const byPrefix = this.voices.filter((v) => (v.lang || '').toLowerCase().startsWith(prefix));
-    const pool = exact.length ? exact : byPrefix.length ? byPrefix : this.voices;
+    const exactFemale = nonMaleVoices.filter(
+      (v) => (v.lang || '').toLowerCase() === target && isLikelyFemaleVoice(v)
+    );
+    const prefixFemale = nonMaleVoices.filter(
+      (v) => (v.lang || '').toLowerCase().startsWith(prefix) && isLikelyFemaleVoice(v)
+    );
+    const exactAny = nonMaleVoices.filter((v) => (v.lang || '').toLowerCase() === target);
+    const prefixAny = nonMaleVoices.filter((v) => (v.lang || '').toLowerCase().startsWith(prefix));
+    const anyFemale = nonMaleVoices.filter((v) => isLikelyFemaleVoice(v));
+
+    const pool = exactFemale.length
+      ? exactFemale
+      : prefixFemale.length
+        ? prefixFemale
+        : exactAny.length
+          ? exactAny
+          : prefixAny.length
+            ? prefixAny
+            : anyFemale.length
+              ? anyFemale
+              : nonMaleVoices;
 
     const score = (v: SpeechSynthesisVoice): number => {
       const n = `${v.name || ''} ${v.voiceURI || ''}`.toLowerCase();
@@ -183,8 +225,7 @@ export class NovaWebViewVoice {
       let s = 0;
       if (vl === target) s += 30;
       else if (vl.startsWith(prefix)) s += 15;
-      if (FEMALE_PATTERNS.some((p) => n.includes(p))) s += 70;
-      if (MALE_PATTERNS.some((p) => n.includes(p))) s -= 70;
+      if (isLikelyFemaleVoice(v)) s += 70;
       if (ROBOTIC_PATTERNS.some((p) => n.includes(p))) s -= 50;
       if (v.localService) s += 10;
       return s;
@@ -412,9 +453,18 @@ export class NovaWebViewVoice {
       this._finishChunk(item.groupId, played, source, myRunId);
     };
 
-    if (!this.synth || this.voices.length === 0) {
+    const selectedVoice = this.synth && this.voices.length > 0
+      ? this.pickFemaleVoice(item.lang)
+      : null;
+
+    if (!this.synth || this.voices.length === 0 || !selectedVoice) {
       if (this._nativeSpeak(item.text, item.lang)) {
         this.currentTimer = setTimeout(() => settle(true, 'native'), fallbackMs);
+        return;
+      }
+      if (this.synth && this.voices.length > 0 && !selectedVoice) {
+        // Only male-identified voices exist on this device — exclude them strictly.
+        settle(false, 'text');
         return;
       }
     }
@@ -434,7 +484,7 @@ export class NovaWebViewVoice {
         this.synth.cancel();
       }
       const u = new SpeechSynthesisUtterance(item.text);
-      const voice = this.pickFemaleVoice(item.lang);
+      const voice = selectedVoice;
       u.lang = voice?.lang || item.lang;
       if (voice) u.voice = voice;
       u.rate = 1.0;
@@ -488,7 +538,10 @@ export function installLocalOnlyNovattsGuard(): void {
   if (!origFetch) return;
   window.__novaLocalOnlyInit = true;
 
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const wrappedFetch: typeof fetch = async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
     const url =
       typeof input === 'string'
         ? input
@@ -508,6 +561,22 @@ export function installLocalOnlyNovattsGuard(): void {
     }
     return origFetch(input, init);
   };
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (!desc || desc.writable || typeof desc.set === 'function') {
+      window.fetch = wrappedFetch;
+    } else if (desc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        writable: true,
+        configurable: true,
+        enumerable: desc.enumerable ?? true,
+      });
+    }
+  } catch {
+    // Host environment exposes a read-only/non-configurable fetch; keep app startup safe.
+  }
 }
 
 export function initNovaWebViewVoice(): NovaWebViewVoice | null {

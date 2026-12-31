@@ -4632,6 +4632,9 @@ export async function handleEdgeApiRequest(
         typeof body.detectedLang === 'string' && body.detectedLang.trim()
           ? normalizeToBcp47(body.detectedLang.trim())
           : null;
+      const textDetected = cleanText && !hasImage && !isVoiceTurn
+        ? inferDominantLanguageWithConfidence(cleanText)
+        : null;
       const bodyHasCyrillic = Boolean(cleanText && /[а-яА-ЯёЁ\u0400-\u04FF]/.test(cleanText));
       const preTurnVoiceLang =
         cleanText && !hasImage
@@ -4642,7 +4645,9 @@ export async function handleEdgeApiRequest(
                 fallbackLanguage: effectiveNativeLang || (bodyHasCyrillic ? 'ru-RU' : 'en-US'),
               })
             : {
-                language: bodyHasCyrillic ? 'ru-RU' : explicitDetectedLang || 'en-US',
+                language:
+                  (textDetected?.confident && textDetected.language) ||
+                  (bodyHasCyrillic ? textDetected?.language || 'ru-RU' : explicitDetectedLang || textDetected?.language || 'en-US'),
                 didSwitch: false,
                 reason: 'current-utterance' as const,
               }

@@ -1189,6 +1189,29 @@ export class SpeechSyncController {
             retrying: true,
           });
           opts?.onError?.('network');
+          if (
+            typeof window !== 'undefined' &&
+            this.recognitionActive &&
+            !this.recognitionPaused &&
+            !this.isDictatingFlag &&
+            !this.isSpeaking() &&
+            this.loopState === 'LISTENING'
+          ) {
+            this.clearRestartTimer();
+            this.recognitionRestartTimer = window.setTimeout(() => {
+              this.recognitionRestartTimer = null;
+              if (
+                this.recognitionActive &&
+                !this.recognitionPaused &&
+                !this.isDictatingFlag &&
+                !this.isSpeaking() &&
+                this.loopState === 'LISTENING'
+              ) {
+                this.restartCount += 1;
+                this.startPersistentRecognition();
+              }
+            }, Math.max(INSTANT_RESTART_DELAY_MS, 900));
+          }
         }
         return;
       }
@@ -1330,6 +1353,7 @@ export class SpeechSyncController {
     }
 
     if (this.recognitionStarted || this.isStartingFlag) {
+      this.lastActivityAt = Date.now();
       return true;
     }
 

@@ -189,11 +189,19 @@ function routeAttemptsByQuotaAndTask(attempts, options) {
       );
       if (availableAlternating.length > 1) {
         const selectedLeadProvider = availableAlternating[voiceTurnCursor % availableAlternating.length];
+        const partnerProvider = availableAlternating[(voiceTurnCursor + 1) % availableAlternating.length];
         voiceTurnCursor = (voiceTurnCursor + 1) % 1e4;
         const leadIdx = orderedHealthy.findIndex((a) => a.provider === selectedLeadProvider);
         if (leadIdx > 0) {
           const [chosen] = orderedHealthy.splice(leadIdx, 1);
           orderedHealthy.unshift(chosen);
+        }
+        const partnerIdx = orderedHealthy.findIndex(
+          (a, idx) => idx > 0 && a.provider === partnerProvider
+        );
+        if (partnerIdx > 1) {
+          const [partner] = orderedHealthy.splice(partnerIdx, 1);
+          orderedHealthy.splice(1, 0, partner);
         }
       }
     } else {
@@ -5753,10 +5761,10 @@ NATIVE LANGUAGE: ${nativeLangRaw}` : "";
   const nativeDiffersFromPractice = Boolean(nativeBase && practiceBase && nativeBase !== practiceBase);
   const strictBase = (params.strictTurnLanguage || "").trim().toLowerCase().split(/[-_]/)[0];
   const strictTurnLine = strictBase === "ru" ? '\nHARD TURN LOCK (lang="ru"): Reply strictly in Russian \u2014 do NOT switch to English or any other language.' : strictBase === "en" ? '\nHARD TURN LOCK (lang="en"): Reply strictly in English \u2014 do NOT switch to Russian or any other language.' : strictBase ? `
-HARD TURN LOCK (lang="${strictBase}"): Reply strictly in the locked language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.` : "";
-  const languageRuleBlock = lockedLabel ? `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY \u2014 LOCKED: ${lockedLabel}):
-- Stay strictly in ${lockedLabel}${nativeDiffersFromPractice ? ` (user's native language is "${nativeLangRaw}")` : ""}. NEVER switch languages on your own.
-- Change language ONLY when the user gives an explicit command to switch (e.g., "switch to English", "\u0433\u043E\u0432\u043E\u0440\u0438 \u043F\u043E-\u0440\u0443\u0441\u0441\u043A\u0438", "let's practice Spanish"). Always execute every explicit user command strictly.${params.isLiveVoice ? " Call `switch_language` ONLY on an explicit user command." : " Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly commands changing language."}${strictTurnLine}` : `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY \u2014 AUTO-DETECT FIRST TURN): On this FIRST voice/text turn, automatically detect the exact language of the user's message (Russian/Cyrillic -> Russian; English/Latin -> English; any other world language -> that exact language) and reply in it warmly. Lock it from this turn forward (${params.isLiveVoice ? "call `switch_language` only later on explicit command" : "set `detectedLanguage`"}).${strictTurnLine}`;
+HARD TURN LOCK (lang="${strictBase}"): Reply strictly in the detected/selected language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.` : "";
+  const languageRuleBlock = lockedLabel ? `AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: ${lockedLabel}):
+- Always automatically detect the language of the user's CURRENT message (any world language) and reply naturally, briefly, and conversationally (like a live phone call) strictly in that exact same language${nativeDiffersFromPractice ? ` (user's native language is "${nativeLangRaw}")` : ""}.
+- If the user speaks or switches to another language to practice, seamlessly follow them in that new language immediately (and always execute every explicit user command strictly).${params.isLiveVoice ? " Call `switch_language` when the user switches language." : " Set `detectedLanguage` accurately to the exact BCP-47 language of the current user message, and set `explicitLanguageSwitch` (BCP-47) when the user explicitly commands changing language."}${strictTurnLine}` : `AUTO-DETECT & MATCH ANY WORLD LANGUAGE (MANDATORY \u2014 EVERY TURN): Automatically detect the exact language of the user's CURRENT message (Russian, English, Uzbek, Kazakh, Ukrainian, Spanish, French, German, Turkish, Arabic, Chinese, Japanese, Korean, Hindi, or ANY other world language) and reply naturally, briefly, and conversationally strictly in that exact same language. Switch seamlessly whenever the user switches languages (${params.isLiveVoice ? "call `switch_language` when language changes" : "set `detectedLanguage`"}).${strictTurnLine}`;
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);
   const coachNote = checkTargetSpec ? ` Gentle native coach for ${checkTargetSpec.englishName} (${checkTargetSpec.bcp47}): notice mistakes warmly, show the natural native phrasing, and immediately keep talking.` : " Native language coaching: when the user makes a speech, grammar, or word-choice mistake, gently model the natural native phrasing and immediately continue the conversation.";
   const personalityLine = params.moodProfile ? `

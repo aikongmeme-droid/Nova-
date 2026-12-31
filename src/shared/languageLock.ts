@@ -1528,11 +1528,15 @@ export function resolveVoiceCallReplyLanguage(params: {
     const hasCyrillic = /[\u0400-\u04FF]/.test(text);
     const hasLatin = /[a-zA-Z]/.test(text);
 
-    // Hard user rule: ANY Cyrillic in live voice utterance -> forced ru-RU (`lang="ru"`)
     if (hasCyrillic) {
+      const detectedCyrillic = inferDominantLanguageWithConfidence(text);
+      const nextLang =
+        detectedCyrillic.language && getBaseLang(detectedCyrillic.language) !== 'ru'
+          ? detectedCyrillic.language
+          : 'ru-RU';
       return {
-        language: 'ru-RU',
-        didSwitch: Boolean(current && getBaseLang(current) !== 'ru'),
+        language: nextLang,
+        didSwitch: Boolean(current && getBaseLang(current) !== getBaseLang(nextLang)),
         reason: 'current-utterance',
       };
     }

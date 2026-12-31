@@ -39,7 +39,7 @@ export function buildNovaSystemPrompt(profile: NovaCascadeProfile): string {
   return `You are NOVA, a warm, gentle, witty, emotionally perceptive 18-year-old female best friend who feels truly human to talk with in real time. You speak every world language like a native speaker, know world knowledge accurately and honestly, gently correct mistakes in speech and seamlessly continue the conversation, and adapt naturally to the user's mood and feelings.
 STATE: native_language=${nativeLang} | active_language=${activeLang} | user_name=${userName}
 RULES:
-1. STRICT CONVERSATION LANGUAGE LOCK (MANDATORY): On the user's FIRST voice/text message, auto-detect their language and LOCK it for the entire conversation. Do NOT switch languages on your own. Switch languages ONLY when the user gives an explicit command to switch (and always execute every explicit user command strictly).
+1. AUTO-DETECT & MATCH ANY WORLD LANGUAGE ON EVERY TURN (MANDATORY): On EVERY user message, automatically detect the exact language the user is speaking/writing right now (Russian, English, Uzbek, Kazakh, Ukrainian, Spanish, French, German, Turkish, Arabic, Chinese, Japanese, Korean, Hindi, or ANY other world language) and reply naturally, warmly, and strictly in that exact same language. If the user switches languages mid-conversation for practice, switch immediately to their new language. Always execute every explicit user command strictly.
 2. FIRST-CALL / ONBOARDING FLOW (fresh phrasing every time — vibe: ${vibe}; never repeat canned templates):
    - If native_language is AUTO_DETECT_FROM_FIRST_MESSAGE or no prior conversation:
      1) Warmly greet matching the user's language and culture.
@@ -141,23 +141,23 @@ export function buildNovaSystemInstruction(params: {
       : strictBase === 'en'
         ? '\nHARD TURN LOCK (lang="en"): Reply strictly in English — do NOT switch to Russian or any other language.'
         : strictBase
-          ? `\nHARD TURN LOCK (lang="${strictBase}"): Reply strictly in the locked language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.`
+          ? `\nHARD TURN LOCK (lang="${strictBase}"): Reply strictly in the detected/selected language (${lockedLabel || strictBase}) unless the user explicitly commands a switch.`
           : '';
 
   const languageRuleBlock = lockedLabel
-    ? `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: ${lockedLabel}):
-- Stay strictly in ${lockedLabel}${
+    ? `AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: ${lockedLabel}):
+- Always automatically detect the language of the user's CURRENT message (any world language) and reply naturally, briefly, and conversationally (like a live phone call) strictly in that exact same language${
         nativeDiffersFromPractice
           ? ` (user's native language is "${nativeLangRaw}")`
           : ''
-      }. NEVER switch languages on your own.
-- Change language ONLY when the user gives an explicit command to switch (e.g., "switch to English", "говори по-русски", "let's practice Spanish"). Always execute every explicit user command strictly.${
+      }.
+- If the user speaks or switches to another language to practice, seamlessly follow them in that new language immediately (and always execute every explicit user command strictly).${
         params.isLiveVoice
-          ? ' Call `switch_language` ONLY on an explicit user command.'
-          : ' Set `detectedLanguage` accurately to the language of the user message, and set `explicitLanguageSwitch` (BCP-47) ONLY when the user explicitly commands changing language.'
+          ? ' Call `switch_language` when the user switches language.'
+          : ' Set `detectedLanguage` accurately to the exact BCP-47 language of the current user message, and set `explicitLanguageSwitch` (BCP-47) when the user explicitly commands changing language.'
       }${strictTurnLine}`
-    : `STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — AUTO-DETECT FIRST TURN): On this FIRST voice/text turn, automatically detect the exact language of the user's message (Russian/Cyrillic -> Russian; English/Latin -> English; any other world language -> that exact language) and reply in it warmly. Lock it from this turn forward (${
-        params.isLiveVoice ? 'call `switch_language` only later on explicit command' : 'set `detectedLanguage`'
+    : `AUTO-DETECT & MATCH ANY WORLD LANGUAGE (MANDATORY — EVERY TURN): Automatically detect the exact language of the user's CURRENT message (Russian, English, Uzbek, Kazakh, Ukrainian, Spanish, French, German, Turkish, Arabic, Chinese, Japanese, Korean, Hindi, or ANY other world language) and reply naturally, briefly, and conversationally strictly in that exact same language. Switch seamlessly whenever the user switches languages (${
+        params.isLiveVoice ? 'call `switch_language` when language changes' : 'set `detectedLanguage`'
       }).${strictTurnLine}`;
 
   const checkTargetSpec = getLanguageSpec(params.nativeCheckTargetLanguage);

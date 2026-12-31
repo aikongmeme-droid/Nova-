@@ -31,7 +31,20 @@ const MALE_HINTS = [
   "takeshi", "ichiro", "yunxi", "yunjian", "kangkang", "maged", "tarik",
 ];
 
+const MALE_REGEX = new RegExp(`\\b(${MALE_HINTS.join("|")})\\b`, "i");
+const FEMALE_WORD_REGEX = /\bfemale\b/i;
+
 const ROBOTIC_HINTS = ["espeak", "festival", "mbrola", "flite"];
+
+function isLikelyMale(name: string): boolean {
+  return MALE_REGEX.test(name) && !FEMALE_WORD_REGEX.test(name);
+}
+
+function isLikelyFemale(name: string): boolean {
+  if (isLikelyMale(name)) return false;
+  const lower = name.toLowerCase();
+  return FEMALE_HINTS.some((h) => lower.includes(h));
+}
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
 let currentRunId = 0;
@@ -163,21 +176,41 @@ function pickFemaleVoice(
   lang: string
 ): SpeechSynthesisVoice | null {
   if (!voices.length) return null;
+  const nonMale = voices.filter((v) => !isLikelyMale(v.name || ""));
+  if (!nonMale.length) return null;
+
   const target = lang.toLowerCase();
   const base = target.split("-")[0];
 
-  const exact = voices.filter((v) => v.lang.toLowerCase() === target);
-  const prefix = voices.filter((v) => v.lang.toLowerCase().startsWith(base));
-  const pool = exact.length ? exact : prefix.length ? prefix : voices;
+  const exactFemale = nonMale.filter(
+    (v) => v.lang.toLowerCase() === target && isLikelyFemale(v.name || "")
+  );
+  const prefixFemale = nonMale.filter(
+    (v) => v.lang.toLowerCase().startsWith(base) && isLikelyFemale(v.name || "")
+  );
+  const exactAny = nonMale.filter((v) => v.lang.toLowerCase() === target);
+  const prefixAny = nonMale.filter((v) => v.lang.toLowerCase().startsWith(base));
+  const anyFemale = nonMale.filter((v) => isLikelyFemale(v.name || ""));
+
+  const pool = exactFemale.length
+    ? exactFemale
+    : prefixFemale.length
+      ? prefixFemale
+      : exactAny.length
+        ? exactAny
+        : prefixAny.length
+          ? prefixAny
+          : anyFemale.length
+            ? anyFemale
+            : nonMale;
 
   const score = (v: SpeechSynthesisVoice) => {
-    const name = v.name.toLowerCase();
+    const name = (v.name || "").toLowerCase();
     const vLang = v.lang.toLowerCase();
     let s = 0;
     if (vLang === target) s += 30;
     else if (vLang.startsWith(base)) s += 15;
-    if (FEMALE_HINTS.some((h) => name.includes(h))) s += 60;
-    if (MALE_HINTS.some((h) => name.includes(h))) s -= 60;
+    if (isLikelyFemale(v.name || "")) s += 60;
     if (ROBOTIC_HINTS.some((h) => name.includes(h))) s -= 40;
     if (v.localService) s += 10; // локальный голос стартует мгновенно
     return s;

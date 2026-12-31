@@ -155,3 +155,60 @@ test('speakInstant reports text mode (not local) when all utterances error and s
     else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
   }
 });
+
+test('speakInstant never penalizes Samantha as male and excludes male-only voice lists', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const origUtterance = (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
+  const chosen: string[] = [];
+
+  class FakeUtterance {
+    text: string;
+    lang = '';
+    rate = 1;
+    pitch = 1;
+    volume = 1;
+    voice: { name: string; lang: string } | null = null;
+    onstart: (() => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = FakeUtterance;
+  (globalThis as Record<string, unknown>).window = {
+    speechSynthesis: {
+      paused: false,
+      speaking: false,
+      pending: false,
+      resume: () => {},
+      getVoices: () => [
+        { name: 'David', lang: 'en-US', localService: true },
+        { name: 'Mark', lang: 'en-US', localService: true },
+        { name: 'Samantha', lang: 'en-US', localService: false },
+      ],
+      cancel: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      speak: (u: FakeUtterance) => {
+        chosen.push(u.voice?.name || '');
+        setTimeout(() => {
+          u.onstart?.();
+          u.onend?.();
+        }, 2);
+      },
+    },
+  };
+
+  try {
+    await speakInstant('Hello friend.');
+    assert.deepEqual(chosen, ['Samantha']);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+    if (origUtterance === undefined) delete (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
+    else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
+  }
+});
+

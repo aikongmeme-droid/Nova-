@@ -154,11 +154,15 @@ export function pickFemaleVoice(
   const nonMaleMatch = candidates.find((v) => !isLikelyMale(v));
   if (nonMaleMatch) return nonMaleMatch;
 
-  // 3. Any voice matching target language (never stay silent if device has only one)
-  if (candidates.length) return candidates[0];
+  // 3. Fallback: any female voice on the device (never pick a male voice when female exists)
+  const femaleAny = voices.find(isLikelyFemale);
+  if (femaleAny) return femaleAny;
 
-  // 4. Fallback: any female voice on the device
-  return voices.find(isLikelyFemale) || voices[0];
+  // 4. Fallback: any non-male voice on the device
+  const nonMaleAny = voices.find((v) => !isLikelyMale(v));
+  if (nonMaleAny) return nonMaleAny;
+
+  return null;
 }
 
 // Split long text into natural sentence chunks (prevents truncation/hangs on mobile WebViews).
@@ -253,6 +257,16 @@ export async function toggleSpeakMessage({
     if (isCancelled || activeMessageId !== messageId) return;
 
     const chosenVoice = pickFemaleVoice(voices, detectedLang);
+    if (voices.length > 0 && !chosenVoice) {
+      activeMessageId = null;
+      onStateChange?.({
+        messageId,
+        status: 'error',
+        lang: detectedLang,
+        error: 'No female voice available on this device.',
+      });
+      return;
+    }
     const chunks = splitIntoChunks(text);
     if (!chunks.length) {
       activeMessageId = null;

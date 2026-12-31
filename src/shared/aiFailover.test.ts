@@ -200,8 +200,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(livePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
   assert.ok(livePrompt.includes('Я Nova, мы можем общаться как друзья'));
   assert.ok(step2Prompt.includes('Nice to meet you, [Name]! Which language do you want to practice? I\'ll help you like a native speaker.'));
-  assert.ok(livePrompt.includes('STRICT CONVERSATION LANGUAGE LOCK'));
-  assert.ok(livePrompt.includes('AUTO-DETECT FIRST TURN'));
+  assert.ok(livePrompt.includes('AUTO-DETECT & MATCH ANY WORLD LANGUAGE'));
+  assert.ok(livePrompt.includes('EVERY TURN'));
   assert.ok(livePrompt.includes('execute every explicit user command strictly'));
   assert.ok(!livePrompt.toLowerCase().includes('food scanner'));
 
@@ -217,7 +217,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(personalizedPrompt.includes('USER NAME: Alisher'));
   assert.ok(personalizedPrompt.includes('NATIVE LANGUAGE: uz'));
   assert.ok(personalizedPrompt.includes('LOCKED CONVERSATION LANGUAGE: en-US'));
-  assert.ok(personalizedPrompt.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
+  assert.ok(personalizedPrompt.includes('AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: English (en-US))'));
 
   const ruNativePracticeEn = buildNovaSystemInstruction({
     memories: [],
@@ -227,7 +227,7 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
     practiceLanguage: 'en-US',
     isLiveVoice: false,
   });
-  assert.ok(ruNativePracticeEn.includes('STRICT CONVERSATION LANGUAGE LOCK (MANDATORY — LOCKED: English (en-US))'));
+  assert.ok(ruNativePracticeEn.includes('AUTO-DETECT & MATCH ANY WORLD LANGUAGE (CURRENT LANGUAGE: English (en-US))'));
   assert.ok(ruNativePracticeEn.includes('user\'s native language is "ru"'));
 
   const knownNameFollowup = buildNovaSystemInstruction({
