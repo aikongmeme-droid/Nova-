@@ -29,6 +29,8 @@ interface MicControllerProps {
   needsTapToHear?: boolean;
   canReplaySubtitle?: boolean;
   ttsError?: string | null;
+  missingVoiceLang?: string | null;
+  onOpenVoiceGuide?: () => void;
   fallbackRecording?: boolean;
   fallbackSupported?: boolean;
   onReplaySubtitle?: () => void;
@@ -51,6 +53,8 @@ export function MicController({
   needsTapToHear = false,
   canReplaySubtitle = false,
   ttsError = null,
+  missingVoiceLang = null,
+  onOpenVoiceGuide,
   fallbackRecording = false,
   fallbackSupported = false,
   onReplaySubtitle,
@@ -154,6 +158,30 @@ export function MicController({
                 <span>Tap to hear</span>
               </button>
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Compact missing-voice banner (keeps subtitles & mic call running continuously) */}
+      {missingVoiceLang && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="missing-voice-banner"
+          className="pointer-events-auto mb-3 inline-flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-black/78 backdrop-blur-xl border border-amber-300/40 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-amber-100"
+        >
+          <span className="font-medium leading-tight">
+            На устройстве нет голоса для <strong>{missingVoiceLang}</strong>
+          </span>
+          {onOpenVoiceGuide && (
+            <button
+              type="button"
+              onClick={onOpenVoiceGuide}
+              data-testid="missing-voice-guide-button"
+              className="px-2.5 py-1 rounded-full bg-amber-400/20 hover:bg-amber-400/32 border border-amber-300/45 text-amber-100 text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+            >
+              Как скачать
+            </button>
           )}
         </div>
       )}

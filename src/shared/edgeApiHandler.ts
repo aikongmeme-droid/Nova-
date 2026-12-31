@@ -4335,7 +4335,9 @@ export async function handleEdgeApiRequest(
 
     const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
     const audioMimeType =
-      (typeof body.audioMimeType === 'string' && body.audioMimeType.trim()) || 'audio/webm';
+      (typeof body.audioMimeType === 'string' && body.audioMimeType.trim()) ||
+      (typeof body.mimeType === 'string' && body.mimeType.trim()) ||
+      'audio/webm';
     if (!audioBase64) {
       return edgeJsonResponse({ error: 'audioBase64 is required' }, 400);
     }

@@ -15,8 +15,7 @@ import { MAX_CHAT_MESSAGE_LENGTH } from '../shared/inputFilter';
 import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import { formatNovaNotice } from '../utils/novaGreeting';
-import { detectLanguage } from '../utils/novaFastVoice';
-import { initNovaWebViewVoice } from '../utils/novaWebViewVoice';
+import { detectLanguage, stopSpeaking, toggleSpeakMessage } from '../utils/ttsPlayer';
 
 interface ChatDrawerProps {
   open: boolean;
@@ -194,6 +193,7 @@ export function ChatDrawer({
       serverTtsAbortRef.current.abort();
       serverTtsAbortRef.current = null;
     }
+    stopSpeaking();
     if (typeof window !== 'undefined') {
       window.novaVoice?.stop();
     }
@@ -217,6 +217,7 @@ export function ChatDrawer({
       activeListenSeqRef.current += 1;
       serverTtsAbortRef.current?.abort();
       serverTtsAbortRef.current = null;
+      stopSpeaking();
       const rec = recognitionRef.current;
       recognitionRef.current = null;
       if (rec) {
@@ -262,52 +263,26 @@ export function ChatDrawer({
         return;
       }
       stopDictation(true);
-      stopPlayback();
-      const mySeq = activeListenSeqRef.current;
+      // Pause call audio/mic cleanly without touching chat send or Round-Robin logic
+      if (typeof window !== 'undefined') {
+        window.novaVoice?.stop();
+      }
       const targetLang = detectLanguage(content);
-      setSpeakingMessageKey(msgKey);
-
-      void (async () => {
-        try {
-          if (!onServerTtsFallbackRef.current) {
-            const voice = initNovaWebViewVoice();
-            if (!voice) {
-              if (activeListenSeqRef.current !== mySeq) return;
-              setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-              setTtsNotice(formatNovaNotice('tts_unavailable', targetLang));
-              return;
-            }
-            const res = await voice.speak(content, targetLang, {
-              shouldContinue: () => activeListenSeqRef.current === mySeq,
-            });
-            if (activeListenSeqRef.current !== mySeq) return;
-            setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-            if (!res.played && !res.aborted) {
-              setTtsNotice(formatNovaNotice('tts_unavailable', targetLang));
-            }
-            return;
+      void toggleSpeakMessage({
+        messageId: msgKey,
+        text: content,
+        lang: targetLang,
+        onStateChange: ({ messageId, status, error }) => {
+          if (status === 'speaking') {
+            setSpeakingMessageKey(messageId);
+          } else if (status === 'error') {
+            setSpeakingMessageKey((prev) => (prev === messageId ? null : prev));
+            setTtsNotice(error || formatNovaNotice('tts_unavailable', targetLang));
+          } else {
+            setSpeakingMessageKey((prev) => (prev === messageId ? null : prev));
           }
-          const abortCtrl = new AbortController();
-          serverTtsAbortRef.current = abortCtrl;
-          const fallbackRes = await onServerTtsFallbackRef.current(
-            content,
-            targetLang,
-            abortCtrl.signal
-          );
-          if (serverTtsAbortRef.current === abortCtrl) {
-            serverTtsAbortRef.current = null;
-          }
-          if (activeListenSeqRef.current !== mySeq) return;
-          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          if (!fallbackRes.ok) {
-            setTtsNotice(fallbackRes.error || formatNovaNotice('tts_unavailable', targetLang));
-          }
-        } catch {
-          if (activeListenSeqRef.current !== mySeq) return;
-          setSpeakingMessageKey((prev) => (prev === msgKey ? null : prev));
-          setTtsNotice(formatNovaNotice('tts_unavailable', targetLang));
-        }
-      })();
+        },
+      });
     },
     [speakingMessageKey, stopDictation, stopPlayback]
   );
