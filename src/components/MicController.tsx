@@ -1,5 +1,11 @@
+import { useEffect, useState } from 'react';
 import { Mic, MicOff, Radio, RefreshCw, Square, Volume2 } from 'lucide-react';
 import { sliceCinemaSubtitleWindow } from '../utils/cinemaSubtitles';
+import {
+  type PiperStatusSnapshot,
+  getPiperStatusSnapshot,
+  subscribePiperStatus,
+} from '../utils/piperTtsEngine';
 import { type VoiceInitPhase, getVoiceInitPhaseMeta } from '../utils/voicePipeline';
 
 export type NovaVoiceStatus =
@@ -65,6 +71,12 @@ export function MicController({
   onToggleMic,
   onToggleMute,
 }: MicControllerProps) {
+  const [piperStatus, setPiperStatus] = useState<PiperStatusSnapshot>(() => getPiperStatusSnapshot());
+
+  useEffect(() => {
+    return subscribePiperStatus(setPiperStatus);
+  }, []);
+
   const isMutedOrPaused =
     status === 'muted' || status === 'paused' || status === 'microphone_busy';
   const isProcessing = status === 'thinking' || status === 'processing';
@@ -162,27 +174,31 @@ export function MicController({
         </div>
       )}
 
-      {/* Compact missing-voice banner (keeps subtitles & mic call running continuously) */}
-      {missingVoiceLang && (
+      {/* Compact Piper TTS model caching progress indicator (only during first ~60 MB download) */}
+      {(piperStatus.phase === 'downloading' || piperStatus.phase === 'initializing') && (
         <div
           role="status"
           aria-live="polite"
-          data-testid="missing-voice-banner"
-          className="pointer-events-auto mb-3 inline-flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-black/78 backdrop-blur-xl border border-amber-300/40 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-amber-100"
+          data-testid="piper-download-indicator"
+          className="pointer-events-auto mb-3 inline-flex flex-col gap-1 px-3.5 py-2 rounded-2xl bg-black/78 backdrop-blur-xl border border-emerald-400/35 shadow-[0_8px_24px_rgba(0,0,0,0.55)] text-xs text-emerald-100 min-w-[210px] max-w-[90vw]"
         >
-          <span className="font-medium leading-tight">
-            На устройстве нет голоса для <strong>{missingVoiceLang}</strong>
-          </span>
-          {onOpenVoiceGuide && (
-            <button
-              type="button"
-              onClick={onOpenVoiceGuide}
-              data-testid="missing-voice-guide-button"
-              className="px-2.5 py-1 rounded-full bg-amber-400/20 hover:bg-amber-400/32 border border-amber-300/45 text-amber-100 text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-            >
-              Как скачать
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="w-3 h-3 rounded-full border-2 border-emerald-300/30 border-t-[#24ff82] animate-spin shrink-0"
+            />
+            <span className="font-medium leading-tight truncate">
+              {piperStatus.message || `Подготовка ${piperStatus.voiceLabel || 'Piper'}...`}
+            </span>
+          </div>
+          <div className="h-1 w-full rounded-full bg-white/15 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#24ff82] transition-[width] duration-150 ease-out"
+              style={{
+                width: `${piperStatus.phase === 'initializing' ? 100 : Math.max(4, piperStatus.percent)}%`,
+              }}
+            />
+          </div>
         </div>
       )}
 

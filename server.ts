@@ -2,6 +2,8 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express from 'express';
 import {
   HISTORY_CONTEXT_LIMIT,
@@ -28,6 +30,15 @@ import {
   resolveTelegramBotToken,
 } from './src/shared/telegramStars';
 import { toPurchaseLedgerItems } from './src/shared/userStateTypes';
+import {
+  PIPER_RELEASE_API_URL,
+  buildPiperFallbackAssetUrl,
+  getFallbackPiperVoices,
+  isValidPiperAssetName,
+  pairPiperReleaseAssets,
+  type GitHubReleaseAsset,
+  type PiperVoiceEntry,
+} from './src/utils/piperCatalog';
 import {
   addUserMemoryFact,
   appendMessage,
@@ -321,6 +332,139 @@ async function startServer() {
       telemetry: getProviderTelemetrySnapshot(),
       videosCount: NOVA_EMOTION_CATALOG.length,
     });
+  });
+
+  // Read-only CORS-safe proxy for Piper TTS (ONNX) GitHub Release v1 catalog & model assets.
+  // Strictly scoped to the user's hardcoded release v1 repository (no arbitrary URL proxying).
+  let piperCatalogCache: {
+    fetchedAt: number;
+    voices: PiperVoiceEntry[];
+    source: 'github-api' | 'fallback';
+  } | null = null;
+  const PIPER_SERVER_CACHE_MS = 5 * 60 * 1000;
+
+  app.get('/api/piper-voices', async (req, res) => {
+    const force = req.query.force === '1';
+    const now = Date.now();
+    if (!force && piperCatalogCache && now - piperCatalogCache.fetchedAt < PIPER_SERVER_CACHE_MS) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json({
+        ok: true,
+        source: piperCatalogCache.source,
+        fetchedAt: piperCatalogCache.fetchedAt,
+        voices: piperCatalogCache.voices,
+      });
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const ghRes = await fetch(PIPER_RELEASE_API_URL, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Nova-AI-Piper-Catalog',
+          },
+          signal: controller.signal,
+        });
+        if (ghRes.ok) {
+          const data = (await ghRes.json()) as { assets?: GitHubReleaseAsset[] };
+          const paired = pairPiperReleaseAssets(data?.assets);
+          if (paired.length > 0) {
+            piperCatalogCache = { fetchedAt: now, voices: paired, source: 'github-api' };
+            res.setHeader('Cache-Control', 'public, max-age=300');
+            res.json({
+              ok: true,
+              source: 'github-api',
+              fetchedAt: now,
+              voices: paired,
+            });
+            return;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Fall back safely to direct ru_RU-natasha-medium release URLs
+    }
+
+    const fallbackVoices = piperCatalogCache?.voices?.length
+      ? piperCatalogCache.voices
+      : getFallbackPiperVoices();
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.json({
+      ok: true,
+      source: 'fallback',
+      fetchedAt: now,
+      voices: fallbackVoices,
+    });
+  });
+
+  app.get('/api/piper-asset/:filename', async (req, res) => {
+    const rawName = String(req.params.filename || '').trim();
+    if (!isValidPiperAssetName(rawName)) {
+      res.status(400).json({ ok: false, error: 'Invalid Piper voice asset filename.' });
+      return;
+    }
+
+    const targetUrl = buildPiperFallbackAssetUrl(rawName);
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Nova-AI-Piper-Asset-Proxy',
+        },
+        signal: controller.signal,
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status === 404 ? 404 : 502).json({
+          ok: false,
+          error: `Upstream asset returned HTTP ${upstream.status}`,
+        });
+        return;
+      }
+
+      const contentType = rawName.endsWith('.json')
+        ? 'application/json; charset=utf-8'
+        : 'application/octet-stream';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.destroy();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (controller.signal.aborted) {
+        if (!res.headersSent) res.status(499).end();
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to fetch Piper voice asset.',
+      });
+    }
   });
 
   app.get('/api/models/check', async (req, res) => {

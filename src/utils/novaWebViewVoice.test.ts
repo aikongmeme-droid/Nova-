@@ -13,7 +13,7 @@ test('detectWebViewLang recognizes Uzbek Cyrillic, Russian, CJK, Arabic, English
   assert.equal(detectWebViewLang('Hello world', 'fr-FR'), 'fr-FR');
 });
 
-test('NovaWebViewVoice splits text into sentence chunks and selects female voice', () => {
+test('NovaWebViewVoice splits text into sentence chunks and never uses window.speechSynthesis', () => {
   const voice = new NovaWebViewVoice();
   assert.deepEqual(voice.splitText('First sentence. Second!   Third?'), [
     'First sentence.',
@@ -21,24 +21,8 @@ test('NovaWebViewVoice splits text into sentence chunks and selects female voice
     'Third?',
   ]);
   assert.deepEqual(voice.splitText('   '), []);
-
-  const origWindow = (globalThis as Record<string, unknown>).window;
-  (globalThis as Record<string, unknown>).window = {
-    speechSynthesis: {
-      getVoices: () => [
-        { name: 'David', lang: 'en-US', voiceURI: 'david' },
-        { name: 'Aria', lang: 'en-US', voiceURI: 'en-us-aria' },
-      ],
-      onvoiceschanged: null,
-    },
-  };
-  try {
-    const v = new NovaWebViewVoice();
-    assert.equal(v.pickFemaleVoice('en-US')?.name, 'Aria');
-  } finally {
-    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
-    else (globalThis as Record<string, unknown>).window = origWindow;
-  }
+  assert.equal(voice.synth, null);
+  assert.equal(voice.pickFemaleVoice('en-US'), null);
 });
 
 test('NovaWebViewVoice calls AndroidTTS and iOS webkit native bridges cleanly', () => {
@@ -171,87 +155,38 @@ test('installLocalOnlyNovattsGuard intercepts novatts/workers.dev fetches and pa
   }
 });
 
-test('NovaWebViewVoice penalizes robotic/male voices and speak() tracks progress and sources', async () => {
+test('NovaWebViewVoice speak() never invokes window.speechSynthesis and returns honest text fallback when audio unavailable', async () => {
   const origWindow = (globalThis as Record<string, unknown>).window;
-  const origUtterance = (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
-
-  const spoken: Array<{ text: string; lang: string; voiceName?: string }> = [];
-  class FakeUtterance {
-    public text: string;
-    public lang = '';
-    public voice: { name: string } | null = null;
-    public rate = 1;
-    public pitch = 1;
-    public volume = 1;
-    public onstart: (() => void) | null = null;
-    public onend: (() => void) | null = null;
-    public onerror: (() => void) | null = null;
-    constructor(text: string) {
-      this.text = text;
-    }
-  }
-
-  (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = FakeUtterance;
+  let synthTouched = false;
   (globalThis as Record<string, unknown>).window = {
     speechSynthesis: {
-      paused: false,
-      speaking: false,
-      pending: false,
-      getVoices: () => [
-        { name: 'eSpeak Russian', lang: 'ru-RU', voiceURI: 'espeak-ru', localService: true },
-        { name: 'Dmitry', lang: 'ru-RU', voiceURI: 'dmitry', localService: true },
-        { name: 'Svetlana', lang: 'ru-RU', voiceURI: 'ru-ru-svetlana', localService: true },
-      ],
-      resume: () => {},
-      cancel: () => {},
-      speak: (u: FakeUtterance) => {
-        if (u.volume > 0) {
-          spoken.push({ text: u.text, lang: u.lang, voiceName: u.voice?.name });
-        }
-        u.onstart?.();
-        setTimeout(() => u.onend?.(), 5);
+      getVoices: () => {
+        synthTouched = true;
+        return [];
       },
-      onvoiceschanged: null,
+      speak: () => {
+        synthTouched = true;
+      },
+      cancel: () => {
+        synthTouched = true;
+      },
     },
   };
 
   try {
     const v = new NovaWebViewVoice();
-    assert.equal(v.pickFemaleVoice('ru-RU')?.name, 'Svetlana');
-
-    const progress: number[] = [];
-    const res = await v.speak('Привет. Как дела?', undefined, {
-      onProgress: (p) => progress.push(p),
-    });
-    assert.equal(res.played, true);
-    assert.equal(res.aborted, false);
-    assert.equal(res.source, 'local');
-    assert.equal(res.lang, 'ru-RU');
-    assert.deepEqual(
-      spoken.map((s) => ({ text: s.text, voiceName: s.voiceName })),
-      [
-        { text: 'Привет.', voiceName: 'Svetlana' },
-        { text: 'Как дела?', voiceName: 'Svetlana' },
-      ]
-    );
-    assert.deepEqual(progress, [0.5, 1]);
-
-    // When speechSynthesis is unavailable, returns honest source: 'text'
-    delete (globalThis as Record<string, unknown>).window;
-    const silent = new NovaWebViewVoice();
-    const resText = await silent.speak('Hello there', 'en-US');
+    const resText = await v.speak('Hello there', 'en-US');
     assert.equal(resText.played, false);
     assert.equal(resText.source, 'text');
     assert.equal(resText.lang, 'en-US');
+    assert.equal(synthTouched, false);
   } finally {
     if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
     else (globalThis as Record<string, unknown>).window = origWindow;
-    if (origUtterance === undefined) delete (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
-    else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
   }
 });
 
-test('NovaWebViewVoice strictly excludes male voices and never misclassifies Samantha or Female labels', async () => {
+test('NovaWebViewVoice helper classifiers never misclassify Samantha or Female labels', async () => {
   const { isLikelyFemaleVoice, isLikelyMaleVoice } = await import('./novaWebViewVoice');
   assert.equal(isLikelyMaleVoice({ name: 'Samantha', voiceURI: 'samantha' }), false);
   assert.equal(isLikelyFemaleVoice({ name: 'Samantha', voiceURI: 'samantha' }), true);
@@ -265,40 +200,6 @@ test('NovaWebViewVoice strictly excludes male voices and never misclassifies Sam
   );
   assert.equal(isLikelyMaleVoice({ name: 'David', voiceURI: 'david' }), true);
   assert.equal(isLikelyMaleVoice({ name: 'Mark', voiceURI: 'mark' }), true);
-
-  const origWindow = (globalThis as Record<string, unknown>).window;
-  try {
-    (globalThis as Record<string, unknown>).window = {
-      speechSynthesis: {
-        getVoices: () => [
-          { name: 'David', lang: 'en-US', voiceURI: 'david', localService: true },
-          { name: 'Samantha', lang: 'en-US', voiceURI: 'samantha', localService: false },
-          { name: 'Google UK English Female', lang: 'en-GB', voiceURI: 'uk-female', localService: false },
-        ],
-        onvoiceschanged: null,
-      },
-    };
-    const v = new NovaWebViewVoice();
-    assert.equal(v.pickFemaleVoice('en-US')?.name, 'Samantha');
-    assert.equal(v.pickFemaleVoice('en-GB')?.name, 'Google UK English Female');
-
-    // Male-only list strictly returns null (male voices completely excluded)
-    (globalThis as Record<string, unknown>).window = {
-      speechSynthesis: {
-        getVoices: () => [
-          { name: 'David', lang: 'en-US', voiceURI: 'david', localService: true },
-          { name: 'Mark', lang: 'en-US', voiceURI: 'mark', localService: true },
-          { name: 'Daniel', lang: 'en-GB', voiceURI: 'daniel', localService: true },
-        ],
-        onvoiceschanged: null,
-      },
-    };
-    const maleOnly = new NovaWebViewVoice();
-    assert.equal(maleOnly.pickFemaleVoice('en-US'), null);
-  } finally {
-    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
-    else (globalThis as Record<string, unknown>).window = origWindow;
-  }
 });
 
 

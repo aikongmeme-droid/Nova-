@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   Loader2,
   MessageCircle,
   Mic,
   MicOff,
+  RefreshCw,
   Send,
   Square,
   Trash2,
@@ -15,6 +17,18 @@ import { MAX_CHAT_MESSAGE_LENGTH } from '../shared/inputFilter';
 import type { HistoryMessage } from '../shared/userStateTypes';
 import { groupMessagesByDay } from '../utils/chatIndexedDb';
 import { formatNovaNotice } from '../utils/novaGreeting';
+import {
+  type PiperCatalogSnapshot,
+  type PiperStatusSnapshot,
+  getCachedPiperVoiceIds,
+  getPiperCatalogSnapshot,
+  getPiperStatusSnapshot,
+  getSelectedPiperVoiceId,
+  loadPiperVoiceCatalog,
+  setSelectedPiperVoiceId,
+  subscribePiperCatalog,
+  subscribePiperStatus,
+} from '../utils/piperTtsEngine';
 import { detectLanguage, stopSpeaking, toggleSpeakMessage } from '../utils/ttsPlayer';
 
 interface ChatDrawerProps {
@@ -136,6 +150,12 @@ export function ChatDrawer({
   const [isDictating, setIsDictating] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [dictationLang, setDictationLang] = useState<'ru-RU' | 'en-US'>('ru-RU');
+  const [piperStatus, setPiperStatus] = useState<PiperStatusSnapshot>(() => getPiperStatusSnapshot());
+  const [piperCatalog, setPiperCatalog] = useState<PiperCatalogSnapshot>(() => getPiperCatalogSnapshot());
+  const [selectedVoiceId, setSelectedVoiceIdState] = useState<string | null>(() => getSelectedPiperVoiceId());
+  const [cachedVoiceIds, setCachedVoiceIds] = useState<string[]>([]);
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+  const [voiceRefreshing, setVoiceRefreshing] = useState(false);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -206,10 +226,56 @@ export function ChatDrawer({
       stopPlayback();
       stopDictation(true);
       setConfirmClearOpen(false);
+      setVoiceMenuOpen(false);
       setTtsNotice(null);
       setDictationError(null);
     }
   }, [open, stopDictation, stopPlayback]);
+
+  // Subscribe to Piper TTS download/synthesis progress & auto-discovered Release v1 catalog.
+  useEffect(() => {
+    const unsubStatus = subscribePiperStatus(setPiperStatus);
+    const unsubCatalog = subscribePiperCatalog(setPiperCatalog);
+    return () => {
+      unsubStatus();
+      unsubCatalog();
+    };
+  }, []);
+
+  // Refresh cached IndexedDB voice badges when opening the drawer or voice picker.
+  useEffect(() => {
+    if (!open) return;
+    void loadPiperVoiceCatalog(false);
+    void getCachedPiperVoiceIds().then(setCachedVoiceIds);
+  }, [open, voiceMenuOpen]);
+
+  const activeVoiceEntry = useMemo(() => {
+    const voices = piperCatalog.voices;
+    if (!voices.length) return null;
+    if (selectedVoiceId) {
+      const match = voices.find((v) => v.id === selectedVoiceId);
+      if (match) return match;
+    }
+    return voices[0];
+  }, [piperCatalog.voices, selectedVoiceId]);
+
+  const handleRefreshPiperCatalog = useCallback(async () => {
+    if (voiceRefreshing) return;
+    setVoiceRefreshing(true);
+    try {
+      await loadPiperVoiceCatalog(true);
+      const cached = await getCachedPiperVoiceIds();
+      setCachedVoiceIds(cached);
+    } finally {
+      setVoiceRefreshing(false);
+    }
+  }, [voiceRefreshing]);
+
+  const handleSelectPiperVoice = useCallback((voiceId: string) => {
+    setSelectedPiperVoiceId(voiceId);
+    setSelectedVoiceIdState(voiceId);
+    setVoiceMenuOpen(false);
+  }, []);
 
   // True unmount-only cleanup ([] deps — NEVER runs on isDictating/state changes!).
   useEffect(() => {
@@ -449,9 +515,26 @@ export function ChatDrawer({
               <h2 className="text-base font-semibold tracking-tight text-white leading-tight">
                 Chat
               </h2>
-              <p className="text-[11px] text-white/50 truncate">
-                {messages.length > 0 ? `${messages.length} saved on device` : 'NOVA · Always here'}
-              </p>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <p className="text-[11px] text-white/50 truncate">
+                  {messages.length > 0 ? `${messages.length} saved` : 'NOVA · Always here'}
+                </p>
+                {activeVoiceEntry && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setVoiceMenuOpen((prev) => !prev);
+                    }}
+                    data-testid="chat-piper-voice-chip"
+                    title="Выбрать локальный голос Piper (GitHub Release v1)"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-white/12 text-[10px] font-medium text-cyan-200/90 truncate max-w-[140px] transition-colors cursor-pointer"
+                  >
+                    <Volume2 className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{activeVoiceEntry.name}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -485,6 +568,69 @@ export function ChatDrawer({
             </button>
           </div>
         </header>
+
+        {/* Compact Piper TTS voice selector popover (auto-discovered from GitHub Release v1) */}
+        {voiceMenuOpen && (
+          <div
+            role="dialog"
+            aria-label="Голоса Piper TTS"
+            data-testid="chat-piper-voice-menu"
+            className="shrink-0 relative z-20 mx-3 mt-2.5 p-2.5 rounded-2xl bg-[#0e1724]/98 border border-cyan-300/25 shadow-[0_12px_32px_rgba(0,0,0,0.6)] space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-semibold text-cyan-100">
+                Голос Piper ({piperCatalog.voices.length})
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleRefreshPiperCatalog();
+                }}
+                disabled={voiceRefreshing}
+                data-testid="chat-piper-refresh-button"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-white/12 text-[10px] font-medium text-white/80 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${voiceRefreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Обновить</span>
+              </button>
+            </div>
+            <div className="max-h-40 overflow-y-auto space-y-1">
+              {piperCatalog.voices.map((voice) => {
+                const isSelected = activeVoiceEntry?.id === voice.id;
+                const isCached = cachedVoiceIds.includes(voice.id);
+                const sizeMb = voice.sizeBytes > 0 ? `${Math.round(voice.sizeBytes / (1024 * 1024))} МБ` : '';
+                return (
+                  <button
+                    key={voice.id}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSelectPiperVoice(voice.id);
+                    }}
+                    data-testid="chat-piper-voice-option"
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-cyan-400/18 border-cyan-300/40 text-cyan-100'
+                        : 'bg-white/[0.03] hover:bg-white/[0.09] border-white/10 text-white/80'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{voice.label}</div>
+                      <div className="text-[10px] text-white/45 truncate">
+                        {isCached ? 'Сохранено локально' : sizeMb ? `Загрузится ~${sizeMb}` : 'Загрузится при нажатии'}
+                      </div>
+                    </div>
+                    {isSelected && <Check className="w-3.5 h-3.5 text-cyan-200 shrink-0" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* In-app clear history confirmation banner (no window.confirm) */}
         {confirmClearOpen && (
@@ -631,7 +777,39 @@ export function ChatDrawer({
           <div ref={scrollEndRef} />
         </div>
 
-        {/* Inline notices (TTS missing voice / dictation error / send error) */}
+        {/* Compact Piper TTS model download / initialization progress bar */}
+        {(piperStatus.phase === 'downloading' || piperStatus.phase === 'initializing') && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="chat-piper-progress"
+            className="shrink-0 relative z-20 px-3 pt-2"
+          >
+            <div className="px-3 py-2 rounded-xl bg-cyan-500/12 border border-cyan-300/30 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-cyan-100">
+                <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                  <Loader2 className="w-3 h-3 text-cyan-300 animate-spin shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    {piperStatus.message || `Подготовка голоса ${piperStatus.voiceLabel || 'Piper'}...`}
+                  </span>
+                </span>
+                <span className="tabular-nums font-semibold text-cyan-200 shrink-0">
+                  {piperStatus.phase === 'initializing' ? 'ONNX' : `${piperStatus.percent}%`}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-[width] duration-150 ease-out"
+                  style={{
+                    width: `${piperStatus.phase === 'initializing' ? 100 : Math.max(4, piperStatus.percent)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Inline notices (TTS error / dictation error / send error) */}
         {(ttsNotice || dictationError || errorMessage) && (
           <div className="shrink-0 relative z-20 px-3 pt-2 space-y-1.5">
             {ttsNotice && (

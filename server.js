@@ -3,6 +3,7 @@ import "dotenv/config";
 import fs3 from "node:fs";
 import http from "node:http";
 import path3 from "node:path";
+import { Readable } from "node:stream";
 import express from "express";
 
 // src/shared/providerQuota.ts
@@ -4233,6 +4234,117 @@ function toPurchaseLedgerItems(orders) {
     minutesAdded: Math.max(0, Number(o.minutes) || 0),
     timestamp: typeof o.paidAt === "number" && Number.isFinite(o.paidAt) && o.paidAt > 0 ? o.paidAt : o.createdAt
   })).sort((a, b) => b.timestamp - a.timestamp);
+}
+
+// src/utils/piperCatalog.ts
+var PIPER_RELEASE_API_URL = "https://api.github.com/repos/aikongmeme-droid/nova-voices./releases/tags/v1";
+var PIPER_RELEASE_DOWNLOAD_BASE = "https://github.com/aikongmeme-droid/nova-voices./releases/download/v1/";
+var PIPER_FALLBACK_VOICE_ID = "ru_RU-natasha-medium";
+var PIPER_VOICE_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
+var PIPER_ASSET_FILENAME_REGEX = /^[A-Za-z0-9._-]+\.(onnx|onnx\.json)$/;
+function isValidPiperAssetName(name) {
+  const clean = String(name || "").trim();
+  if (!clean || clean.length > 160) return false;
+  if (clean.includes("..") || clean.includes("/") || clean.includes("\\")) return false;
+  return PIPER_ASSET_FILENAME_REGEX.test(clean);
+}
+function buildPiperFallbackAssetUrl(fileName) {
+  return `${PIPER_RELEASE_DOWNLOAD_BASE}${encodeURIComponent(fileName)}`;
+}
+function parseVoiceMetadataFromId(id) {
+  const cleanId = String(id || "").trim();
+  const match = cleanId.match(/^([a-z]{2,3}[_-][A-Z]{2})-(.+)-([a-z_]+)$/i);
+  if (match) {
+    const rawLocale = match[1].replace("_", "-");
+    const parts = rawLocale.split("-");
+    const baseLang2 = parts[0].toLowerCase();
+    const region = (parts[1] || "").toUpperCase();
+    const lang2 = region ? `${baseLang2}-${region}` : baseLang2;
+    const rawName = match[2].replace(/[_-]+/g, " ").trim();
+    const name2 = rawName.split(/\s+/).map((w) => w ? w[0].toUpperCase() + w.slice(1) : "").join(" ");
+    const quality = match[3].toLowerCase();
+    const label = `${name2 || cleanId} \xB7 ${baseLang2.toUpperCase()} (${quality})`;
+    return { lang: lang2, baseLang: baseLang2, name: name2 || cleanId, quality, label };
+  }
+  const fallbackBaseMatch = cleanId.match(/^([a-z]{2,3})[-_]/i);
+  const baseLang = fallbackBaseMatch ? fallbackBaseMatch[1].toLowerCase() : "ru";
+  const lang = baseLang === "ru" ? "ru-RU" : baseLang === "en" ? "en-US" : baseLang;
+  const name = cleanId.replace(/[_-]+/g, " ").trim().split(/\s+/).map((w) => w ? w[0].toUpperCase() + w.slice(1) : "").join(" ");
+  return {
+    lang,
+    baseLang,
+    name: name || cleanId,
+    quality: "custom",
+    label: `${name || cleanId} \xB7 ${baseLang.toUpperCase()}`
+  };
+}
+function pairPiperReleaseAssets(assets) {
+  if (!Array.isArray(assets) || assets.length === 0) return [];
+  const onnxMap = /* @__PURE__ */ new Map();
+  const configMap = /* @__PURE__ */ new Map();
+  for (const asset of assets) {
+    if (!asset || typeof asset.name !== "string") continue;
+    const name = asset.name.trim();
+    if (!isValidPiperAssetName(name)) continue;
+    if (name.endsWith(".onnx.json")) {
+      const id = name.slice(0, -".onnx.json".length);
+      if (id) configMap.set(id, asset);
+    } else if (name.endsWith(".onnx")) {
+      const id = name.slice(0, -".onnx".length);
+      if (id) onnxMap.set(id, asset);
+    }
+  }
+  const voices = [];
+  for (const [id, onnxAsset] of onnxMap.entries()) {
+    const configAsset = configMap.get(id);
+    if (!configAsset) continue;
+    const onnxName = String(onnxAsset.name || `${id}.onnx`).trim();
+    const configName = String(configAsset.name || `${id}.onnx.json`).trim();
+    const onnxUrl = typeof onnxAsset.browser_download_url === "string" && onnxAsset.browser_download_url.startsWith("https://") ? onnxAsset.browser_download_url : buildPiperFallbackAssetUrl(onnxName);
+    const configUrl = typeof configAsset.browser_download_url === "string" && configAsset.browser_download_url.startsWith("https://") ? configAsset.browser_download_url : buildPiperFallbackAssetUrl(configName);
+    const sizeBytes = (typeof onnxAsset.size === "number" && Number.isFinite(onnxAsset.size) && onnxAsset.size > 0 ? onnxAsset.size : 0) + (typeof configAsset.size === "number" && Number.isFinite(configAsset.size) && configAsset.size > 0 ? configAsset.size : 0);
+    const meta = parseVoiceMetadataFromId(id);
+    voices.push({
+      id,
+      label: meta.label,
+      name: meta.name,
+      lang: meta.lang,
+      baseLang: meta.baseLang,
+      quality: meta.quality,
+      onnxName,
+      configName,
+      onnxUrl,
+      configUrl,
+      sizeBytes
+    });
+  }
+  return voices.sort((a, b) => {
+    if (a.id === PIPER_FALLBACK_VOICE_ID && b.id !== PIPER_FALLBACK_VOICE_ID) return -1;
+    if (b.id === PIPER_FALLBACK_VOICE_ID && a.id !== PIPER_FALLBACK_VOICE_ID) return 1;
+    const langCmp = a.baseLang.localeCompare(b.baseLang);
+    if (langCmp !== 0) return langCmp;
+    return a.label.localeCompare(b.label);
+  });
+}
+function getFallbackPiperVoices() {
+  const onnxName = `${PIPER_FALLBACK_VOICE_ID}.onnx`;
+  const configName = `${PIPER_FALLBACK_VOICE_ID}.onnx.json`;
+  const meta = parseVoiceMetadataFromId(PIPER_FALLBACK_VOICE_ID);
+  return [
+    {
+      id: PIPER_FALLBACK_VOICE_ID,
+      label: meta.label,
+      name: meta.name,
+      lang: meta.lang,
+      baseLang: meta.baseLang,
+      quality: meta.quality,
+      onnxName,
+      configName,
+      onnxUrl: buildPiperFallbackAssetUrl(onnxName),
+      configUrl: buildPiperFallbackAssetUrl(configName),
+      sizeBytes: 63228189
+    }
+  ];
 }
 
 // server/db.ts
@@ -8592,6 +8704,119 @@ async function startServer() {
       telemetry: getProviderTelemetrySnapshot(),
       videosCount: NOVA_EMOTION_CATALOG.length
     });
+  });
+  let piperCatalogCache = null;
+  const PIPER_SERVER_CACHE_MS = 5 * 60 * 1e3;
+  app.get("/api/piper-voices", async (req, res) => {
+    const force = req.query.force === "1";
+    const now = Date.now();
+    if (!force && piperCatalogCache && now - piperCatalogCache.fetchedAt < PIPER_SERVER_CACHE_MS) {
+      res.setHeader("Cache-Control", "public, max-age=300");
+      res.json({
+        ok: true,
+        source: piperCatalogCache.source,
+        fetchedAt: piperCatalogCache.fetchedAt,
+        voices: piperCatalogCache.voices
+      });
+      return;
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8e3);
+      try {
+        const ghRes = await fetch(PIPER_RELEASE_API_URL, {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "Nova-AI-Piper-Catalog"
+          },
+          signal: controller.signal
+        });
+        if (ghRes.ok) {
+          const data = await ghRes.json();
+          const paired = pairPiperReleaseAssets(data?.assets);
+          if (paired.length > 0) {
+            piperCatalogCache = { fetchedAt: now, voices: paired, source: "github-api" };
+            res.setHeader("Cache-Control", "public, max-age=300");
+            res.json({
+              ok: true,
+              source: "github-api",
+              fetchedAt: now,
+              voices: paired
+            });
+            return;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+    }
+    const fallbackVoices = piperCatalogCache?.voices?.length ? piperCatalogCache.voices : getFallbackPiperVoices();
+    res.setHeader("Cache-Control", "public, max-age=60");
+    res.json({
+      ok: true,
+      source: "fallback",
+      fetchedAt: now,
+      voices: fallbackVoices
+    });
+  });
+  app.get("/api/piper-asset/:filename", async (req, res) => {
+    const rawName = String(req.params.filename || "").trim();
+    if (!isValidPiperAssetName(rawName)) {
+      res.status(400).json({ ok: false, error: "Invalid Piper voice asset filename." });
+      return;
+    }
+    const targetUrl = buildPiperFallbackAssetUrl(rawName);
+    const controller = new AbortController();
+    req.on("close", () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: "GET",
+        redirect: "follow",
+        headers: {
+          "User-Agent": "Nova-AI-Piper-Asset-Proxy"
+        },
+        signal: controller.signal
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status === 404 ? 404 : 502).json({
+          ok: false,
+          error: `Upstream asset returned HTTP ${upstream.status}`
+        });
+        return;
+      }
+      const contentType = rawName.endsWith(".json") ? "application/json; charset=utf-8" : "application/octet-stream";
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      const contentLength = upstream.headers.get("content-length");
+      if (contentLength) {
+        res.setHeader("Content-Length", contentLength);
+      }
+      const nodeStream = Readable.fromWeb(upstream.body);
+      nodeStream.on("error", () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.destroy();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (controller.signal.aborted) {
+        if (!res.headersSent) res.status(499).end();
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to fetch Piper voice asset."
+      });
+    }
   });
   app.get("/api/models/check", async (req, res) => {
     try {

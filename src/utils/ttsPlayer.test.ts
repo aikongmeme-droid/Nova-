@@ -58,97 +58,40 @@ test('splitIntoChunks strips markdown and splits long sentences safely', () => {
   assert.ok(chunks.every((c) => c.length <= 50));
 });
 
-test('toggleSpeakMessage starts, stops on re-click, switches messages, and reports errors cleanly', async () => {
-  const origWindow = (globalThis as Record<string, unknown>).window;
-  const origUtterance = (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
+test('toggleSpeakMessage never emits unsupported speechSynthesis error and handles stop cleanly', async () => {
+  const { loadVoices } = await import('./ttsPlayer');
+  assert.deepEqual(await loadVoices(50), []);
 
+  const origWindow = (globalThis as Record<string, unknown>).window;
   try {
-    // Unsupported device path
     delete (globalThis as Record<string, unknown>).window;
-    const errEvents: SpeakStateChangePayload[] = [];
+    const events: SpeakStateChangePayload[] = [];
     await toggleSpeakMessage({
       messageId: 'm0',
-      text: 'Hello',
-      onStateChange: (p) => errEvents.push(p),
+      text: 'Привет!',
+      onStateChange: (p) => events.push(p),
     });
-    assert.equal(errEvents[0]?.status, 'error');
+    assert.equal(events[0]?.status, 'speaking');
+    assert.equal(events[events.length - 1]?.status, 'error');
+    assert.equal(
+      events[events.length - 1]?.error?.includes('Speech synthesis is not supported'),
+      false
+    );
 
-    // Supported device path
-    const spoken: Array<{ text: string; voice?: string; lang: string }> = [];
-    let pendingFinish: Array<() => void> = [];
-    class FakeUtterance {
-      public text: string;
-      public lang = '';
-      public voice: { name: string } | null = null;
-      public rate = 1;
-      public pitch = 1;
-      public onend: (() => void) | null = null;
-      public onerror: (() => void) | null = null;
-      constructor(text: string) {
-        this.text = text;
-      }
-    }
-    (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = FakeUtterance;
-    (globalThis as Record<string, unknown>).window = {
-      speechSynthesis: {
-        paused: false,
-        getVoices: () => [
-          { name: 'David', lang: 'en-US' },
-          { name: 'Samantha', lang: 'en-US' },
-        ],
-        addEventListener: () => {},
-        removeEventListener: () => {},
-        resume: () => {},
-        cancel: () => {
-          const callbacks = [...pendingFinish];
-          pendingFinish = [];
-          callbacks.forEach((fn) => fn());
-        },
-        speak: (u: FakeUtterance) => {
-          spoken.push({ text: u.text, voice: u.voice?.name, lang: u.lang });
-          const done = () => u.onend?.();
-          pendingFinish.push(done);
-          setTimeout(done, 15);
-        },
-      },
-    };
-
-    const events1: SpeakStateChangePayload[] = [];
-    const p1 = toggleSpeakMessage({
-      messageId: 'm1',
-      text: 'Hello. Nice to meet you!',
-      onStateChange: (p) => events1.push(p),
-    });
-    await p1;
-    assert.equal(events1[0]?.status, 'speaking');
-    assert.equal(events1[events1.length - 1]?.status, 'idle');
-    assert.deepEqual(spoken, [
-      { text: 'Hello.', voice: 'Samantha', lang: 'en-US' },
-      { text: 'Nice to meet you!', voice: 'Samantha', lang: 'en-US' },
-    ]);
-
-    // Switching mid-speech stops m2 immediately and plays m3
-    const p2 = toggleSpeakMessage({
-      messageId: 'm2',
-      text: 'Long sentence that gets stopped.',
-    });
-    const events3: SpeakStateChangePayload[] = [];
+    // Empty message returns cleanly to idle without error
+    const emptyEvents: SpeakStateChangePayload[] = [];
     await toggleSpeakMessage({
-      messageId: 'm3',
-      text: 'New message.',
-      onStateChange: (p) => events3.push(p),
+      messageId: 'm-empty',
+      text: '   ',
+      onStateChange: (p) => emptyEvents.push(p),
     });
-    await p2;
-    assert.equal(events3[0]?.status, 'speaking');
-    assert.equal(events3[events3.length - 1]?.status, 'idle');
+    assert.equal(emptyEvents[emptyEvents.length - 1]?.status, 'idle');
 
-    // Explicit stop resets state cleanly
+    // Re-click / explicit stop resets cleanly
     stopSpeaking();
   } finally {
     stopSpeaking();
     if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
     else (globalThis as Record<string, unknown>).window = origWindow;
-    if (origUtterance === undefined) delete (globalThis as Record<string, unknown>).SpeechSynthesisUtterance;
-    else (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
   }
 });

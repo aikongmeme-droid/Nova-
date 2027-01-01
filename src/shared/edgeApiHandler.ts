@@ -63,6 +63,14 @@ import {
   verifyInvoicePayloadSignature,
 } from './telegramStars';
 import {
+  PIPER_RELEASE_API_URL,
+  buildPiperFallbackAssetUrl,
+  getFallbackPiperVoices,
+  isValidPiperAssetName,
+  pairPiperReleaseAssets,
+  type GitHubReleaseAsset,
+} from '../utils/piperCatalog';
+import {
   AI_MAX_OUTPUT_TOKENS,
   CLOUDFLARE_AI_MAX_TOKENS,
   CLOUDFLARE_AI_TTS_MODEL,
@@ -2980,6 +2988,83 @@ export async function handleEdgeApiRequest(
       activeCooldowns: getActiveAiCooldowns(),
       telemetry,
     });
+  }
+
+  if (pathname === '/api/piper-voices' && request.method === 'GET') {
+    const now = Date.now();
+    try {
+      const ghRes = await fetch(PIPER_RELEASE_API_URL, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Nova-AI-Piper-Catalog',
+        },
+      });
+      if (ghRes.ok) {
+        const data = (await ghRes.json()) as { assets?: GitHubReleaseAsset[] };
+        const paired = pairPiperReleaseAssets(data?.assets);
+        if (paired.length > 0) {
+          return edgeJsonResponse({
+            ok: true,
+            source: 'github-api',
+            fetchedAt: now,
+            voices: paired,
+          });
+        }
+      }
+    } catch {
+      // Fall back to direct ru_RU-natasha-medium URLs
+    }
+    return edgeJsonResponse({
+      ok: true,
+      source: 'fallback',
+      fetchedAt: now,
+      voices: getFallbackPiperVoices(),
+    });
+  }
+
+  if (pathname.startsWith('/api/piper-asset/') && request.method === 'GET') {
+    const rawSegment = pathname.slice('/api/piper-asset/'.length);
+    let fileName = rawSegment;
+    try {
+      fileName = decodeURIComponent(rawSegment).trim();
+    } catch {
+      return edgeJsonResponse({ ok: false, error: 'Invalid Piper asset encoding.' }, 400);
+    }
+    if (!isValidPiperAssetName(fileName)) {
+      return edgeJsonResponse({ ok: false, error: 'Invalid Piper voice asset filename.' }, 400);
+    }
+    try {
+      const upstream = await fetch(buildPiperFallbackAssetUrl(fileName), {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Nova-AI-Piper-Asset-Proxy' },
+      });
+      if (!upstream.ok || !upstream.body) {
+        return edgeJsonResponse(
+          { ok: false, error: `Upstream asset returned HTTP ${upstream.status}` },
+          upstream.status === 404 ? 404 : 502
+        );
+      }
+      const headers = new Headers();
+      headers.set(
+        'Content-Type',
+        fileName.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream'
+      );
+      headers.set('Cache-Control', 'public, max-age=86400');
+      headers.set('Access-Control-Allow-Origin', '*');
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) headers.set('Content-Length', contentLength);
+      return new Response(upstream.body, { status: 200, headers });
+    } catch (err) {
+      return edgeJsonResponse(
+        {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to fetch Piper voice asset.',
+        },
+        502
+      );
+    }
   }
 
   if (pathname === '/api/models/check' && request.method === 'GET') {

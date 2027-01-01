@@ -3,6 +3,11 @@
 // continuous phone-like mic pause/resume (300ms), and zero external worker/CORS dependencies.
 
 import { detectLanguage } from './novaFastVoice';
+import {
+  loadPiperVoiceCatalog,
+  speakWithPiper,
+  stopPiperSpeaking,
+} from './piperTtsEngine';
 
 export const FEMALE_PATTERNS: readonly string[] = [
   'female', 'woman', 'girl', 'zira', 'aria', 'jenny', 'ava', 'sonia', 'libby',
@@ -57,6 +62,7 @@ export interface NovaWebViewSpeakResult {
   aborted: boolean;
   source: 'local' | 'native' | 'text';
   lang: string;
+  error?: string;
 }
 
 interface SpeakGroupTracker {
@@ -103,7 +109,7 @@ export function detectWebViewLang(text: string, fallbackLang?: string): string {
 }
 
 export class NovaWebViewVoice {
-  public synth: SpeechSynthesis | null;
+  public synth: null = null;
   public voices: SpeechSynthesisVoice[] = [];
   public queue: NovaWebViewVoiceQueueItem[] = [];
   public speaking = false;
@@ -112,126 +118,22 @@ export class NovaWebViewVoice {
   public currentTimer: ReturnType<typeof setTimeout> | null = null;
   public onState: (isPlaying: boolean) => void = () => {};
   private runId = 0;
-  private nextGroupId = 1;
-  private groups = new Map<number, SpeakGroupTracker>();
   private micResumeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor() {
-    this.synth =
-      typeof window !== 'undefined' && 'speechSynthesis' in window
-        ? window.speechSynthesis
-        : null;
-    if (this.synth) {
-      this._refreshVoices();
-      try {
-        this.synth.onvoiceschanged = () => this._refreshVoices();
-      } catch {
-        // ignore WebView readonly handler restrictions
-      }
-      setTimeout(() => this._refreshVoices(), 300);
-      setTimeout(() => this._refreshVoices(), 1200);
-    }
-  }
-
   public _refreshVoices(): void {
-    if (!this.synth) return;
-    try {
-      this.voices = this.synth.getVoices() || [];
-    } catch {
-      // ignore WebView voice query failures
-    }
-  }
-
-  private _waitForVoices(timeoutMs = 250): Promise<SpeechSynthesisVoice[]> {
-    this._refreshVoices();
-    if (!this.synth || this.voices.length > 0) {
-      return Promise.resolve(this.voices);
-    }
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this._refreshVoices();
-        try {
-          this.synth?.removeEventListener?.('voiceschanged', finish);
-        } catch {
-          // ignore
-        }
-        resolve(this.voices);
-      };
-      try {
-        this.synth?.addEventListener?.('voiceschanged', finish);
-      } catch {
-        finish();
-        return;
-      }
-      const timer = setTimeout(finish, timeoutMs);
-    });
+    // No OS speechSynthesis dependency — Piper voices are loaded dynamically from GitHub Release v1.
   }
 
   public unlock(): void {
     if (this.unlocked) return;
     this.unlocked = true;
-    if (!this.synth || typeof SpeechSynthesisUtterance === 'undefined') return;
-    try {
-      if (this.synth.paused) {
-        this.synth.resume();
-      }
-      const u = new SpeechSynthesisUtterance(' ');
-      u.volume = 0;
-      this.synth.speak(u);
-      this.synth.cancel();
-    } catch {
-      // ignore unlock errors
-    }
+    void loadPiperVoiceCatalog(false).catch(() => {
+      // fallback handled inside loadPiperVoiceCatalog
+    });
   }
 
-  public pickFemaleVoice(lang: string): SpeechSynthesisVoice | null {
-    this._refreshVoices();
-    if (!this.voices.length) return null;
-    // Strictly exclude male-identified voices from ever being selected
-    const nonMaleVoices = this.voices.filter((v) => !isLikelyMaleVoice(v));
-    if (!nonMaleVoices.length) return null;
-
-    const target = String(lang || 'en-US').toLowerCase();
-    const prefix = target.split('-')[0];
-    const exactFemale = nonMaleVoices.filter(
-      (v) => (v.lang || '').toLowerCase() === target && isLikelyFemaleVoice(v)
-    );
-    const prefixFemale = nonMaleVoices.filter(
-      (v) => (v.lang || '').toLowerCase().startsWith(prefix) && isLikelyFemaleVoice(v)
-    );
-    const exactAny = nonMaleVoices.filter((v) => (v.lang || '').toLowerCase() === target);
-    const prefixAny = nonMaleVoices.filter((v) => (v.lang || '').toLowerCase().startsWith(prefix));
-    const anyFemale = nonMaleVoices.filter((v) => isLikelyFemaleVoice(v));
-
-    const pool = exactFemale.length
-      ? exactFemale
-      : prefixFemale.length
-        ? prefixFemale
-        : exactAny.length
-          ? exactAny
-          : prefixAny.length
-            ? prefixAny
-            : anyFemale.length
-              ? anyFemale
-              : nonMaleVoices;
-
-    const score = (v: SpeechSynthesisVoice): number => {
-      const n = `${v.name || ''} ${v.voiceURI || ''}`.toLowerCase();
-      const vl = (v.lang || '').toLowerCase();
-      let s = 0;
-      if (vl === target) s += 30;
-      else if (vl.startsWith(prefix)) s += 15;
-      if (isLikelyFemaleVoice(v)) s += 70;
-      if (ROBOTIC_PATTERNS.some((p) => n.includes(p))) s -= 50;
-      if (v.localService) s += 10;
-      return s;
-    };
-
-    return [...pool].sort((a, b) => score(b) - score(a))[0] || null;
+  public pickFemaleVoice(_lang: string): SpeechSynthesisVoice | null {
+    return null;
   }
 
   public splitText(text: string): string[] {
@@ -256,25 +158,7 @@ export class NovaWebViewVoice {
       clearTimeout(this.micResumeTimer);
       this.micResumeTimer = null;
     }
-
-    const pending = Array.from(this.groups.values());
-    this.groups.clear();
-    for (const grp of pending) {
-      grp.onDone?.({
-        played: grp.playedAny,
-        aborted: true,
-        source: grp.source,
-        lang: grp.lang,
-      });
-    }
-
-    try {
-      if (this.synth && (this.synth.speaking || this.synth.pending)) {
-        this.synth.cancel();
-      }
-    } catch {
-      // ignore cancel errors
-    }
+    stopPiperSpeaking();
     this.onState(false);
   }
 
@@ -292,8 +176,8 @@ export class NovaWebViewVoice {
   ): Promise<NovaWebViewSpeakResult> {
     this.unlock();
     const finalLang = detectWebViewLang(text, lang);
-    const chunks = this.splitText(text);
-    if (!chunks.length) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
       this._resumeMic();
       return { played: false, aborted: false, source: 'text', lang: finalLang };
     }
@@ -305,28 +189,54 @@ export class NovaWebViewVoice {
       return { played: false, aborted: true, source: 'text', lang: finalLang };
     }
 
-    // Brief async voice discovery so female voices load on first WebView speak
-    if (this.synth && this.voices.length === 0) {
-      await this._waitForVoices(250);
-    }
-    if (myRunId !== this.runId || (options?.shouldContinue && !options.shouldContinue())) {
-      return { played: false, aborted: true, source: 'text', lang: finalLang };
-    }
+    this.speaking = true;
+    this.onState(true);
+    this._pauseMic();
 
-    return new Promise<NovaWebViewSpeakResult>((resolve) => {
-      const groupId = this.nextGroupId++;
-      this.groups.set(groupId, {
-        total: chunks.length,
-        done: 0,
-        playedAny: false,
+    try {
+      const result = await speakWithPiper({
+        text: cleanText,
+        lang: finalLang,
+        shouldContinue: () =>
+          myRunId === this.runId && (options?.shouldContinue ? options.shouldContinue() : true),
+        onProgress: options?.onProgress,
+      });
+
+      if (myRunId !== this.runId) {
+        return {
+          played: result.played,
+          aborted: true,
+          source: result.source,
+          lang: result.lang || finalLang,
+          error: result.error,
+        };
+      }
+
+      this.speaking = false;
+      this.onState(false);
+      this._resumeMic();
+
+      return {
+        played: result.played,
+        aborted: result.aborted,
+        source: result.source,
+        lang: result.lang || finalLang,
+        error: result.error,
+      };
+    } catch (err) {
+      if (myRunId === this.runId) {
+        this.speaking = false;
+        this.onState(false);
+        this._resumeMic();
+      }
+      return {
+        played: false,
+        aborted: myRunId !== this.runId,
         source: 'text',
         lang: finalLang,
-        onProgress: options?.onProgress,
-        onDone: resolve,
-      });
-      this.queue = chunks.map((t) => ({ text: t, lang: finalLang, groupId }));
-      this._next(myRunId);
-    });
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   public _pauseMic(): void {
@@ -386,139 +296,6 @@ export class NovaWebViewVoice {
       // ignore native bridge failures
     }
     return false;
-  }
-
-  private _finishChunk(
-    groupId: number,
-    played: boolean,
-    source: 'local' | 'native' | 'text',
-    myRunId: number
-  ): void {
-    if (myRunId !== this.runId) return;
-    const grp = this.groups.get(groupId);
-    if (grp) {
-      grp.done += 1;
-      if (played) {
-        grp.playedAny = true;
-        grp.source = source;
-      }
-      grp.onProgress?.(Math.min(1, grp.done / grp.total));
-      if (grp.done >= grp.total) {
-        this.groups.delete(groupId);
-        grp.onDone?.({
-          played: grp.playedAny,
-          aborted: false,
-          source: grp.playedAny ? grp.source : 'text',
-          lang: grp.lang,
-        });
-      }
-    }
-    this._next(myRunId);
-  }
-
-  public _next(expectedRunId?: number): void {
-    const myRunId = expectedRunId ?? this.runId;
-    if (myRunId !== this.runId) return;
-
-    const item = this.queue.shift();
-    if (!item) {
-      this.speaking = false;
-      if (this.currentTimer !== null) {
-        clearTimeout(this.currentTimer);
-        this.currentTimer = null;
-      }
-      this.onState(false);
-      this._resumeMic();
-      return;
-    }
-
-    this.speaking = true;
-    this.onState(true);
-    this._pauseMic();
-
-    const fallbackMs = Math.min(Math.max(2500, item.text.length * 110), 15000);
-    if (this.currentTimer !== null) {
-      clearTimeout(this.currentTimer);
-    }
-
-    let chunkSettled = false;
-    let chunkStarted = false;
-    const settle = (played: boolean, source: 'local' | 'native' | 'text') => {
-      if (chunkSettled || myRunId !== this.runId) return;
-      chunkSettled = true;
-      if (this.currentTimer !== null) {
-        clearTimeout(this.currentTimer);
-        this.currentTimer = null;
-      }
-      this._finishChunk(item.groupId, played, source, myRunId);
-    };
-
-    const selectedVoice = this.synth && this.voices.length > 0
-      ? this.pickFemaleVoice(item.lang)
-      : null;
-
-    if (!this.synth || this.voices.length === 0 || !selectedVoice) {
-      if (this._nativeSpeak(item.text, item.lang)) {
-        this.currentTimer = setTimeout(() => settle(true, 'native'), fallbackMs);
-        return;
-      }
-      if (this.synth && this.voices.length > 0 && !selectedVoice) {
-        // Only male-identified voices exist on this device — exclude them strictly.
-        settle(false, 'text');
-        return;
-      }
-    }
-
-    if (!this.synth || typeof SpeechSynthesisUtterance === 'undefined') {
-      settle(false, 'text');
-      return;
-    }
-
-    this.currentTimer = setTimeout(() => settle(chunkStarted, chunkStarted ? 'local' : 'text'), fallbackMs);
-
-    try {
-      if (this.synth.paused) {
-        this.synth.resume();
-      }
-      if (this.synth.speaking || this.synth.pending) {
-        this.synth.cancel();
-      }
-      const u = new SpeechSynthesisUtterance(item.text);
-      const voice = selectedVoice;
-      u.lang = voice?.lang || item.lang;
-      if (voice) u.voice = voice;
-      u.rate = 1.0;
-      u.pitch = 1.08;
-      u.onstart = () => {
-        chunkStarted = true;
-      };
-      u.onend = () => settle(true, 'local');
-      u.onerror = () => {
-        if (this._nativeSpeak(item.text, item.lang)) {
-          settle(true, 'native');
-        } else {
-          settle(chunkStarted, chunkStarted ? 'local' : 'text');
-        }
-      };
-      setTimeout(() => {
-        if (chunkSettled || myRunId !== this.runId || !this.speaking) return;
-        try {
-          this.synth?.speak(u);
-        } catch {
-          if (this._nativeSpeak(item.text, item.lang)) {
-            settle(true, 'native');
-          } else {
-            settle(false, 'text');
-          }
-        }
-      }, 30);
-    } catch {
-      if (this._nativeSpeak(item.text, item.lang)) {
-        settle(true, 'native');
-      } else {
-        settle(false, 'text');
-      }
-    }
   }
 }
 

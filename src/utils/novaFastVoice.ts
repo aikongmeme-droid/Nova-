@@ -1,52 +1,18 @@
 // novaFastVoice.ts
-// 100% локальная озвучка в браузере пользователя (speechSynthesis).
-// Нагрузка на сервер: 0%. Выдерживает любую аудиторию.
-// Любой язык мира, приоритет женского голоса, мгновенный старт без задержек.
+// 100% локальная озвучка в браузере через Piper TTS (ONNX).
+// Без зависимости от window.speechSynthesis.
+
+import { loadPiperVoiceCatalog, speakWithPiper, stopPiperSpeaking } from "./piperTtsEngine";
 
 export interface InstantVoiceOptions {
   lang?: string; // можно не передавать — определится автоматически
-  rate?: number; // скорость речи (по умолчанию 1.03 — живее, как по телефону)
-  pitch?: number; // тон (по умолчанию 1.1 — мягкий женский оттенок)
+  rate?: number; // сохранено для совместимости интерфейса
+  pitch?: number; // сохранено для совместимости интерфейса
   onStart?: (source: "local" | "text") => void;
   onEnd?: (source: "local" | "text") => void;
   onMicResume?: () => void; // вызывается всегда, чтобы микрофон не зависал
 }
 
-const FEMALE_HINTS = [
-  "female", "woman", "girl", "samantha", "victoria", "karen", "moira", "tessa",
-  "aria", "ava", "emma", "jenny", "sonia", "libby", "natasha", "clara", "olivia",
-  "svetlana", "dariya", "elena", "anna", "maria", "sofia", "irina", "milena",
-  "katya", "yulia", "olga", "alena", "tatiana", "zira", "helena", "sabina",
-  "hortense", "amélie", "amelie", "pauline", "alice", "federica", "elsa",
-  "lucia", "monica", "paulina", "camila", "vitoria", "fernanda", "zofia",
-  "kyoko", "haruka", "ayumi", "yuna", "ji-min", "xiaoxiao", "mei-jia", "tingting",
-  "lekha", "neerja", "heera", "kanya", "yelda", "filiz", "laila", "salma",
-  "google русский", "google uk english female", "google us english",
-];
-
-const MALE_HINTS = [
-  "male", "man", "guy", "david", "mark", "ryan", "george", "daniel", "arthur",
-  "thomas", "james", "john", "alex", "dmitry", "pavel", "yuri", "maxim", "ivan",
-  "jorge", "diego", "carlos", "antoine", "henri", "luca", "matteo", "stefan",
-  "takeshi", "ichiro", "yunxi", "yunjian", "kangkang", "maged", "tarik",
-];
-
-const MALE_REGEX = new RegExp(`\\b(${MALE_HINTS.join("|")})\\b`, "i");
-const FEMALE_WORD_REGEX = /\bfemale\b/i;
-
-const ROBOTIC_HINTS = ["espeak", "festival", "mbrola", "flite"];
-
-function isLikelyMale(name: string): boolean {
-  return MALE_REGEX.test(name) && !FEMALE_WORD_REGEX.test(name);
-}
-
-function isLikelyFemale(name: string): boolean {
-  if (isLikelyMale(name)) return false;
-  const lower = name.toLowerCase();
-  return FEMALE_HINTS.some((h) => lower.includes(h));
-}
-
-let cachedVoices: SpeechSynthesisVoice[] = [];
 let currentRunId = 0;
 
 /**
@@ -130,139 +96,26 @@ export function detectLanguage(text: string): string {
   return "en-US";
 }
 
-function getVoicesFast(): Promise<SpeechSynthesisVoice[]> {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-    return Promise.resolve([]);
-  }
-  const now = window.speechSynthesis.getVoices();
-  if (now.length > 0) {
-    cachedVoices = now;
-    return Promise.resolve(now);
-  }
-  if (cachedVoices.length > 0) {
-    return Promise.resolve(cachedVoices);
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        cachedVoices = window.speechSynthesis.getVoices();
-        window.speechSynthesis.removeEventListener("voiceschanged", finish);
-      } catch {
-        // ignore listener cleanup errors
-      }
-      resolve(cachedVoices);
-    };
-    try {
-      window.speechSynthesis.addEventListener("voiceschanged", finish);
-    } catch {
-      finish();
-      return;
-    }
-    // Не ждём долго — максимум 250 мс, чтобы не было задержки
-    timer = setTimeout(finish, 250);
+/**
+ * Прогрев каталога голосов Piper из GitHub Release v1 при первом тапе.
+ */
+export function warmupVoice(): void {
+  if (typeof window === "undefined") return;
+  void loadPiperVoiceCatalog(false).catch(() => {
+    // fallback handled inside loadPiperVoiceCatalog
   });
 }
 
-function pickFemaleVoice(
-  voices: SpeechSynthesisVoice[],
-  lang: string
-): SpeechSynthesisVoice | null {
-  if (!voices.length) return null;
-  const nonMale = voices.filter((v) => !isLikelyMale(v.name || ""));
-  if (!nonMale.length) return null;
-
-  const target = lang.toLowerCase();
-  const base = target.split("-")[0];
-
-  const exactFemale = nonMale.filter(
-    (v) => v.lang.toLowerCase() === target && isLikelyFemale(v.name || "")
-  );
-  const prefixFemale = nonMale.filter(
-    (v) => v.lang.toLowerCase().startsWith(base) && isLikelyFemale(v.name || "")
-  );
-  const exactAny = nonMale.filter((v) => v.lang.toLowerCase() === target);
-  const prefixAny = nonMale.filter((v) => v.lang.toLowerCase().startsWith(base));
-  const anyFemale = nonMale.filter((v) => isLikelyFemale(v.name || ""));
-
-  const pool = exactFemale.length
-    ? exactFemale
-    : prefixFemale.length
-      ? prefixFemale
-      : exactAny.length
-        ? exactAny
-        : prefixAny.length
-          ? prefixAny
-          : anyFemale.length
-            ? anyFemale
-            : nonMale;
-
-  const score = (v: SpeechSynthesisVoice) => {
-    const name = (v.name || "").toLowerCase();
-    const vLang = v.lang.toLowerCase();
-    let s = 0;
-    if (vLang === target) s += 30;
-    else if (vLang.startsWith(base)) s += 15;
-    if (isLikelyFemale(v.name || "")) s += 60;
-    if (ROBOTIC_HINTS.some((h) => name.includes(h))) s -= 40;
-    if (v.localService) s += 10; // локальный голос стартует мгновенно
-    return s;
-  };
-
-  return [...pool].sort((a, b) => score(b) - score(a))[0] || null;
-}
-
-function splitToFastChunks(text: string): string[] {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return [];
-  // Режем по предложениям, чтобы Chrome/Android не обрезал длинный текст
-  return clean.match(/[^.!?…;\n]+[.!?…;\n]*/g)?.map((c) => c.trim()).filter(Boolean) || [clean];
-}
-
 /**
- * Прогрев голосов при первом клике/тапе пользователя.
- * Вызови один раз в обработчике кнопки микрофона.
- */
-export function warmupVoice(): void {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-  try {
-    cachedVoices = window.speechSynthesis.getVoices();
-    if (window.speechSynthesis.paused) {
-      window.speechSynthesis.resume();
-    }
-    const silent = new SpeechSynthesisUtterance(" ");
-    silent.volume = 0;
-    window.speechSynthesis.speak(silent);
-  } catch {
-    // игнорируем
-  }
-}
-
-/**
- * Мгновенно остановить текущую речь (например, когда пользователь начал говорить).
+ * Мгновенно остановить текущую речь Piper.
  */
 export function stopAllVoice(): void {
   currentRunId++;
-  if (typeof window !== "undefined" && "speechSynthesis" in window) {
-    try {
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-        window.speechSynthesis.cancel();
-      }
-    } catch {
-      // игнорируем
-    }
-  }
+  stopPiperSpeaking();
 }
 
 /**
- * Главная функция озвучки: мгновенный локальный женский голос + текстовый финал.
+ * Главная функция озвучки: локальный Piper TTS (ONNX) + гарантированный возврат микрофона.
  */
 export async function speakInstant(
   text: string,
@@ -276,85 +129,31 @@ export async function speakInstant(
 
   stopAllVoice();
   const runId = currentRunId;
-
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-    options.onStart?.("text");
-    options.onEnd?.("text");
-    options.onMicResume?.();
-    return;
-  }
-
   const lang = options.lang || detectLanguage(cleanText);
-  const voices = await getVoicesFast();
-  if (runId !== currentRunId) return;
-
-  const voice = pickFemaleVoice(voices, lang);
-  const chunks = splitToFastChunks(cleanText);
-  if (chunks.length === 0) {
-    options.onStart?.("text");
-    options.onEnd?.("text");
-    options.onMicResume?.();
-    return;
-  }
-
-  let anyChunkSpoken = false;
-  options.onStart?.("local");
 
   try {
-    if (window.speechSynthesis.paused) {
-      try {
-        window.speechSynthesis.resume();
-      } catch {
-        // ignore resume restrictions
-      }
-    }
-
-    for (const chunk of chunks) {
-      if (runId !== currentRunId) break;
-      const chunkOk = await new Promise<boolean>((resolve) => {
-        const utter = new SpeechSynthesisUtterance(chunk);
-        utter.lang = voice?.lang || lang;
-        if (voice) utter.voice = voice;
-        utter.rate = options.rate ?? 1.03;
-        utter.pitch = options.pitch ?? 1.1;
-
-        let done = false;
-        let started = false;
-        const finish = (ok: boolean) => {
-          if (done) return;
-          done = true;
-          clearTimeout(watchdog);
-          resolve(ok);
-        };
-
-        utter.onstart = () => {
-          started = true;
-        };
-        utter.onend = () => finish(true);
-        utter.onerror = () => finish(started);
-
-        // Страховка: если браузер проглотил фразу, не держим микрофон вечно
-        const maxWait = Math.min(Math.max(chunk.length * 140, 2500), 15000);
-        const watchdog = setTimeout(() => finish(started), maxWait);
-
-        try {
-          window.speechSynthesis.speak(utter);
-        } catch {
-          finish(false);
+    const result = await speakWithPiper({
+      text: cleanText,
+      lang,
+      shouldContinue: () => runId === currentRunId,
+      onStart: () => {
+        if (runId === currentRunId) {
+          options.onStart?.("local");
         }
-      });
-      if (chunkOk) {
-        anyChunkSpoken = true;
-      }
-    }
+      },
+    });
 
     if (runId === currentRunId) {
-      const endSource: "local" | "text" = anyChunkSpoken ? "local" : "text";
-      options.onEnd?.(endSource);
+      const source: "local" | "text" = result.played ? "local" : "text";
+      if (!result.played) {
+        options.onStart?.("text");
+      }
+      options.onEnd?.(source);
       options.onMicResume?.();
     }
   } catch {
     if (runId === currentRunId) {
+      options.onStart?.("text");
       options.onEnd?.("text");
       options.onMicResume?.();
     }

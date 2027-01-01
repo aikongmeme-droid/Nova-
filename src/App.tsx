@@ -61,13 +61,12 @@ import {
 } from './utils/novaFastVoice';
 import {
   initNovaWebViewVoice,
-  type NovaWebViewSpeakResult,
 } from './utils/novaWebViewVoice';
-import { loadVoices } from './utils/ttsPlayer';
 import {
-  checkVoiceAvailability,
-  getInstallVoiceGuide,
-} from './utils/voiceAvailability';
+  loadPiperVoiceCatalog,
+  speakWithPiper,
+  stopPiperSpeaking,
+} from './utils/piperTtsEngine';
 import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
@@ -107,7 +106,7 @@ import {
   transitionVoiceLoopState,
 } from './utils/voiceStateMachine';
 
-type TtsSourceUsed = NovaWebViewSpeakResult['source'] | 'none';
+type TtsSourceUsed = 'local' | 'native' | 'text' | 'none';
 
 const ACTIVE_CALL_SYNC_INTERVAL_MS = 15_000;
 const BUFFER_SYNC_INTERVAL_MS = 240_000;
@@ -156,9 +155,6 @@ export default function App() {
   const [subtitleNeedsTapToHear, setSubtitleNeedsTapToHear] = useState<boolean>(false);
   const [canReplaySubtitle, setCanReplaySubtitle] = useState<boolean>(false);
   const [subtitleTtsError, setSubtitleTtsError] = useState<string | null>(null);
-  const [missingVoiceLang, setMissingVoiceLang] = useState<string | null>(null);
-  const [voiceGuideOpen, setVoiceGuideOpen] = useState<boolean>(false);
-  const [voiceRecheckNote, setVoiceRecheckNote] = useState<string | null>(null);
 
   const [chatDrawerOpen, setChatDrawerOpen] = useState<boolean>(false);
   const [starsModalOpen, setStarsModalOpen] = useState<boolean>(false);
@@ -564,8 +560,14 @@ export default function App() {
       activeTtsAbortRef.current.abort();
       activeTtsAbortRef.current = null;
     }
+    stopPiperSpeaking();
     stopAllVoice();
     window.novaVoice?.stop();
+  }, []);
+
+  // Preload dynamic Piper TTS voice catalog from GitHub Release v1 (24h localStorage cache).
+  useEffect(() => {
+    void loadPiperVoiceCatalog(false);
   }, []);
 
   useEffect(() => {
@@ -1164,7 +1166,7 @@ export default function App() {
     return () => window.clearTimeout(resetTimer);
   }, [refreshServerBillingState, secondsUntilDailyReset]);
 
-  // Local WebView female-only voice engine with pre-speak availability check & guaranteed mic resume
+  // Local browser Piper TTS (ONNX) with GitHub Release v1 discovery & guaranteed mic resume
   const tryPlayServerTtsFallback = useCallback(
     async (
       text: string,
@@ -1184,6 +1186,7 @@ export default function App() {
       activeTtsAbortRef.current = localAbort;
       const forwardAbort = () => {
         localAbort.abort();
+        stopPiperSpeaking();
         stopAllVoice();
         window.novaVoice?.stop();
       };
@@ -1192,41 +1195,30 @@ export default function App() {
       const targetLang =
         (language && language.trim().toLowerCase() !== 'auto' ? language.trim() : '') ||
         detectLanguage(text) ||
-        'en-US';
-      const voice = initNovaWebViewVoice();
+        'ru-RU';
       try {
-        const voices = await loadVoices(450);
-        const availability = checkVoiceAvailability(voices, targetLang);
-        const hasNativeBridge =
-          typeof window !== 'undefined' &&
-          (typeof window.AndroidTTS?.speak === 'function' ||
-            typeof window.webkit?.messageHandlers?.novaTTS?.postMessage === 'function');
-
-        if (!availability.hasAnyLangVoice && !hasNativeBridge) {
-          setMissingVoiceLang(targetLang);
-          setLastTtsProvider('text');
-          // Keep subtitles visible and never interrupt the live mic call loop
-          onProgress?.(1);
-          return false;
-        }
-        setMissingVoiceLang(null);
-
-        if (!voice) {
-          setLastTtsProvider('text');
-          return false;
-        }
         speechSyncRef.current.setExternalSpeaking(true);
-        const res = await voice.speak(text, targetLang, {
+        const res = await speakWithPiper({
+          text,
+          lang: targetLang,
           shouldContinue: () =>
             !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
           onProgress,
+          signal: localAbort.signal,
         });
         setLastTtsProvider(res.source);
-        if (!res.played && !res.aborted && !hasNativeBridge && !availability.hasAnyLangVoice) {
-          setMissingVoiceLang(targetLang);
+        if (!res.played && !res.aborted && res.error) {
+          lastTtsErrorRef.current = res.error;
+          setSubtitleTtsError(res.error);
         }
-        return !localAbort.signal.aborted && !res.aborted;
-      } catch {
+        return !localAbort.signal.aborted && !res.aborted && res.played;
+      } catch (err) {
+        const notice =
+          err instanceof Error
+            ? `Не удалось озвучить через Piper (${err.message}). Текст сохранён.`
+            : 'Не удалось загрузить локальный голос Piper. Текст сохранён.';
+        lastTtsErrorRef.current = notice;
+        setSubtitleTtsError(notice);
         setLastTtsProvider('text');
         return false;
       } finally {
@@ -2687,11 +2679,6 @@ export default function App() {
         needsTapToHear={subtitleNeedsTapToHear}
         canReplaySubtitle={canReplaySubtitle}
         ttsError={subtitleTtsError}
-        missingVoiceLang={missingVoiceLang}
-        onOpenVoiceGuide={() => {
-          setVoiceRecheckNote(null);
-          setVoiceGuideOpen(true);
-        }}
         fallbackRecording={fallbackRecording}
         fallbackSupported={isMediaRecorderFallbackSupported()}
         onReplaySubtitle={() => void handleReplaySubtitle()}
@@ -2793,88 +2780,6 @@ export default function App() {
           void refreshServerBillingState();
         }}
       />
-
-      {/* OS-specific voice download guide modal (only opens when user taps "Как скачать") */}
-      {voiceGuideOpen && missingVoiceLang && (() => {
-        const guide = getInstallVoiceGuide(missingVoiceLang);
-        return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={guide.title}
-            data-testid="voice-guide-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/72 backdrop-blur-md"
-            onClick={() => setVoiceGuideOpen(false)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm rounded-3xl bg-[#0c141f]/98 border border-amber-300/35 p-5 text-white shadow-[0_24px_64px_rgba(0,0,0,0.8)]"
-            >
-              <div className="flex items-start justify-between gap-3 mb-3">
-                <div>
-                  <h3 className="text-base font-semibold text-amber-200 leading-snug">
-                    {guide.title}
-                  </h3>
-                  <p className="text-[11px] text-white/55 mt-0.5">
-                    Субтитры и микрофон продолжают работать без остановки.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setVoiceGuideOpen(false)}
-                  aria-label="Закрыть инструкцию"
-                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white/80 hover:text-white inline-flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" aria-hidden="true" />
-                </button>
-              </div>
-              <ol className="space-y-2 text-[13px] text-white/88 leading-relaxed list-decimal list-inside mb-4">
-                {guide.steps.map((step, idx) => (
-                  <li key={idx}>{step}</li>
-                ))}
-              </ol>
-              {voiceRecheckNote && (
-                <p
-                  data-testid="voice-recheck-note"
-                  className="mb-3 px-3 py-2 rounded-xl bg-amber-500/12 border border-amber-300/30 text-xs text-amber-100"
-                >
-                  {voiceRecheckNote}
-                </p>
-              )}
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setVoiceGuideOpen(false)}
-                  className="min-h-[40px] px-4 rounded-full bg-white/10 hover:bg-white/18 text-xs font-medium text-white/85 cursor-pointer"
-                >
-                  Закрыть
-                </button>
-                <button
-                  type="button"
-                  data-testid="voice-guide-recheck-button"
-                  onClick={async () => {
-                    const voices = await loadVoices(800);
-                    const check = checkVoiceAvailability(voices, missingVoiceLang);
-                    if (check.hasAnyLangVoice) {
-                      setMissingVoiceLang(null);
-                      setVoiceRecheckNote(null);
-                      setVoiceGuideOpen(false);
-                      showMicPermissionToast(`Голос для ${missingVoiceLang} найден!`);
-                    } else {
-                      setVoiceRecheckNote(
-                        `Пакет для ${missingVoiceLang} пока не обнаружен. После установки перезагрузите страницу.`
-                      );
-                    }
-                  }}
-                  className="min-h-[40px] px-4 rounded-full bg-[#00FF66] hover:bg-emerald-300 text-[#03120b] text-xs font-bold cursor-pointer active:scale-95 transition-all"
-                >
-                  Проверить снова
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {/* Global tactile ripple animation on tap */}
       <TapRippleOverlay />

@@ -1,5 +1,7 @@
-// ttsPlayer.ts — Universal on-device female-only TTS player for any world language.
-// Never sends external TTS network requests; works reliably in mobile browsers & WebViews.
+// ttsPlayer.ts — Local Piper TTS (ONNX) player with language detection & pure helper exports.
+// ZERO dependency on window.speechSynthesis.
+
+import { speakWithPiper, stopPiperSpeaking } from './piperTtsEngine';
 
 export type SpeakMessageStatus = 'idle' | 'speaking' | 'error';
 
@@ -14,59 +16,16 @@ export interface ToggleSpeakMessageOptions {
   messageId: string;
   text: string;
   lang?: string;
+  voiceId?: string | null;
   onStateChange?: (payload: SpeakStateChangePayload) => void;
 }
 
 let activeMessageId: string | null = null;
-let isCancelled = false;
-let voicesCache: SpeechSynthesisVoice[] = [];
+let activeSpeakSeq = 0;
 
-// Preload voices asynchronously (critical for Chrome / Android / iOS WebView first click).
-export function loadVoices(timeoutMs = 800): Promise<SpeechSynthesisVoice[]> {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !window.speechSynthesis) {
-    return Promise.resolve([]);
-  }
-  const synth = window.speechSynthesis;
-  try {
-    const current = synth.getVoices();
-    if (current && current.length > 0) {
-      voicesCache = current;
-      return Promise.resolve(current);
-    }
-  } catch {
-    return Promise.resolve(voicesCache);
-  }
-
-  return new Promise<SpeechSynthesisVoice[]>((resolve) => {
-    let done = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        synth.removeEventListener?.('voiceschanged', finish);
-      } catch {
-        // ignore listener cleanup errors
-      }
-      try {
-        voicesCache = synth.getVoices() || [];
-      } catch {
-        voicesCache = [];
-      }
-      resolve(voicesCache);
-    };
-    try {
-      synth.addEventListener?.('voiceschanged', finish, { once: true });
-    } catch {
-      finish();
-      return;
-    }
-    timer = setTimeout(finish, timeoutMs);
-  });
+// Legacy export retained as a safe no-op returning [] (zero browser speechSynthesis dependency).
+export function loadVoices(_timeoutMs = 800): Promise<SpeechSynthesisVoice[]> {
+  return Promise.resolve([]);
 }
 
 // Auto-detect language from message text (all major scripts + Latin heuristics).
@@ -134,7 +93,6 @@ export function isLikelyFemale(voice: Pick<SpeechSynthesisVoice, 'name'>): boole
   return FEMALE_HINTS.some((f) => name.includes(f));
 }
 
-// Pick the best female voice for the target language without ever silently failing.
 export function pickFemaleVoice(
   voices: readonly SpeechSynthesisVoice[],
   langCode: string
@@ -146,26 +104,21 @@ export function pickFemaleVoice(
   const byBase = voices.filter((v) => (v.lang || '').toLowerCase().startsWith(baseLang));
   const candidates = exact.length ? exact : byBase;
 
-  // 1. Female voice matching target language
   const femaleMatch = candidates.find(isLikelyFemale);
   if (femaleMatch) return femaleMatch;
 
-  // 2. Any non-male voice matching target language
   const nonMaleMatch = candidates.find((v) => !isLikelyMale(v));
   if (nonMaleMatch) return nonMaleMatch;
 
-  // 3. Fallback: any female voice on the device (never pick a male voice when female exists)
   const femaleAny = voices.find(isLikelyFemale);
   if (femaleAny) return femaleAny;
 
-  // 4. Fallback: any non-male voice on the device
   const nonMaleAny = voices.find((v) => !isLikelyMale(v));
   if (nonMaleAny) return nonMaleAny;
 
   return null;
 }
 
-// Split long text into natural sentence chunks (prevents truncation/hangs on mobile WebViews).
 export function splitIntoChunks(text: string, maxLen = 180): string[] {
   const clean = (text || '')
     .replace(/[*_`#>~]+/g, ' ')
@@ -198,37 +151,18 @@ export function splitIntoChunks(text: string, maxLen = 180): string[] {
 }
 
 export function stopSpeaking(): void {
-  isCancelled = true;
+  activeSpeakSeq += 1;
   activeMessageId = null;
-  try {
-    if (typeof window !== 'undefined') {
-      window.speechSynthesis?.cancel();
-    }
-  } catch {
-    // safely ignore cancellation errors
-  }
+  stopPiperSpeaking();
 }
 
 export async function toggleSpeakMessage({
   messageId,
   text,
   lang,
+  voiceId,
   onStateChange,
 }: ToggleSpeakMessageOptions): Promise<void> {
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    !window.speechSynthesis ||
-    typeof SpeechSynthesisUtterance === 'undefined'
-  ) {
-    onStateChange?.({
-      messageId,
-      status: 'error',
-      error: 'Speech synthesis is not supported on this device.',
-    });
-    return;
-  }
-
   // Re-clicking active message stops playback cleanly.
   if (activeMessageId === messageId) {
     stopSpeaking();
@@ -236,82 +170,57 @@ export async function toggleSpeakMessage({
     return;
   }
 
-  // Stop any previous utterance immediately before starting the new one.
   stopSpeaking();
-  isCancelled = false;
+  const seq = activeSpeakSeq;
   activeMessageId = messageId;
   const detectedLang = lang || detectLanguage(text);
   onStateChange?.({ messageId, status: 'speaking', lang: detectedLang });
 
+  const cleanText = String(text || '').trim();
+  if (!cleanText) {
+    if (seq === activeSpeakSeq) {
+      activeMessageId = null;
+      onStateChange?.({ messageId, status: 'idle', lang: detectedLang });
+    }
+    return;
+  }
+
   try {
-    const synth = window.speechSynthesis;
-    if (synth.paused) {
-      try {
-        synth.resume();
-      } catch {
-        // ignore resume errors
-      }
+    const result = await speakWithPiper({
+      text: cleanText,
+      lang: detectedLang,
+      voiceId,
+      shouldContinue: () => seq === activeSpeakSeq && activeMessageId === messageId,
+    });
+
+    if (seq !== activeSpeakSeq || activeMessageId !== messageId) {
+      return;
     }
 
-    const voices = await loadVoices();
-    if (isCancelled || activeMessageId !== messageId) return;
-
-    const chosenVoice = pickFemaleVoice(voices, detectedLang);
-    if (voices.length > 0 && !chosenVoice) {
-      activeMessageId = null;
+    activeMessageId = null;
+    if (result.played || result.aborted) {
+      onStateChange?.({ messageId, status: 'idle', lang: result.lang || detectedLang });
+    } else {
       onStateChange?.({
         messageId,
         status: 'error',
-        lang: detectedLang,
-        error: 'No female voice available on this device.',
+        lang: result.lang || detectedLang,
+        error: result.error || 'Не удалось озвучить сообщение локально. Текст сохранён.',
       });
-      return;
-    }
-    const chunks = splitIntoChunks(text);
-    if (!chunks.length) {
-      activeMessageId = null;
-      onStateChange?.({ messageId, status: 'idle', lang: detectedLang });
-      return;
-    }
-
-    for (const chunk of chunks) {
-      if (isCancelled || activeMessageId !== messageId) break;
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(watchdog);
-          resolve();
-        };
-        const watchdogMs = Math.min(Math.max(chunk.length * 140, 2800), 16000);
-        const watchdog = setTimeout(finish, watchdogMs);
-        try {
-          const utterance = new SpeechSynthesisUtterance(chunk);
-          utterance.lang = chosenVoice?.lang || detectedLang;
-          if (chosenVoice) utterance.voice = chosenVoice;
-          utterance.rate = 1.0;
-          utterance.pitch = 1.05;
-          utterance.onend = finish;
-          utterance.onerror = finish;
-          synth.speak(utterance);
-        } catch {
-          finish();
-        }
-      });
-    }
-
-    if (!isCancelled && activeMessageId === messageId) {
-      activeMessageId = null;
-      onStateChange?.({ messageId, status: 'idle', lang: detectedLang });
     }
   } catch (err) {
+    if (seq !== activeSpeakSeq || activeMessageId !== messageId) {
+      return;
+    }
     activeMessageId = null;
     onStateChange?.({
       messageId,
       status: 'error',
       lang: detectedLang,
-      error: err instanceof Error ? err.message : String(err),
+      error:
+        err instanceof Error
+          ? `Не удалось озвучить через Piper (${err.message}). Текст сохранён.`
+          : 'Не удалось озвучить сообщение локально. Текст сохранён.',
     });
   }
 }
