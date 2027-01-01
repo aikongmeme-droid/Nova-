@@ -36,13 +36,13 @@ import {
 } from './aiFailover';
 import { buildNovaSystemInstruction } from './novaPrompt';
 
-test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 single-key Groq models second at 2000ms', () => {
+test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 single-key Groq models second at 5000ms', () => {
   const attempts = buildAiChatAttempts({
     GEMINI_API_KEY: 'single-gemini-key',
     GROQ_API_KEY: 'single-groq-key',
   });
 
-  assert.equal(HISTORY_CONTEXT_LIMIT, 10);
+  assert.equal(HISTORY_CONTEXT_LIMIT, 8);
   assert.equal(AI_MAX_OUTPUT_TOKENS, 160);
   assert.equal(CLOUDFLARE_AI_MAX_TOKENS, 180);
   assert.equal(DEFAULT_CLOUDFLARE_AI_MODEL, '@cf/meta/llama-3.1-8b-instruct-fast');
@@ -65,9 +65,9 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
   ]);
   assert.equal(DEFAULT_GEMINI_CHAT_MODEL, 'gemini-3.1-flash-lite');
   assert.equal(DEFAULT_GROQ_CHAT_MODEL, 'llama-3.1-8b-instant');
-  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 2000);
-  assert.equal(GROQ_FAST_TIMEOUT_MS, 2000);
-  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 2000);
+  assert.equal(PRIMARY_GEMINI_TIMEOUT_MS, 5000);
+  assert.equal(GROQ_FAST_TIMEOUT_MS, 5000);
+  assert.equal(CASCADE_PROVIDER_TIMEOUT_MS, 5000);
   assert.equal(attempts.length, 13);
 
   // First 7 attempts: single-key Gemini fast flash-lite cascade
@@ -76,7 +76,7 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
   assert.equal(attempts[0].apiKey, 'single-gemini-key');
   assert.equal(attempts[0].label, 'primary');
   assert.equal(attempts[0].model, 'gemini-3.1-flash-lite');
-  assert.equal(attempts[0].timeoutMs, 2000);
+  assert.equal(attempts[0].timeoutMs, 5000);
 
   assert.equal(attempts[1].model, 'gemini-3.5-flash-lite');
   assert.equal(attempts[2].model, 'gemini-4-hydrogen');
@@ -91,7 +91,7 @@ test('buildAiChatAttempts strictly runs 7 single-key Gemini models first and 6 s
   assert.equal(attempts[7].apiKey, 'single-groq-key');
   assert.equal(attempts[7].label, 'groq_primary');
   assert.equal(attempts[7].model, 'llama-3.1-8b-instant');
-  assert.equal(attempts[7].timeoutMs, 2000);
+  assert.equal(attempts[7].timeoutMs, 5000);
 
   assert.equal(attempts[8].model, 'llama-3.3-70b-versatile');
   assert.equal(attempts[9].model, 'meta-llama/llama-4-scout-17b-16e-instruct');
@@ -156,7 +156,7 @@ test('buildAiTtsAttempts uses fast TTS timeout on single GEMINI_API_KEY cleanly'
   assert.equal(attempts[1].model, 'gemini-3.8-flash-tts');
 });
 
-test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 10, and supports omitHistoryBlock', () => {
+test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes lastTopic, slices recentMessages to 8, and supports omitHistoryBlock', () => {
   const twelveMessages = Array.from({ length: 12 }, (_, idx) => ({
     role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
     content: `MSG_${String(idx + 1).padStart(2, '0')}`,
@@ -182,8 +182,8 @@ test('buildNovaSystemInstruction enforces compact 1-3 spoken sentences, includes
   assert.ok(voicePrompt.includes('1–2 crisp, natural, spoken-style sentences'));
   assert.ok(voicePrompt.includes('LAST TOPIC: London trip prep'));
   assert.ok(!voicePrompt.includes('MSG_01'));
-  assert.ok(!voicePrompt.includes('MSG_02'));
-  assert.ok(voicePrompt.includes('MSG_03'));
+  assert.ok(!voicePrompt.includes('MSG_04'));
+  assert.ok(voicePrompt.includes('MSG_05'));
   assert.ok(voicePrompt.includes('MSG_12'));
   assert.ok(!noDupHistoryPrompt.includes('RECENT CHAT'));
   assert.ok(!noDupHistoryPrompt.includes('MSG_12'));

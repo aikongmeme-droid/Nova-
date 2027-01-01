@@ -103,6 +103,13 @@ const ortSessions = new Map<
     config: PiperModelConfig;
   }
 >();
+const ortSessionPromises = new Map<
+  string,
+  Promise<{
+    session: import('onnxruntime-web/wasm').InferenceSession;
+    config: PiperModelConfig;
+  }>
+>();
 const inFlightDownloads = new Map<string, Promise<StoredPiperModel>>();
 
 const statusListeners = new Set<PiperStatusListener>();
@@ -119,10 +126,44 @@ let currentStatus: PiperStatusSnapshot = {
   error: null,
 };
 
+// Shared singleton AudioContext & playback handles (never allocate a new AudioContext per reply)
+let sharedAudioContext: AudioContext | null = null;
+let activeBufferSource: AudioBufferSourceNode | null = null;
 let activeAudio: HTMLAudioElement | null = null;
 let activeObjectUrl: string | null = null;
 let activeRunId = 0;
 let activeSpeakRejectCleanup: (() => void) | null = null;
+
+function revokeActiveObjectUrl(expectedUrl?: string): void {
+  if (!activeObjectUrl) return;
+  if (expectedUrl && activeObjectUrl !== expectedUrl) return;
+  const toRevoke = activeObjectUrl;
+  activeObjectUrl = null;
+  try {
+    URL.revokeObjectURL(toRevoke);
+  } catch {
+    // ignore revoke errors
+  }
+}
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioContext && sharedAudioContext.state !== 'closed') {
+    return sharedAudioContext;
+  }
+  const win = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Ctor = win.AudioContext || win.webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    sharedAudioContext = new Ctor();
+    return sharedAudioContext;
+  } catch {
+    return null;
+  }
+}
 
 function emitStatus(next: Partial<PiperStatusSnapshot>): void {
   currentStatus = { ...currentStatus, ...next };
@@ -299,8 +340,10 @@ export async function getCachedPiperVoiceIds(): Promise<string[]> {
 export async function clearPiperModelCache(voiceId?: string): Promise<void> {
   if (voiceId) {
     ortSessions.delete(voiceId);
+    ortSessionPromises.delete(voiceId);
   } else {
     ortSessions.clear();
+    ortSessionPromises.clear();
   }
   const db = await openPiperDb();
   if (!db) return;
@@ -597,30 +640,47 @@ async function getOrCreateInferenceSession(
   ort: typeof import('onnxruntime-web/wasm');
 }> {
   const ort = await loadOrtWasm();
+
+  // 1. Fast singleton hit — NEVER re-read IndexedDB or recreate ONNX session
   const cachedSession = ortSessions.get(voice.id);
   if (cachedSession) {
     return { ...cachedSession, ort };
   }
 
-  const stored = await ensurePiperModelCached(voice, options);
-  const initSnap: PiperStatusSnapshot = {
-    phase: 'initializing',
-    voiceId: voice.id,
-    voiceLabel: voice.label,
-    loadedBytes: stored.sizeBytes,
-    totalBytes: stored.sizeBytes,
-    percent: 100,
-    message: `Запуск голоса ${voice.name}...`,
-    error: null,
-  };
-  emitStatus(initSnap);
-  options?.onProgress?.(initSnap);
+  // 2. Deduplicate concurrent session initialization for the same voice
+  const inFlight = ortSessionPromises.get(voice.id);
+  if (inFlight) {
+    const resolved = await inFlight;
+    return { ...resolved, ort };
+  }
 
-  const session = await ort.InferenceSession.create(stored.onnx.slice(0), {
-    executionProviders: ['wasm'],
+  const createPromise = (async () => {
+    const stored = await ensurePiperModelCached(voice, options);
+    const initSnap: PiperStatusSnapshot = {
+      phase: 'initializing',
+      voiceId: voice.id,
+      voiceLabel: voice.label,
+      loadedBytes: stored.sizeBytes,
+      totalBytes: stored.sizeBytes,
+      percent: 100,
+      message: `Запуск голоса ${voice.name}...`,
+      error: null,
+    };
+    emitStatus(initSnap);
+    options?.onProgress?.(initSnap);
+
+    const session = await ort.InferenceSession.create(stored.onnx.slice(0), {
+      executionProviders: ['wasm'],
+    });
+    const entry = { session, config: stored.config };
+    ortSessions.set(voice.id, entry);
+    return entry;
+  })().finally(() => {
+    ortSessionPromises.delete(voice.id);
   });
-  const entry = { session, config: stored.config };
-  ortSessions.set(voice.id, entry);
+
+  ortSessionPromises.set(voice.id, createPromise);
+  const entry = await createPromise;
   return { ...entry, ort };
 }
 
@@ -699,6 +759,60 @@ async function phonemizeChunk(
   });
 }
 
+async function synthesizePiperChunkPcm(
+  chunkText: string,
+  voice: PiperVoiceEntry,
+  sessionBundle: {
+    session: import('onnxruntime-web/wasm').InferenceSession;
+    config: PiperModelConfig;
+    ort: typeof import('onnxruntime-web/wasm');
+  },
+  speakerId = 0,
+  signal?: AbortSignal
+): Promise<{ pcm: Float32Array; sampleRate: number } | null> {
+  if (signal?.aborted) {
+    throw new DOMException('Synthesis aborted', 'AbortError');
+  }
+  const { session, config, ort } = sessionBundle;
+  const sampleRate =
+    typeof config.audio?.sample_rate === 'number' && config.audio.sample_rate > 0
+      ? config.audio.sample_rate
+      : 22050;
+  const noiseScale =
+    typeof config.inference?.noise_scale === 'number' ? config.inference.noise_scale : 0.5;
+  const lengthScale =
+    typeof config.inference?.length_scale === 'number' ? config.inference.length_scale : 1.0;
+  const noiseW =
+    typeof config.inference?.noise_w === 'number' ? config.inference.noise_w : 0.333;
+  const hasSpeakers =
+    config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0;
+
+  const phonemeIds = await phonemizeChunk(chunkText, config, voice.baseLang);
+  if (!phonemeIds.length) return null;
+  if (signal?.aborted) {
+    throw new DOMException('Synthesis aborted', 'AbortError');
+  }
+
+  const feeds: Record<string, import('onnxruntime-web/wasm').Tensor> = {
+    input: new ort.Tensor('int64', BigInt64Array.from(phonemeIds.map(BigInt)), [
+      1,
+      phonemeIds.length,
+    ]),
+    input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(phonemeIds.length)]), [1]),
+    scales: new ort.Tensor('float32', new Float32Array([noiseScale, lengthScale, noiseW]), [3]),
+  };
+  if (hasSpeakers) {
+    feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(speakerId)]), [1]);
+  }
+
+  const outputs = await session.run(feeds);
+  const outTensor = outputs.output ?? Object.values(outputs)[0];
+  if (!outTensor?.data) return null;
+  // Clone slice so WASM backend can reuse its internal output buffer safely on next chunk
+  const rawData = outTensor.data as Float32Array;
+  return { pcm: new Float32Array(rawData), sampleRate };
+}
+
 export async function synthesizePiperWav(
   text: string,
   voice: PiperVoiceEntry,
@@ -708,8 +822,8 @@ export async function synthesizePiperWav(
     speakerId?: number;
   }
 ): Promise<Blob> {
-  const { session, config, ort } = await getOrCreateInferenceSession(voice, options);
-  const chunks = splitPiperTextIntoChunks(text);
+  const sessionBundle = await getOrCreateInferenceSession(voice, options);
+  const chunks = splitPiperTextIntoChunks(text, 150);
   if (!chunks.length) {
     throw new Error('No text to synthesize.');
   }
@@ -724,43 +838,21 @@ export async function synthesizePiperWav(
   });
 
   const sampleRate =
-    typeof config.audio?.sample_rate === 'number' && config.audio.sample_rate > 0
-      ? config.audio.sample_rate
+    typeof sessionBundle.config.audio?.sample_rate === 'number' &&
+    sessionBundle.config.audio.sample_rate > 0
+      ? sessionBundle.config.audio.sample_rate
       : 22050;
-  const noiseScale =
-    typeof config.inference?.noise_scale === 'number' ? config.inference.noise_scale : 0.5;
-  const lengthScale =
-    typeof config.inference?.length_scale === 'number' ? config.inference.length_scale : 1.0;
-  const noiseW =
-    typeof config.inference?.noise_w === 'number' ? config.inference.noise_w : 0.333;
-  const hasSpeakers =
-    config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0;
-  const speakerId = options?.speakerId ?? 0;
-
   const pcmParts: Float32Array[] = [];
   for (const chunk of chunks) {
-    if (options?.signal?.aborted) {
-      throw new DOMException('Synthesis aborted', 'AbortError');
-    }
-    const phonemeIds = await phonemizeChunk(chunk, config, voice.baseLang);
-    if (!phonemeIds.length) continue;
-
-    const feeds: Record<string, import('onnxruntime-web/wasm').Tensor> = {
-      input: new ort.Tensor('int64', BigInt64Array.from(phonemeIds.map(BigInt)), [
-        1,
-        phonemeIds.length,
-      ]),
-      input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(phonemeIds.length)]), [1]),
-      scales: new ort.Tensor('float32', new Float32Array([noiseScale, lengthScale, noiseW]), [3]),
-    };
-    if (hasSpeakers) {
-      feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(speakerId)]), [1]);
-    }
-
-    const outputs = await session.run(feeds);
-    const outTensor = outputs.output ?? Object.values(outputs)[0];
-    if (outTensor?.data) {
-      pcmParts.push(outTensor.data as Float32Array);
+    const generated = await synthesizePiperChunkPcm(
+      chunk,
+      voice,
+      sessionBundle,
+      options?.speakerId ?? 0,
+      options?.signal
+    );
+    if (generated?.pcm?.length) {
+      pcmParts.push(generated.pcm);
     }
   }
 
@@ -781,7 +873,7 @@ export async function synthesizePiperWav(
 }
 
 // ---------------------------------------------------------------------------
-// Playback Controller (single HTMLAudioElement, instant stop/cancel)
+// Playback Controller (singleton AudioContext + sentence-by-sentence streaming)
 // ---------------------------------------------------------------------------
 
 export function stopPiperSpeaking(): void {
@@ -789,6 +881,17 @@ export function stopPiperSpeaking(): void {
   const cleanup = activeSpeakRejectCleanup;
   activeSpeakRejectCleanup = null;
   cleanup?.();
+
+  if (activeBufferSource) {
+    try {
+      activeBufferSource.onended = null;
+      activeBufferSource.stop();
+      activeBufferSource.disconnect();
+    } catch {
+      // ignore already-stopped source errors
+    }
+    activeBufferSource = null;
+  }
 
   if (activeAudio) {
     try {
@@ -803,17 +906,159 @@ export function stopPiperSpeaking(): void {
     activeAudio = null;
   }
 
-  if (activeObjectUrl) {
-    try {
-      URL.revokeObjectURL(activeObjectUrl);
-    } catch {
-      // ignore revoke errors
-    }
-    activeObjectUrl = null;
-  }
+  revokeActiveObjectUrl();
 
   if (currentStatus.phase === 'speaking' || currentStatus.phase === 'synthesizing') {
     emitStatus({ phase: 'idle', message: null, error: null });
+  }
+}
+
+async function playPcmChunkWithAudioContext(
+  ctx: AudioContext,
+  pcm: Float32Array,
+  sampleRate: number,
+  isCanceled: () => boolean,
+  onChunkProgress?: (ratio: number) => void
+): Promise<boolean> {
+  if (isCanceled() || !pcm.length) return false;
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      return false;
+    }
+  }
+  if (isCanceled()) return false;
+
+  const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
+  buffer.getChannelData(0).set(pcm);
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    activeBufferSource = source;
+
+    const startTime = ctx.currentTime;
+    const duration = Math.max(0.05, buffer.duration);
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (progressTimer !== null) {
+        clearInterval(progressTimer);
+        progressTimer = null;
+      }
+      if (activeSpeakRejectCleanup === cancel) {
+        activeSpeakRejectCleanup = null;
+      }
+      try {
+        source.onended = null;
+        source.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+      if (activeBufferSource === source) {
+        activeBufferSource = null;
+      }
+      resolve(ok);
+    };
+
+    const cancel = () => {
+      try {
+        source.stop();
+      } catch {
+        // ignore stop errors
+      }
+      finish(false);
+    };
+    activeSpeakRejectCleanup = cancel;
+
+    source.onended = () => {
+      if (!isCanceled()) onChunkProgress?.(1);
+      finish(!isCanceled());
+    };
+
+    if (onChunkProgress) {
+      progressTimer = setInterval(() => {
+        if (isCanceled()) {
+          cancel();
+          return;
+        }
+        const elapsed = Math.max(0, ctx.currentTime - startTime);
+        onChunkProgress(Math.min(0.99, elapsed / duration));
+      }, 90);
+    }
+
+    try {
+      source.start(0);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function playPcmChunkWithHtmlAudioFallback(
+  pcm: Float32Array,
+  sampleRate: number,
+  isCanceled: () => boolean,
+  onChunkProgress?: (ratio: number) => void
+): Promise<boolean> {
+  if (isCanceled() || typeof Audio === 'undefined' || !pcm.length) return false;
+  const wavBuffer = encodePcmToWav(pcm, 1, sampleRate);
+  const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+  const objectUrl = URL.createObjectURL(blob);
+  activeObjectUrl = objectUrl;
+  const audio = new Audio(objectUrl);
+  activeAudio = audio;
+
+  try {
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (activeSpeakRejectCleanup === cancelPlayback) {
+          activeSpeakRejectCleanup = null;
+        }
+        if (activeAudio === audio) {
+          audio.onended = null;
+          audio.onerror = null;
+          audio.ontimeupdate = null;
+          activeAudio = null;
+        }
+        revokeActiveObjectUrl(objectUrl);
+        resolve(ok);
+      };
+      const cancelPlayback = () => done(false);
+      activeSpeakRejectCleanup = cancelPlayback;
+
+      audio.ontimeupdate = () => {
+        if (isCanceled()) {
+          stopPiperSpeaking();
+          done(false);
+          return;
+        }
+        if (audio.duration > 0 && Number.isFinite(audio.duration)) {
+          onChunkProgress?.(Math.min(0.99, audio.currentTime / audio.duration));
+        }
+      };
+      audio.onended = () => {
+        onChunkProgress?.(1);
+        done(true);
+      };
+      audio.onerror = () => done(false);
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => done(false));
+      }
+    });
+  } finally {
+    // Guarantee Blob URL revocation even on unexpected exceptions
+    revokeActiveObjectUrl(objectUrl);
   }
 }
 
@@ -847,7 +1092,8 @@ export async function speakWithPiper(
     return { played: false, aborted: false, source: 'text', lang: targetLang, voiceId: null };
   }
 
-  if (typeof window === 'undefined' || typeof Audio === 'undefined') {
+  const audioCtx = getSharedAudioContext();
+  if (typeof window === 'undefined' || (!audioCtx && typeof Audio === 'undefined')) {
     const err = 'Аудиоплеер недоступен в этом окружении.';
     options.onEnd?.({ played: false, aborted: false, voiceId: null, error: err });
     return { played: false, aborted: false, source: 'text', lang: targetLang, voiceId: null, error: err };
@@ -888,92 +1134,115 @@ export async function speakWithPiper(
       return { played: false, aborted: false, source: 'text', lang: targetLang, voiceId: null, error: err };
     }
 
-    const wavBlob = await synthesizePiperWav(cleanText, chosenVoice, {
+    const chunks = splitPiperTextIntoChunks(cleanText, 150);
+    if (!chunks.length) {
+      options.onEnd?.({ played: false, aborted: false, voiceId: chosenVoice.id });
+      return { played: false, aborted: false, source: 'text', lang: chosenVoice.lang, voiceId: chosenVoice.id };
+    }
+
+    // Singleton ONNX session — created once per voice, reused for every reply
+    const sessionBundle = await getOrCreateInferenceSession(chosenVoice, {
       signal: localAbort.signal,
     });
-
     if (isCanceled()) {
       options.onEnd?.({ played: false, aborted: true, voiceId: chosenVoice.id });
       return { played: false, aborted: true, source: 'text', lang: chosenVoice.lang, voiceId: chosenVoice.id };
     }
 
-    const objectUrl = URL.createObjectURL(wavBlob);
-    activeObjectUrl = objectUrl;
-    const audio = new Audio(objectUrl);
-    activeAudio = audio;
-
     emitStatus({
-      phase: 'speaking',
+      phase: 'synthesizing',
       voiceId: chosenVoice.id,
       voiceLabel: chosenVoice.label,
       percent: 100,
       message: null,
       error: null,
     });
-    options.onStart?.();
 
-    const played = await new Promise<boolean>((resolve) => {
-      let settled = false;
-      const done = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        if (activeSpeakRejectCleanup === cancelPlayback) {
-          activeSpeakRejectCleanup = null;
-        }
-        if (activeAudio === audio) {
-          audio.onended = null;
-          audio.onerror = null;
-          audio.ontimeupdate = null;
-          activeAudio = null;
-        }
-        if (activeObjectUrl === objectUrl) {
-          try {
-            URL.revokeObjectURL(objectUrl);
-          } catch {
-            // ignore
-          }
-          activeObjectUrl = null;
-        }
-        resolve(ok);
-      };
-      const cancelPlayback = () => done(false);
-      activeSpeakRejectCleanup = cancelPlayback;
+    // Double-buffered sentence-by-sentence pipeline:
+    // Start playing chunk 0 immediately while synthesizing chunk 1 in the background.
+    let nextSynthesisPromise: Promise<{ pcm: Float32Array; sampleRate: number } | null> | null =
+      synthesizePiperChunkPcm(chunks[0], chosenVoice, sessionBundle, 0, localAbort.signal);
 
-      audio.ontimeupdate = () => {
-        if (isCanceled()) {
-          stopPiperSpeaking();
-          done(false);
-          return;
-        }
-        if (audio.duration > 0 && Number.isFinite(audio.duration)) {
-          options.onProgress?.(Math.min(1, audio.currentTime / audio.duration));
-        }
-      };
-      audio.onended = () => {
-        options.onProgress?.(1);
-        done(true);
-      };
-      audio.onerror = () => done(false);
+    let playedAny = false;
+    let startedSpeaking = false;
 
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => done(false));
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (isCanceled()) break;
+      const generated = await nextSynthesisPromise;
+      nextSynthesisPromise = null;
+
+      if (isCanceled()) break;
+
+      // Kick off lookahead synthesis for the next sentence while current sentence plays
+      if (i + 1 < chunks.length && !isCanceled()) {
+        nextSynthesisPromise = synthesizePiperChunkPcm(
+          chunks[i + 1],
+          chosenVoice,
+          sessionBundle,
+          0,
+          localAbort.signal
+        ).catch(() => null);
       }
-    });
+
+      if (!generated?.pcm?.length) continue;
+
+      if (!startedSpeaking) {
+        startedSpeaking = true;
+        emitStatus({
+          phase: 'speaking',
+          voiceId: chosenVoice.id,
+          voiceLabel: chosenVoice.label,
+          percent: 100,
+          message: null,
+          error: null,
+        });
+        options.onStart?.();
+      }
+
+      const chunkProgress = (ratio: number) => {
+        options.onProgress?.(Math.min(1, (i + ratio) / chunks.length));
+      };
+
+      let chunkPlayed = false;
+      if (audioCtx) {
+        chunkPlayed = await playPcmChunkWithAudioContext(
+          audioCtx,
+          generated.pcm,
+          generated.sampleRate,
+          isCanceled,
+          chunkProgress
+        );
+      }
+      if (!chunkPlayed && !isCanceled()) {
+        chunkPlayed = await playPcmChunkWithHtmlAudioFallback(
+          generated.pcm,
+          generated.sampleRate,
+          isCanceled,
+          chunkProgress
+        );
+      }
+      if (chunkPlayed) {
+        playedAny = true;
+      } else if (!isCanceled()) {
+        // Stop trying remaining chunks if autoplay is blocked
+        break;
+      }
+    }
 
     const aborted = isCanceled();
     if (!aborted) {
+      if (playedAny) options.onProgress?.(1);
       emitStatus({ phase: 'idle', message: null, error: null });
     }
     const err =
-      !played && !aborted
+      !playedAny && !aborted
         ? 'Нажмите Play / Listen, чтобы разрешить воспроизведение звука.'
         : undefined;
-    options.onEnd?.({ played, aborted, voiceId: chosenVoice.id, error: err });
+    options.onEnd?.({ played: playedAny, aborted, voiceId: chosenVoice.id, error: err });
     return {
-      played,
+      played: playedAny,
       aborted,
-      source: played ? 'local' : 'text',
+      source: playedAny ? 'local' : 'text',
       lang: chosenVoice.lang,
       voiceId: chosenVoice.id,
       error: err,
@@ -1002,6 +1271,7 @@ export async function speakWithPiper(
       error: message,
     };
   } finally {
+    revokeActiveObjectUrl();
     options.signal?.removeEventListener('abort', forwardAbort);
   }
 }

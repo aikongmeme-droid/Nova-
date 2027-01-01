@@ -1283,10 +1283,12 @@ test('edgeApiHandler /api/chat calls Key #1 (GEMINI_API_KEY) only when healthy, 
     assert.ok(json.reply.includes("I'm doing great"));
     // Gemini is attempted first (key1); succeeds immediately without calling Groq
     assert.deepEqual(callSequence, ['gemini']);
-    // System prompt includes only last 10 messages (HIST_03..HIST_12), NOT HIST_01..HIST_02
+    // System prompt includes only last 8 messages (HIST_05..HIST_12), NOT HIST_01..HIST_04
     assert.ok(!geminiPayloadSerialized.includes('HIST_01'));
     assert.ok(!geminiPayloadSerialized.includes('HIST_02'));
-    assert.ok(geminiPayloadSerialized.includes('HIST_03'));
+    assert.ok(!geminiPayloadSerialized.includes('HIST_03'));
+    assert.ok(!geminiPayloadSerialized.includes('HIST_04'));
+    assert.ok(geminiPayloadSerialized.includes('HIST_05'));
     assert.ok(geminiPayloadSerialized.includes('HIST_12'));
     // Device-only history rule: server returns empty history and KV holds zero chat history
     assert.equal(json.history.length, 0);

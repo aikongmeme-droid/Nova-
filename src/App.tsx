@@ -68,6 +68,11 @@ import {
   stopPiperSpeaking,
 } from './utils/piperTtsEngine';
 import {
+  DEFAULT_API_TIMEOUT_MS,
+  IMAGE_API_TIMEOUT_MS,
+  fetchWithRetry,
+} from './utils/fetchWithRetry';
+import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
 } from './utils/micStreamSingleton';
@@ -1271,10 +1276,7 @@ export default function App() {
       activeTurnAbortRef.current?.abort();
       const turnAbort = new AbortController();
       activeTurnAbortRef.current = turnAbort;
-      const turnTimeoutMs = payload.imageBase64 ? 26000 : 20000;
-      const turnTimeoutId = window.setTimeout(() => {
-        turnAbort.abort();
-      }, turnTimeoutMs);
+      const turnTimeoutMs = payload.imageBase64 ? IMAGE_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS;
       const turnLangVersion = practiceLanguageVersionRef.current;
       if (payload.fromVoiceSession) {
         dispatchVoiceEvent({ type: 'RECOGNITION_TRANSCRIPT' });
@@ -1337,49 +1339,57 @@ export default function App() {
       let data: Record<string, any> = {};
       let res: Response;
       try {
-        res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        res = await fetchWithRetry(
+          '/api/chat',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+            },
+            body: JSON.stringify({
+              userId,
+              telegram_user_id: telegramUserId,
+              tgInitData,
+              tzOffsetMinutes,
+              hintLanguage,
+              detectedLang: detectedLangShort || undefined,
+              lockedLanguage: requestLockedLang,
+              practiceLanguage: requestLockedLang,
+              isFirstTurn,
+              isVoiceSession: Boolean(payload.fromVoiceSession),
+              isChatVoiceNote: Boolean(payload.isChatVoiceNote),
+              isRegenerate: Boolean(payload.isRegenerate),
+              personalityArchetype: personalityArchetypeRef.current,
+              personalityTraits: personalityTraitsRef.current,
+              clientHistory: (payload.customClientHistory ?? historyRef.current).slice(
+                -HISTORY_CONTEXT_LIMIT
+              ),
+              lastTopic: lastTopicRef.current,
+              deferPersistence: Boolean(payload.fromVoiceSession),
+              generateVoice: shouldGenerateServerVoice,
+              textInput: payload.textInput,
+              ...(payload.audioBase64
+                ? {
+                    audioBase64: payload.audioBase64,
+                    audioMimeType: payload.audioMimeType || 'audio/webm',
+                  }
+                : {}),
+              ...(payload.imageBase64
+                ? {
+                    imageBase64: payload.imageBase64,
+                    imageMimeType: payload.imageMimeType || 'image/jpeg',
+                  }
+                : {}),
+            }),
           },
-          signal: turnAbort.signal,
-          body: JSON.stringify({
-            userId,
-            telegram_user_id: telegramUserId,
-            tgInitData,
-            tzOffsetMinutes,
-            hintLanguage,
-            detectedLang: detectedLangShort || undefined,
-            lockedLanguage: requestLockedLang,
-            practiceLanguage: requestLockedLang,
-            isFirstTurn,
-            isVoiceSession: Boolean(payload.fromVoiceSession),
-            isChatVoiceNote: Boolean(payload.isChatVoiceNote),
-            isRegenerate: Boolean(payload.isRegenerate),
-            personalityArchetype: personalityArchetypeRef.current,
-            personalityTraits: personalityTraitsRef.current,
-            clientHistory: (payload.customClientHistory ?? historyRef.current).slice(
-              -HISTORY_CONTEXT_LIMIT
-            ),
-            lastTopic: lastTopicRef.current,
-            deferPersistence: Boolean(payload.fromVoiceSession),
-            generateVoice: shouldGenerateServerVoice,
-            textInput: payload.textInput,
-            ...(payload.audioBase64
-              ? {
-                  audioBase64: payload.audioBase64,
-                  audioMimeType: payload.audioMimeType || 'audio/webm',
-                }
-              : {}),
-            ...(payload.imageBase64
-              ? {
-                  imageBase64: payload.imageBase64,
-                  imageMimeType: payload.imageMimeType || 'image/jpeg',
-                }
-              : {}),
-          }),
-        });
+          {
+            timeoutMs: turnTimeoutMs,
+            maxRetries: 1,
+            retryDelayMs: 450,
+            signal: turnAbort.signal,
+          }
+        );
       } catch (fetchErr) {
         if (
           myTurnSeq !== turnSeqRef.current ||
@@ -1388,9 +1398,14 @@ export default function App() {
           return null;
         }
         const fallbackLine = formatNovaNotice('connection_glitch', 'en-US');
-        setSubtitleText(fallbackLine);
-        setSubtitleTtsError(fallbackLine);
-        showMicPermissionToast(fallbackLine);
+        // Show error in ONE place only — never duplicate between top toast banner and subtitles
+        if (payload.fromVoiceSession || subtitlesEnabled) {
+          dismissMicToast();
+          setSubtitleTtsError(fallbackLine);
+        } else {
+          setSubtitleTtsError(null);
+          showMicPermissionToast(fallbackLine);
+        }
         if (payload.fromVoiceSession && isActiveRef.current) {
           dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
           applyEmotionState('activelistening');
@@ -1400,7 +1415,6 @@ export default function App() {
         }
         return null;
       } finally {
-        window.clearTimeout(turnTimeoutId);
         if (activeTurnAbortRef.current === turnAbort) {
           activeTurnAbortRef.current = null;
         }
@@ -1420,9 +1434,14 @@ export default function App() {
             : typeof data.error === 'string' && data.error.trim()
               ? data.error.trim()
               : formatNovaNotice('connection_glitch', 'en-US');
-        setSubtitleText(fallbackLine);
-        setSubtitleTtsError(fallbackLine);
-        showMicPermissionToast(fallbackLine);
+        // Show error in ONE place only — never duplicate between top toast banner and subtitles
+        if (payload.fromVoiceSession || subtitlesEnabled) {
+          dismissMicToast();
+          setSubtitleTtsError(fallbackLine);
+        } else {
+          setSubtitleTtsError(null);
+          showMicPermissionToast(fallbackLine);
+        }
         if (payload.fromVoiceSession && isActiveRef.current) {
           dispatchVoiceEvent({ type: 'AI_TURN_FAILED' });
           applyEmotionState('activelistening');
@@ -1690,7 +1709,9 @@ export default function App() {
       applyEmotionState,
       dispatchVoiceEvent,
       hydrateServerBilling,
+      dismissMicToast,
       showMicPermissionToast,
+      subtitlesEnabled,
       stopFallbackAudio,
       tryPlayServerTtsFallback,
     ]
@@ -2421,29 +2442,37 @@ export default function App() {
           identityRef.current;
         const contextHistory = historyRef.current.slice(-CHAT_HISTORY_CONTEXT_LIMIT);
         const t0 = Date.now();
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+        const res = await fetchWithRetry(
+          '/api/chat',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { 'x-nova-session': sessionToken } : {}),
+            },
+            body: JSON.stringify({
+              userId,
+              telegram_user_id: telegramUserId,
+              tgInitData,
+              tzOffsetMinutes,
+              textInput: clean,
+              lockedLanguage: lockedLanguageRef.current,
+              nativeLanguage: nativeLanguageRef.current,
+              personalityArchetype: personalityArchetypeRef.current,
+              personalityTraits: personalityTraitsRef.current,
+              clientHistory: contextHistory.slice(0, -1),
+              generateVoice: false,
+              isVoiceSession: false,
+              isChatDrawer: true,
+              lastTopic: lastTopicRef.current,
+            }),
           },
-          body: JSON.stringify({
-            userId,
-            telegram_user_id: telegramUserId,
-            tgInitData,
-            tzOffsetMinutes,
-            textInput: clean,
-            lockedLanguage: lockedLanguageRef.current,
-            nativeLanguage: nativeLanguageRef.current,
-            personalityArchetype: personalityArchetypeRef.current,
-            personalityTraits: personalityTraitsRef.current,
-            clientHistory: contextHistory.slice(0, -1),
-            generateVoice: false,
-            isVoiceSession: false,
-            isChatDrawer: true,
-            lastTopic: lastTopicRef.current,
-          }),
-        });
+          {
+            timeoutMs: DEFAULT_API_TIMEOUT_MS,
+            maxRetries: 1,
+            retryDelayMs: 450,
+          }
+        );
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
           reply?: string;

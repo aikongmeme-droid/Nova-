@@ -351,18 +351,22 @@ test('D1 end-to-end API: lightweight 10-col D1 storage, clientHistory 8-message 
       );
     }
 
-    // Turn 7 system prompt caps context to last 10 client messages (TODAY_MSG_2..TODAY_MSG_6)
+    // Turn 7 system prompt caps context to last 8 client messages (TODAY_MSG_3..TODAY_MSG_6)
     assert.ok(
       !capturedGeminiPromptText.includes('TODAY_MSG_1'),
-      'Expected prompt to slice context to last 10 messages instead of sending TODAY_MSG_1'
+      'Expected prompt to slice context to last 8 messages instead of sending TODAY_MSG_1'
     );
     assert.ok(
-      capturedGeminiPromptText.includes('TODAY_MSG_2'),
-      'Expected TODAY_MSG_2 inside 10-message context window'
+      !capturedGeminiPromptText.includes('TODAY_MSG_2'),
+      'Expected TODAY_MSG_2 to be trimmed outside 8-message context window'
+    );
+    assert.ok(
+      capturedGeminiPromptText.includes('TODAY_MSG_3'),
+      'Expected TODAY_MSG_3 inside 8-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_4'),
-      'Expected TODAY_MSG_4 inside 10-message context window'
+      'Expected TODAY_MSG_4 inside 8-message context window'
     );
     assert.ok(
       capturedGeminiPromptText.includes('TODAY_MSG_6'),
