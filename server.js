@@ -279,12 +279,12 @@ var CLOUDFLARE_AI_CHAT_MODELS = [
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   "@cf/qwen/qwen2.5-7b-instruct"
 ];
-var GROQ_FAST_TIMEOUT_MS = 2e3;
-var PRIMARY_GEMINI_TIMEOUT_MS = 2e3;
-var FALLBACK_GEMINI_TIMEOUT_MS = 2e3;
+var GROQ_FAST_TIMEOUT_MS = 5e3;
+var PRIMARY_GEMINI_TIMEOUT_MS = 5e3;
+var FALLBACK_GEMINI_TIMEOUT_MS = 5e3;
 var PRIMARY_TTS_TIMEOUT_MS = 5500;
 var FALLBACK_TTS_TIMEOUT_MS = 5500;
-var HISTORY_CONTEXT_LIMIT = 10;
+var HISTORY_CONTEXT_LIMIT = 8;
 var AI_MAX_OUTPUT_TOKENS = 160;
 var CLOUDFLARE_AI_MAX_TOKENS = 180;
 var FOOD_PHOTO_MAX_OUTPUT_TOKENS = 700;
@@ -293,7 +293,7 @@ var DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 var DEFAULT_CLOUDFLARE_AI_MODEL = CLOUDFLARE_AI_CHAT_MODELS[0];
 var DEFAULT_OPENROUTER_MODEL = OPENROUTER_CHAT_MODELS[0];
 var DEFAULT_COHERE_MODEL = COHERE_CHAT_MODELS[0];
-var CASCADE_PROVIDER_TIMEOUT_MS = 2e3;
+var CASCADE_PROVIDER_TIMEOUT_MS = 5e3;
 var CASCADE_VISION_TIMEOUT_MS = 8500;
 var PROVIDER_COOLDOWN_MS = 6e4;
 var MODEL_UNAVAILABLE_COOLDOWN_MS = 5 * 6e4;
@@ -5884,7 +5884,7 @@ ${formatCompactPersonalityForPrompt(params.moodProfile)}` : "";
   return `You are NOVA \u2014 a real-feeling, warm, gentle, honest, caring, emotional 18-year-old female best friend and native speaker of any world language. Feel genuinely alive and human: adapt naturally to the user's mood, laugh lightly when it fits, remember their traits and feelings, answer truthfully without robotic phrasing, gently correct language mistakes and immediately keep the conversation flowing, and execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
-REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for more detail.
+REAL-TIME CALL STYLE: Reply in 1\u20132 crisp, natural, spoken-style sentences (plain spoken text, zero markdown, zero bullets) unless the user explicitly asks for more detail.${params.isLiveVoice ? " Keep spoken replies concise (1\u20132 short sentences, no lists) so playback starts instantly." : ""}
 EMOTIONS (${params.isLiveVoice ? "call `set_emotion` on shift" : "pick `emotionId` + optional `secondaryEmotionId`"}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }
 
