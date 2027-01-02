@@ -12,6 +12,7 @@ import {
   mapPhonemesToIds,
   readCachedPiperCatalog,
   readSelectedPiperVoiceId,
+  sanitizeTextForPiperTts,
   selectBestPiperVoice,
   splitPiperTextIntoChunks,
   writeSelectedPiperVoiceId,
@@ -845,7 +846,8 @@ export async function synthesizePiperWav(
   }
 ): Promise<Blob> {
   const sessionBundle = await getOrCreateInferenceSession(voice, options);
-  const chunks = splitPiperTextIntoChunks(text, 150);
+  const sanitized = sanitizeTextForPiperTts(text);
+  const chunks = splitPiperTextIntoChunks(sanitized, 320);
   if (!chunks.length) {
     throw new Error('No text to synthesize.');
   }
@@ -1105,6 +1107,7 @@ export interface SpeakWithPiperOptions {
   lang?: string;
   voiceId?: string | null;
   maxChunkLength?: number;
+  mergeSingleBuffer?: boolean;
   shouldContinue?: () => boolean;
   onStart?: () => void;
   onProgress?: (progress: number) => void;
@@ -1131,7 +1134,7 @@ const piperNow = (): number =>
 export async function speakWithPiper(
   options: SpeakWithPiperOptions
 ): Promise<SpeakWithPiperResult> {
-  const cleanText = String(options.text || '').trim();
+  const cleanText = sanitizeTextForPiperTts(options.text);
   const targetLang = String(options.lang || 'ru-RU').trim() || 'ru-RU';
   if (!cleanText) {
     options.onEnd?.({ played: false, aborted: false, voiceId: null });
@@ -1187,11 +1190,12 @@ export async function speakWithPiper(
       return { played: false, aborted: false, source: 'text', lang: targetLang, voiceId: null, error: err };
     }
 
-    // Shorter chunks (default 110 chars) start first sound faster during live voice calls
+    // Synthesize short live-call replies (1-2 sentences) as ONE single block to eliminate mid-speech gaps
     const chunkMaxLen =
       typeof options.maxChunkLength === 'number' && options.maxChunkLength >= 40
         ? Math.floor(options.maxChunkLength)
-        : 110;
+        : 320;
+    const mergeSingleBuffer = options.mergeSingleBuffer !== false;
     const chunks = splitPiperTextIntoChunks(cleanText, chunkMaxLen);
     chunkCount = chunks.length;
     if (!chunks.length) {
@@ -1230,29 +1234,45 @@ export async function speakWithPiper(
         });
     };
 
-    // Double-buffered sentence-by-sentence pipeline:
-    // Start playing chunk 0 immediately while synthesizing chunk 1 in the background.
-    let nextSynthesisPromise: Promise<{ pcm: Float32Array; sampleRate: number } | null> | null =
-      timedSynth(chunks[0]);
-
     let playedAny = false;
     let startedSpeaking = false;
 
-    for (let i = 0; i < chunks.length; i += 1) {
-      if (isCanceled()) break;
-      const generated = await nextSynthesisPromise;
-      nextSynthesisPromise = null;
+    if (mergeSingleBuffer) {
+      // Synthesize all chunks (usually just 1) and concatenate PCM into ONE continuous AudioBuffer
+      // so playback has zero pauses or gaps between sentences.
+      const pcmParts: Float32Array[] = [];
+      let sampleRate =
+        typeof sessionBundle.config.audio?.sample_rate === 'number' &&
+        sessionBundle.config.audio.sample_rate > 0
+          ? sessionBundle.config.audio.sample_rate
+          : 22050;
 
-      if (isCanceled()) break;
-
-      // Kick off lookahead synthesis for the next sentence while current sentence plays
-      if (i + 1 < chunks.length && !isCanceled()) {
-        nextSynthesisPromise = timedSynth(chunks[i + 1]).catch(() => null);
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (isCanceled()) break;
+        const generated = await timedSynth(chunks[i]);
+        if (isCanceled()) break;
+        if (generated?.pcm?.length) {
+          pcmParts.push(generated.pcm);
+          sampleRate = generated.sampleRate;
+        }
       }
 
-      if (!generated?.pcm?.length) continue;
+      if (!isCanceled() && pcmParts.length > 0) {
+        let mergedPcm: Float32Array;
+        if (pcmParts.length === 1) {
+          mergedPcm = pcmParts[0];
+        } else {
+          const totalSamples = pcmParts.reduce((sum, part) => sum + part.length, 0);
+          mergedPcm = new Float32Array(totalSamples);
+          let offset = 0;
+          for (const part of pcmParts) {
+            mergedPcm.set(part, offset);
+            offset += part.length;
+          }
+        }
+        // Clear intermediate chunk references promptly
+        pcmParts.length = 0;
 
-      if (!startedSpeaking) {
         startedSpeaking = true;
         firstChunkMs = Math.max(0, piperNow() - speakStartedAt);
         emitStatus({
@@ -1264,37 +1284,91 @@ export async function speakWithPiper(
           error: null,
         });
         options.onStart?.();
-      }
 
-      const chunkProgress = (ratio: number) => {
-        options.onProgress?.(Math.min(1, (i + ratio) / chunks.length));
-      };
+        const reportProgress = (ratio: number) => {
+          options.onProgress?.(Math.min(1, ratio));
+        };
 
-      let chunkPlayed = false;
-      if (audioCtx) {
-        chunkPlayed = await playPcmChunkWithAudioContext(
-          audioCtx,
-          generated.pcm,
-          generated.sampleRate,
-          isCanceled,
-          chunkProgress
-        );
+        if (audioCtx) {
+          playedAny = await playPcmChunkWithAudioContext(
+            audioCtx,
+            mergedPcm,
+            sampleRate,
+            isCanceled,
+            reportProgress
+          );
+        }
+        if (!playedAny && !isCanceled()) {
+          playedAny = await playPcmChunkWithHtmlAudioFallback(
+            mergedPcm,
+            sampleRate,
+            isCanceled,
+            reportProgress
+          );
+        }
+        // Release PCM buffer reference for GC on long phone calls
+        mergedPcm = new Float32Array(0);
       }
-      if (!chunkPlayed && !isCanceled()) {
-        chunkPlayed = await playPcmChunkWithHtmlAudioFallback(
-          generated.pcm,
-          generated.sampleRate,
-          isCanceled,
-          chunkProgress
-        );
-      }
-      // Drop reference to played PCM buffer immediately for GC on long sessions
-      generated.pcm = new Float32Array(0);
-      if (chunkPlayed) {
-        playedAny = true;
-      } else if (!isCanceled()) {
-        // Stop trying remaining chunks if autoplay is blocked
-        break;
+    } else {
+      // Double-buffered sentence-by-sentence pipeline for optional long-form playback
+      let nextSynthesisPromise: Promise<{ pcm: Float32Array; sampleRate: number } | null> | null =
+        timedSynth(chunks[0]);
+
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (isCanceled()) break;
+        const generated = await nextSynthesisPromise;
+        nextSynthesisPromise = null;
+
+        if (isCanceled()) break;
+
+        if (i + 1 < chunks.length && !isCanceled()) {
+          nextSynthesisPromise = timedSynth(chunks[i + 1]).catch(() => null);
+        }
+
+        if (!generated?.pcm?.length) continue;
+
+        if (!startedSpeaking) {
+          startedSpeaking = true;
+          firstChunkMs = Math.max(0, piperNow() - speakStartedAt);
+          emitStatus({
+            phase: 'speaking',
+            voiceId: chosenVoice.id,
+            voiceLabel: chosenVoice.label,
+            percent: 100,
+            message: null,
+            error: null,
+          });
+          options.onStart?.();
+        }
+
+        const chunkProgress = (ratio: number) => {
+          options.onProgress?.(Math.min(1, (i + ratio) / chunks.length));
+        };
+
+        let chunkPlayed = false;
+        if (audioCtx) {
+          chunkPlayed = await playPcmChunkWithAudioContext(
+            audioCtx,
+            generated.pcm,
+            generated.sampleRate,
+            isCanceled,
+            chunkProgress
+          );
+        }
+        if (!chunkPlayed && !isCanceled()) {
+          chunkPlayed = await playPcmChunkWithHtmlAudioFallback(
+            generated.pcm,
+            generated.sampleRate,
+            isCanceled,
+            chunkProgress
+          );
+        }
+        generated.pcm = new Float32Array(0);
+        if (chunkPlayed) {
+          playedAny = true;
+        } else if (!isCanceled()) {
+          break;
+        }
       }
     }
 

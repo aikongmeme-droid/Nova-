@@ -409,13 +409,25 @@ export async function fetchPiperVoiceCatalog(options?: {
   return fallbackSnapshot;
 }
 
-export function splitPiperTextIntoChunks(text: string, maxLength = 260): string[] {
-  const clean = String(text || '')
+export function sanitizeTextForPiperTts(text: string): string {
+  return String(text || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-    .replace(/[*_`#>~]+/g, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, ' $1 ')
+    .replace(/\p{Extended_Pictographic}/gu, ' ')
+    .replace(/[\uFE0E\uFE0F\u200D\u20E3]/g, '')
+    .replace(/[()[\]{}«»<>]/g, ' ')
+    .replace(/[*_~#^|\\•·]+/g, ' ')
+    .replace(/([!?.,:;])\1+/g, '$1')
+    .replace(/\.{2,}/g, '.')
     .replace(/\s+/g, ' ')
     .replace(/\s+([.!?؟。！？;:,])/g, '$1')
     .trim();
+}
+
+export function splitPiperTextIntoChunks(text: string, maxLength = 320): string[] {
+  const clean = sanitizeTextForPiperTts(text);
   if (!clean) return [];
   if (clean.length <= maxLength) return [clean];
 

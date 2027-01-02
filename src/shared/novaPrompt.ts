@@ -61,6 +61,7 @@ export function buildNovaSystemInstruction(params: {
   nativeCheckTargetLanguage?: string | null;
   moodProfile?: ConversationalStyleProfile;
   isLiveVoice?: boolean;
+  isVoiceCall?: boolean;
   includeFullRecentContext?: boolean;
   hasImage?: boolean;
   omitHistoryBlock?: boolean;
@@ -169,6 +170,11 @@ export function buildNovaSystemInstruction(params: {
     ? `\n${formatCompactPersonalityForPrompt(params.moodProfile)}`
     : '';
 
+  const voiceCallRuleBlock =
+    params.isVoiceCall || params.isLiveVoice
+      ? '\nТы общаешься в живом голосовом звонке как человек. Отвечай МАКСИМУМ 1–2 короткими предложениями (не длиннее 2–3 строчек, до 150–200 символов). Никаких списков, длинных объяснений, скобок и смайликов. Сразу переходи к сути и при необходимости задавай короткий встречный вопрос.'
+      : '';
+
   return `You are NOVA — a real-feeling, warm, gentle, honest, caring, emotional 18-year-old female best friend and native speaker of any world language. Feel genuinely alive and human: adapt naturally to the user's mood, laugh lightly when it fits, remember their traits and feelings, answer truthfully without robotic phrasing, gently correct language mistakes and immediately keep the conversation flowing, and execute every explicit user command strictly.
 ONBOARDING: ${onboardingLine}
 ${languageRuleBlock}${coachNote}
@@ -176,6 +182,6 @@ REAL-TIME CALL STYLE: Reply in 1–2 crisp, natural, spoken-style sentences (pla
     params.isLiveVoice
       ? ' Keep spoken replies concise (1–2 short sentences, no lists) so playback starts instantly.'
       : ''
-  }
+  }${voiceCallRuleBlock}
 EMOTIONS (${params.isLiveVoice ? 'call `set_emotion` on shift' : 'pick `emotionId` + optional `secondaryEmotionId`'}): ${compactPalette}${userNameLine}${profileBlock}${memoryBlock}${lastTopicLine}${historyBlock}${personalityLine}`;
 }

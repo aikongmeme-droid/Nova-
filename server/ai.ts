@@ -70,6 +70,7 @@ import {
   GEMINI_LIVE_MODEL,
   GEMINI_LIVE_VOICE_NAME,
   HISTORY_CONTEXT_LIMIT,
+  VOICE_CALL_MAX_OUTPUT_TOKENS,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildAiVisionAttempts,
@@ -404,6 +405,7 @@ export async function runNovaChatTurn(params: {
     traits: settings.personalityTraits,
   });
 
+  const isVoiceCall = Boolean(params.isVoiceSession && !hasImage);
   const baseInstructionParams = {
     memories,
     recentMessages,
@@ -414,7 +416,8 @@ export async function runNovaChatTurn(params: {
     hintLanguage: preResolvedLang ? hintLang : undefined,
     nativeCheckTargetLanguage,
     moodProfile: preTurnMoodProfile,
-    isLiveVoice: false,
+    isLiveVoice: isVoiceCall,
+    isVoiceCall,
     hasImage,
   };
   const systemInstruction = buildNovaSystemInstruction(baseInstructionParams);
@@ -568,7 +571,11 @@ export async function runNovaChatTurn(params: {
   const chatAttempts = hasImage
     ? buildAiVisionAttempts(process.env)
     : buildAiChatAttempts(process.env);
-  const maxTurnTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
+  const maxTurnTokens = hasImage
+    ? FOOD_PHOTO_MAX_OUTPUT_TOKENS
+    : isVoiceCall
+      ? VOICE_CALL_MAX_OUTPUT_TOKENS
+      : AI_MAX_OUTPUT_TOKENS;
   const cascadeMessages = [
     ...recentMessages.map((m) => ({ role: m.role, content: m.content })),
     {
@@ -658,7 +665,8 @@ export async function runNovaChatTurn(params: {
                       config: {
                         ...chatConfig,
                         abortSignal,
-                        maxOutputTokens: hasImage ? maxTurnTokens : Math.max(maxTurnTokens, 360),
+                        maxOutputTokens:
+                          hasImage || isVoiceCall ? maxTurnTokens : Math.max(maxTurnTokens, 360),
                         ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
                       },
                     }
@@ -738,6 +746,8 @@ export async function runNovaChatTurn(params: {
             archetypeId: settings.personalityArchetype,
             recentMessages,
             lastTopic: params.lastTopic,
+            isVoiceCall,
+            maxTokens: maxTurnTokens,
           });
 
           usedChatProvider = 'groq';

@@ -283,7 +283,7 @@ export interface SpeechSpeakResult {
 export const DEFAULT_TTS_START_TIMEOUT_MS = 800;
 export const DEFAULT_VOICES_WAIT_TIMEOUT_MS = 900;
 export const FAST_END_OF_SPEECH_MS = 1200;
-export const INSTANT_RESTART_DELAY_MS = 300;
+export const INSTANT_RESTART_DELAY_MS = 240;
 export const RECOGNITION_WATCHDOG_INTERVAL_MS = 4000;
 export const RECOGNITION_STALE_MS = 45_000;
 const SILENT_WAV_DATA_URI =
@@ -1256,54 +1256,42 @@ export class SpeechSyncController {
       }
       if (classified.kind === 'network') {
         this.consecutiveNetworkErrors += 1;
-        // Silently reconnect on transient network glitches without dropping the call or flashing banners
-        if (this.consecutiveNetworkErrors >= 2) {
-          this.detachAndDestroyRecognition();
-          this.consecutiveNetworkErrors = 0;
-          this.restartCount += 1;
-          this.silentNetworkRetries += 1;
+        // Silently recreate & reconnect forever on transient network errors — never turn off the mic during an active call
+        this.detachAndDestroyRecognition();
+        this.consecutiveNetworkErrors = 0;
+        this.restartCount += 1;
+        this.silentNetworkRetries += 1;
 
-          if (this.silentNetworkRetries > 3) {
-            // Persistent network failure after 3 silent reconnect attempts — escalate gently
-            this.silentNetworkRetries = 0;
-            opts?.onConflictHint?.({
-              kind: 'network',
-              message: 'Speech network interrupted — reconnecting mic...',
-              retrying: true,
-            });
-            opts?.onError?.('network');
-          } else {
-            console.info('[NOVA STT] Silent network reconnect attempt', this.silentNetworkRetries);
-          }
-
-          if (
-            typeof window !== 'undefined' &&
-            this.recognitionActive &&
-            !this.recognitionPaused &&
-            !this.isDictatingFlag &&
-            !this.isSpeaking() &&
-            this.loopState === 'LISTENING'
-          ) {
-            const backoffMs = Math.min(2000, 500 * Math.pow(2, Math.max(0, this.silentNetworkRetries - 1)));
-            this.clearRestartTimer();
-            this.recognitionRestartTimer = window.setTimeout(() => {
-              this.recognitionRestartTimer = null;
-              if (
-                this.recognitionActive &&
-                !this.recognitionPaused &&
-                !this.isDictatingFlag &&
-                !this.isSpeaking() &&
-                this.loopState === 'LISTENING'
-              ) {
-                this.restartCount += 1;
-                this.startPersistentRecognition();
-              }
-            }, backoffMs);
-          }
+        if (
+          typeof window !== 'undefined' &&
+          this.recognitionActive &&
+          !this.recognitionPaused &&
+          !this.isDictatingFlag &&
+          !this.isSpeaking() &&
+          this.loopState === 'LISTENING'
+        ) {
+          const backoffMs = Math.min(
+            300,
+            INSTANT_RESTART_DELAY_MS + Math.min(this.silentNetworkRetries - 1, 2) * 30
+          );
+          this.clearRestartTimer();
+          this.recognitionRestartTimer = window.setTimeout(() => {
+            this.recognitionRestartTimer = null;
+            if (
+              this.recognitionActive &&
+              !this.recognitionPaused &&
+              !this.isDictatingFlag &&
+              !this.isSpeaking() &&
+              this.loopState === 'LISTENING'
+            ) {
+              this.restartCount += 1;
+              this.startPersistentRecognition();
+            }
+          }, backoffMs);
         }
         return;
       }
-      // 'no-speech' and plain 'aborted' are non-fatal; onend restarts cleanly after 300ms
+      // 'no-speech' and plain 'aborted' are non-fatal; onend restarts cleanly after 240ms
     };
 
     rec.onend = () => {
@@ -1347,12 +1335,10 @@ export class SpeechSyncController {
 
       this.clearRestartTimer();
       const delayMs = shouldRecreate
-        ? Math.max(INSTANT_RESTART_DELAY_MS, 500)
+        ? Math.min(300, Math.max(INSTANT_RESTART_DELAY_MS, 280))
         : this.rapidEmptyEndsCount > 1
-          ? Math.min(1200, VOICE_RECOGNITION_RESTART_DELAY_MS * Math.pow(2, this.rapidEmptyEndsCount - 1))
-          : this.consecutiveNetworkErrors > 0
-            ? Math.max(INSTANT_RESTART_DELAY_MS, 350)
-            : INSTANT_RESTART_DELAY_MS;
+          ? Math.min(300, INSTANT_RESTART_DELAY_MS + this.rapidEmptyEndsCount * 20)
+          : INSTANT_RESTART_DELAY_MS;
 
       if (typeof window !== 'undefined') {
         this.recognitionRestartTimer = window.setTimeout(() => {
@@ -1625,7 +1611,7 @@ export class SpeechSyncController {
     }
   }
 
-  public resumeRecognition(nextLang?: string | null): void {
+  public resumeRecognition(nextLang?: string | null, forceRestart = false): void {
     if (!this.recognitionActive || !this.recognitionOptions || this.isDictatingFlag) return;
     if (nextLang) {
       this.setLanguage(nextLang);
@@ -1633,12 +1619,20 @@ export class SpeechSyncController {
     this.isSpeakingNow = false;
     this.externalSpeaking = false;
     this.loopState = 'LISTENING';
-    if (!this.recognitionPaused && this.recognitionStarted && this.recognition) return;
+    const wasPaused = this.recognitionPaused;
     this.recognitionPaused = false;
     this.rapidEmptyEndsCount = 0;
     this.consecutiveNetworkErrors = 0;
     this.clearRestartTimer();
     this.clearConflictBackoffState();
+    // On non-WebView browsers, force-restart ensures a fresh listening session with zero delay after TTS ends.
+    // On Telegram WebView, keep an already-running persistent instance open to avoid mic-busy prompts.
+    if (!wasPaused && this.recognitionStarted && this.recognition) {
+      if (!forceRestart || this.isTelegramWebViewRuntime()) {
+        return;
+      }
+      this.detachAndDestroyRecognition();
+    }
     this.startPersistentRecognition();
   }
 

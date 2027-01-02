@@ -11,6 +11,7 @@ import {
   mapPhonemesToIds,
   pairPiperReleaseAssets,
   parseVoiceMetadataFromId,
+  sanitizeTextForPiperTts,
   selectBestPiperVoice,
   splitPiperTextIntoChunks,
 } from './piperCatalog';
@@ -186,4 +187,23 @@ test('splitPiperTextIntoChunks, mapPhonemesToIds, and encodePcmToWav produce val
   assert.equal(String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11)), 'WAVE');
   assert.equal(view.getUint32(24, true), 22050);
   assert.equal(wav.byteLength, 44 + 5 * 2);
+});
+
+test('sanitizeTextForPiperTts strips asterisks, emojis, markdown, brackets, and extra symbols', () => {
+  const dirty = '**Привет** 😊 (как дела?) [всё супер]!!! ```js\nfoo()\n``` *отлично* 🔥 _друг_';
+  const cleaned = sanitizeTextForPiperTts(dirty);
+  assert.equal(cleaned.includes('*'), false);
+  assert.equal(cleaned.includes('('), false);
+  assert.equal(cleaned.includes(')'), false);
+  assert.equal(cleaned.includes('['), false);
+  assert.equal(cleaned.includes(']'), false);
+  assert.equal(cleaned.includes('😊'), false);
+  assert.equal(cleaned.includes('🔥'), false);
+  assert.equal(cleaned.includes('`'), false);
+  assert.equal(cleaned.includes('_'), false);
+  assert.equal(cleaned.includes('!!!'), false);
+  assert.ok(cleaned.includes('Привет'));
+  assert.ok(cleaned.includes('как дела?'));
+  assert.ok(cleaned.includes('отлично'));
+  assert.ok(cleaned.includes('друг'));
 });

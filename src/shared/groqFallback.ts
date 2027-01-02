@@ -1,6 +1,7 @@
 import {
   AI_MAX_OUTPUT_TOKENS,
   HISTORY_CONTEXT_LIMIT,
+  VOICE_CALL_MAX_OUTPUT_TOKENS,
   extractProviderReplyText,
   fetchWithTimeout,
   parseAiJsonTurnPayload,
@@ -112,6 +113,8 @@ export async function callGroqChatFallback(params: {
   recentMessages?: Array<{ role: string; content: string }>;
   lastTopic?: string | null;
   includeFullRecentContext?: boolean;
+  isVoiceCall?: boolean;
+  maxTokens?: number;
 }): Promise<EdgeChatTurnOutput> {
   const archetype = getPersonalityArchetypeSpec(params.archetypeId);
   const recentList = (params.recentMessages || []).slice(-HISTORY_CONTEXT_LIMIT);
@@ -151,10 +154,15 @@ export async function callGroqChatFallback(params: {
     hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
-    isLiveVoice: false,
+    isLiveVoice: Boolean(params.isVoiceCall),
+    isVoiceCall: Boolean(params.isVoiceCall),
   })}
 
-Return ONLY valid JSON with keys: transcript (string), reply (string, 1-3 short spoken-style sentences for normal chat with no markdown or lists unless details requested), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return ONLY valid JSON with keys: transcript (string), reply (string, ${
+    params.isVoiceCall
+      ? 'max 1-2 very short spoken sentences up to 150-200 chars, no lists, brackets, asterisks, or emojis'
+      : '1-3 short spoken-style sentences for normal chat with no markdown or lists unless details requested'
+  }), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User\'s name is ..." or other durable user preference/command), userMood (optional string).`;
 
   let userPrompt = userText;
   if (!userPrompt) {
@@ -188,7 +196,9 @@ Return ONLY valid JSON with keys: transcript (string), reply (string, 1-3 short 
           { role: 'user', content: userPrompt },
         ],
         temperature: 0.65,
-        max_tokens: AI_MAX_OUTPUT_TOKENS,
+        max_tokens:
+          params.maxTokens ??
+          (params.isVoiceCall ? VOICE_CALL_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
       }),
     },
     params.timeoutMs

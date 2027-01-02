@@ -1030,10 +1030,9 @@ test('SpeechSyncController rejects Nova self-echo during speaking and silently r
     controller.setExternalSpeaking(false);
     controller.resumeRecognition('ru-RU');
 
-    // 2) First 3 transient network bursts reconnect silently (zero onError, zero banner hint)
-    const expectedDelays = [500, 1000, 2000];
-    for (let burst = 0; burst < 3; burst += 1) {
-      recRef!.onerror?.({ error: 'network' });
+    // 2) Network errors silently recreate & reconnect forever within 240-300ms (zero onError, zero banner hint)
+    const expectedDelays = [240, 270, 300, 300, 300];
+    for (let burst = 0; burst < expectedDelays.length; burst += 1) {
       recRef!.onerror?.({ error: 'network' });
       assert.equal(errors.length, 0);
       assert.equal(hints.length, 0);
@@ -1042,13 +1041,9 @@ test('SpeechSyncController rejects Nova self-echo during speaking and silently r
       assert.equal(t!.delay, expectedDelays[burst]);
       t!.fn();
     }
-    assert.ok(startCalls >= 4);
-
-    // 3) 4th persistent burst escalates gently to onError('network')
-    recRef!.onerror?.({ error: 'network' });
-    recRef!.onerror?.({ error: 'network' });
-    assert.deepEqual(errors, ['network']);
-    assert.deepEqual(hints, ['network']);
+    assert.ok(startCalls >= 6);
+    assert.equal(errors.length, 0);
+    assert.equal(hints.length, 0);
 
     controller.stopRecognition();
   } finally {

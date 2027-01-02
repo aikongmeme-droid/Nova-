@@ -84,6 +84,7 @@ import {
   GEMINI_LIVE_VOICE_NAME,
   CHAT_HISTORY_CONTEXT_LIMIT,
   HISTORY_CONTEXT_LIMIT,
+  VOICE_CALL_MAX_OUTPUT_TOKENS,
   buildAiChatAttempts,
   buildAiTtsAttempts,
   buildAiVisionAttempts,
@@ -2325,6 +2326,7 @@ async function callSingleGeminiChatEdge(params: {
   audioBase64?: string;
   hasImage?: boolean;
   maxOutputTokens?: number;
+  strictMaxTokens?: boolean;
   lockedLanguage?: string | null;
 }): Promise<EdgeChatTurnOutput> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -2373,7 +2375,10 @@ async function callSingleGeminiChatEdge(params: {
             },
             required: ['transcript', 'reply', 'emotionId', 'detectedLanguage'],
           },
-          maxOutputTokens: params.hasImage ? maxOutputTokens : Math.max(maxOutputTokens, 360),
+          maxOutputTokens:
+            params.hasImage || params.strictMaxTokens
+              ? maxOutputTokens
+              : Math.max(maxOutputTokens, 360),
           ...(params.model.startsWith('gemini-3.5-')
             ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
             : params.model.startsWith('gemini-4-')
@@ -2561,9 +2566,17 @@ async function callAiChatWithFallbackEdge(params: {
   const hasImage = Boolean(cleanImageBase64);
   const imageMimeType = (params.imageMimeType || 'image/jpeg').trim() || 'image/jpeg';
 
+  const resolvedTaskType: AiTaskKind =
+    params.taskType ?? (hasImage ? 'food_vision' : 'text_chat');
+  const isVoiceCall = Boolean(!hasImage && resolvedTaskType === 'voice_chat');
+
   const jsonFooter = `
 
-Return strict JSON with keys: transcript (string), reply (string), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
+Return strict JSON with keys: transcript (string), reply (string${
+    isVoiceCall
+      ? ', max 1-2 very short spoken sentences up to 150-200 chars, no lists, brackets, asterisks, or emojis'
+      : ''
+  }), emotionId (string from catalog), secondaryEmotionId (optional string), detectedLanguage (BCP-47 string), explicitLanguageSwitch (optional string, ONLY when user explicitly commands changing language), requestedArchetype (optional string: adaptive, witty_friend, caring_confidante, curious_learner, energetic_cheerleader), memoryFact (optional concise fact such as "User's name is ..." or other durable user preference/command), userMood (optional string).`;
 
   const baseInstructionParams = {
     memories: memoriesList,
@@ -2577,7 +2590,8 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
     hintLanguage: params.lockedLanguage ? params.hintLanguage : undefined,
     nativeCheckTargetLanguage: params.nativeCheckTargetLanguage,
     moodProfile: params.moodProfile,
-    isLiveVoice: false,
+    isLiveVoice: isVoiceCall,
+    isVoiceCall,
     hasImage,
     strictTurnLanguage: params.strictTurnLanguage,
   };
@@ -2671,15 +2685,19 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
       activeAttempts = nonCooled;
     }
   }
-  const resolvedTaskType: AiTaskKind =
-    params.taskType ?? (hasImage ? 'food_vision' : 'text_chat');
   const estimatedInputTokens =
     estimateTokensForText(sysPrompt) +
     recentList.reduce((acc, m) => acc + estimateTokensForText(m.content), 0) +
     estimateTokensForText(params.textInput);
   const attempts = routeAttemptsByQuotaAndTask(activeAttempts, {
     taskType: resolvedTaskType,
-    estimatedTokens: estimatedInputTokens + (hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS),
+    estimatedTokens:
+      estimatedInputTokens +
+      (hasImage
+        ? FOOD_PHOTO_MAX_OUTPUT_TOKENS
+        : isVoiceCall
+          ? VOICE_CALL_MAX_OUTPUT_TOKENS
+          : AI_MAX_OUTPUT_TOKENS),
     rotateVoiceProviders: resolvedTaskType === 'voice_chat',
   });
 
@@ -2741,7 +2759,11 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
   const fallbackLang = hasImage
     ? params.nativeLanguage || params.lockedLanguage
     : params.lockedLanguage;
-  const maxCascadeTokens = hasImage ? FOOD_PHOTO_MAX_OUTPUT_TOKENS : AI_MAX_OUTPUT_TOKENS;
+  const maxCascadeTokens = hasImage
+    ? FOOD_PHOTO_MAX_OUTPUT_TOKENS
+    : isVoiceCall
+      ? VOICE_CALL_MAX_OUTPUT_TOKENS
+      : AI_MAX_OUTPUT_TOKENS;
 
   let lastError: unknown;
   const turnStartedAt = Date.now();
@@ -2774,6 +2796,7 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           audioBase64: params.audioBase64,
           hasImage,
           maxOutputTokens: maxCascadeTokens,
+          strictMaxTokens: isVoiceCall,
           lockedLanguage: fallbackLang,
         });
         recordProviderSuccess({
@@ -2848,6 +2871,8 @@ Return strict JSON with keys: transcript (string), reply (string), emotionId (st
           nativeLanguage: params.nativeLanguage,
           practiceLanguage: params.practiceLanguage,
           lastTopic: params.lastTopic,
+          isVoiceCall,
+          maxTokens: maxCascadeTokens,
         });
         recordProviderSuccess({
           provider: 'groq',

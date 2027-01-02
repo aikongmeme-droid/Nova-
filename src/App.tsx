@@ -1099,31 +1099,13 @@ export default function App() {
       status === 'speaking' ||
       (status === 'manual_fallback' && (fallbackRecording || inFlightVoiceTurnRef.current)));
 
-  // Automatically pause microphone if user remains silent for more than 30 seconds while listening
+  // Phone-call loop stays active continuously: never auto-stop on silence.
+  // The microphone turns off ONLY when the user taps STOP or Mute.
   useEffect(() => {
     if (!isCallLoopLive) {
       silenceTrackerRef.current.reset();
-      return;
     }
-
-    const silenceCheckInterval = window.setInterval(() => {
-      if (!isActiveRef.current) return;
-      if (
-        silenceTrackerRef.current.checkElapsed({
-          status: statusRef.current,
-          nowMs: Date.now(),
-          timeoutMs: SILENCE_AUTO_STOP_MS,
-        })
-      ) {
-        stopAllAudioPipeline();
-        showMicPermissionToast(
-          'Paused listening after a quiet spell — tap the mic whenever you are ready.'
-        );
-      }
-    }, 500);
-
-    return () => window.clearInterval(silenceCheckInterval);
-  }, [isCallLoopLive, showMicPermissionToast, stopAllAudioPipeline]);
+  }, [isCallLoopLive]);
 
   // Live 1s countdown & periodic server sync during active voice call (server is source of truth)
   useEffect(() => {
@@ -1209,7 +1191,8 @@ export default function App() {
         const res = await speakWithPiper({
           text,
           lang: targetLang,
-          maxChunkLength: 110,
+          maxChunkLength: 320,
+          mergeSingleBuffer: true,
           shouldContinue: () =>
             !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
           onProgress,
@@ -1240,7 +1223,7 @@ export default function App() {
           statusRef.current !== 'paused' &&
           statusRef.current !== 'microphone_busy'
         ) {
-          speechSyncRef.current.resumeRecognition();
+          speechSyncRef.current.resumeRecognition(undefined, true);
         }
         signal?.removeEventListener('abort', forwardAbort);
         if (activeTtsAbortRef.current === localAbort) {
@@ -2069,7 +2052,8 @@ export default function App() {
                       lastTranscript: cleanText,
                       lockedLanguage: lockedLanguageRef.current || utteranceLangInfo.language,
                       browserLanguage: typeof navigator !== 'undefined' ? navigator.language : null,
-                    })
+                    }),
+                    true
                   );
                 }
               }
@@ -2079,8 +2063,11 @@ export default function App() {
       },
       onError: (code) => {
         if (voiceSessionSeqRef.current !== mySeq) return;
-        const shouldSwitchToWhisperFallback =
-          code === 'unsupported' || code === 'network';
+        if (code === 'network') {
+          // Keep the hands-free phone call alive — speechSync auto-restarts silently every 240-300ms
+          return;
+        }
+        const shouldSwitchToWhisperFallback = code === 'unsupported';
         if (shouldSwitchToWhisperFallback) {
           if (code === 'unsupported') setMicPermission('unsupported');
           if (isMediaRecorderFallbackSupported() && isActiveRef.current) {
@@ -2114,9 +2101,7 @@ export default function App() {
         showMicPermissionToast(
           code === 'not-allowed'
             ? formatNovaNotice('mic_blocked', 'en-US')
-            : code === 'network'
-              ? formatNovaNotice('connection_glitch', 'en-US')
-              : formatNovaNotice('mic_busy', 'en-US')
+            : formatNovaNotice('mic_busy', 'en-US')
         );
       },
     });
