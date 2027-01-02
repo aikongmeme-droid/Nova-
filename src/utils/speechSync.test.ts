@@ -958,3 +958,102 @@ test('PhoneVoiceCall onInterrupt triggers barge-in when user speaks while Nova i
   }
 });
 
+test('SpeechSyncController rejects Nova self-echo during speaking and silently reconnects transient network glitches', () => {
+  const env = setupMockSpeechEnvironment({ autoStartDelayMs: null });
+  const win = globalThis.window as unknown as {
+    SpeechRecognition?: new () => unknown;
+    setTimeout: (fn: () => void, ms?: number) => number;
+    clearTimeout: (id: number) => void;
+  };
+  const timers: Array<{ delay: number; fn: () => void }> = [];
+  win.setTimeout = (fn: () => void, delay = 0) => {
+    timers.push({ delay, fn });
+    return timers.length;
+  };
+  win.clearTimeout = () => {};
+
+  let recRef: {
+    onresult: ((ev: {
+      resultIndex: number;
+      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+    }) => void) | null;
+    onerror: ((ev: { error?: string }) => void) | null;
+  } | null = null;
+  let startCalls = 0;
+
+  class MockEchoAndNetRec {
+    lang = 'ru-RU';
+    continuous = true;
+    interimResults = true;
+    maxAlternatives = 1;
+    onresult = null;
+    onerror = null;
+    onend = null;
+    onspeechstart = null;
+    onsoundstart = null;
+    onstart = null;
+    constructor() {
+      recRef = this;
+    }
+    start() {
+      startCalls += 1;
+    }
+    stop() {}
+    abort() {}
+  }
+
+  win.SpeechRecognition = MockEchoAndNetRec;
+  try {
+    const controller = new SpeechSyncController('ru-RU');
+    let interrupted = 0;
+    const errors: string[] = [];
+    const hints: string[] = [];
+    controller.startRecognition({
+      lang: 'ru-RU',
+      onInterrupt: () => {
+        interrupted += 1;
+      },
+      onError: (code) => errors.push(code),
+      onConflictHint: (info) => hints.push(info.kind),
+      onFinalTranscript: () => {},
+    });
+
+    // 1) Self-echo matching Nova's active spoken text must NOT trigger barge-in
+    controller.setExternalSpeaking(true, 'Привет! Как прошёл твой день сегодня?');
+    recRef!.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: false, 0: { transcript: 'Как прошёл твой день' } }],
+    });
+    assert.equal(interrupted, 0);
+    assert.equal(controller.isSpeaking(), true);
+
+    controller.setExternalSpeaking(false);
+    controller.resumeRecognition('ru-RU');
+
+    // 2) First 3 transient network bursts reconnect silently (zero onError, zero banner hint)
+    const expectedDelays = [500, 1000, 2000];
+    for (let burst = 0; burst < 3; burst += 1) {
+      recRef!.onerror?.({ error: 'network' });
+      recRef!.onerror?.({ error: 'network' });
+      assert.equal(errors.length, 0);
+      assert.equal(hints.length, 0);
+      const t = timers.pop();
+      assert.ok(t);
+      assert.equal(t!.delay, expectedDelays[burst]);
+      t!.fn();
+    }
+    assert.ok(startCalls >= 4);
+
+    // 3) 4th persistent burst escalates gently to onError('network')
+    recRef!.onerror?.({ error: 'network' });
+    recRef!.onerror?.({ error: 'network' });
+    assert.deepEqual(errors, ['network']);
+    assert.deepEqual(hints, ['network']);
+
+    controller.stopRecognition();
+  } finally {
+    env.restore();
+  }
+});
+
+

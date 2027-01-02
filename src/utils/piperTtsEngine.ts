@@ -638,20 +638,21 @@ async function getOrCreateInferenceSession(
   session: import('onnxruntime-web/wasm').InferenceSession;
   config: PiperModelConfig;
   ort: typeof import('onnxruntime-web/wasm');
+  cacheHit: boolean;
 }> {
   const ort = await loadOrtWasm();
 
   // 1. Fast singleton hit — NEVER re-read IndexedDB or recreate ONNX session
   const cachedSession = ortSessions.get(voice.id);
   if (cachedSession) {
-    return { ...cachedSession, ort };
+    return { ...cachedSession, ort, cacheHit: true };
   }
 
   // 2. Deduplicate concurrent session initialization for the same voice
   const inFlight = ortSessionPromises.get(voice.id);
   if (inFlight) {
     const resolved = await inFlight;
-    return { ...resolved, ort };
+    return { ...resolved, ort, cacheHit: true };
   }
 
   const createPromise = (async () => {
@@ -681,7 +682,7 @@ async function getOrCreateInferenceSession(
 
   ortSessionPromises.set(voice.id, createPromise);
   const entry = await createPromise;
-  return { ...entry, ort };
+  return { ...entry, ort, cacheHit: false };
 }
 
 async function phonemizeChunk(
@@ -805,12 +806,33 @@ async function synthesizePiperChunkPcm(
     feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(speakerId)]), [1]);
   }
 
-  const outputs = await session.run(feeds);
-  const outTensor = outputs.output ?? Object.values(outputs)[0];
-  if (!outTensor?.data) return null;
-  // Clone slice so WASM backend can reuse its internal output buffer safely on next chunk
-  const rawData = outTensor.data as Float32Array;
-  return { pcm: new Float32Array(rawData), sampleRate };
+  let outputs: Record<string, import('onnxruntime-web/wasm').Tensor> | null = null;
+  try {
+    outputs = await session.run(feeds);
+    const outTensor = outputs.output ?? Object.values(outputs)[0];
+    if (!outTensor?.data) return null;
+    // Clone slice so WASM backend can reuse/dispose its internal output buffer safely on next chunk
+    const rawData = outTensor.data as Float32Array;
+    return { pcm: new Float32Array(rawData), sampleRate };
+  } finally {
+    // Explicitly dispose WASM-backed tensors to prevent memory creep during multi-hour voice calls
+    for (const tensor of Object.values(feeds)) {
+      try {
+        (tensor as unknown as { dispose?: () => void }).dispose?.();
+      } catch {
+        // ignore dispose errors on older runtime builds
+      }
+    }
+    if (outputs) {
+      for (const tensor of Object.values(outputs)) {
+        try {
+          (tensor as unknown as { dispose?: () => void }).dispose?.();
+        } catch {
+          // ignore dispose errors on older runtime builds
+        }
+      }
+    }
+  }
 }
 
 export async function synthesizePiperWav(
@@ -957,6 +979,7 @@ async function playPcmChunkWithAudioContext(
       try {
         source.onended = null;
         source.disconnect();
+        source.buffer = null;
       } catch {
         // ignore disconnect errors
       }
@@ -1027,6 +1050,13 @@ async function playPcmChunkWithHtmlAudioFallback(
           audio.onended = null;
           audio.onerror = null;
           audio.ontimeupdate = null;
+          try {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          } catch {
+            // ignore cleanup errors
+          }
           activeAudio = null;
         }
         revokeActiveObjectUrl(objectUrl);
@@ -1062,13 +1092,23 @@ async function playPcmChunkWithHtmlAudioFallback(
   }
 }
 
+export interface PiperSpeakMetrics {
+  sessionMs: number;
+  firstChunkMs: number | null;
+  totalSynthesisMs: number;
+  chunks: number;
+  cacheHit: boolean;
+}
+
 export interface SpeakWithPiperOptions {
   text: string;
   lang?: string;
   voiceId?: string | null;
+  maxChunkLength?: number;
   shouldContinue?: () => boolean;
   onStart?: () => void;
   onProgress?: (progress: number) => void;
+  onMetrics?: (metrics: PiperSpeakMetrics) => void;
   onEnd?: (result: { played: boolean; aborted: boolean; voiceId: string | null; error?: string }) => void;
   signal?: AbortSignal;
 }
@@ -1080,7 +1120,13 @@ export interface SpeakWithPiperResult {
   lang: string;
   voiceId: string | null;
   error?: string;
+  metrics?: PiperSpeakMetrics;
 }
+
+const piperNow = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
 
 export async function speakWithPiper(
   options: SpeakWithPiperOptions
@@ -1110,6 +1156,13 @@ export async function speakWithPiper(
     localAbort.signal.aborted ||
     (options.shouldContinue ? !options.shouldContinue() : false);
 
+  const speakStartedAt = piperNow();
+  let sessionMs = 0;
+  let firstChunkMs: number | null = null;
+  let totalSynthesisMs = 0;
+  let cacheHit = false;
+  let chunkCount = 0;
+
   try {
     // Ensure catalog is populated (uses 24h localStorage cache, never blocks when cached)
     const catalog =
@@ -1134,16 +1187,26 @@ export async function speakWithPiper(
       return { played: false, aborted: false, source: 'text', lang: targetLang, voiceId: null, error: err };
     }
 
-    const chunks = splitPiperTextIntoChunks(cleanText, 150);
+    // Shorter chunks (default 110 chars) start first sound faster during live voice calls
+    const chunkMaxLen =
+      typeof options.maxChunkLength === 'number' && options.maxChunkLength >= 40
+        ? Math.floor(options.maxChunkLength)
+        : 110;
+    const chunks = splitPiperTextIntoChunks(cleanText, chunkMaxLen);
+    chunkCount = chunks.length;
     if (!chunks.length) {
       options.onEnd?.({ played: false, aborted: false, voiceId: chosenVoice.id });
       return { played: false, aborted: false, source: 'text', lang: chosenVoice.lang, voiceId: chosenVoice.id };
     }
 
-    // Singleton ONNX session — created once per voice, reused for every reply
+    // Singleton ONNX session — created once per voice, reused for every reply without re-reading IndexedDB
+    const sessionStart = piperNow();
     const sessionBundle = await getOrCreateInferenceSession(chosenVoice, {
       signal: localAbort.signal,
     });
+    sessionMs = Math.max(0, piperNow() - sessionStart);
+    cacheHit = sessionBundle.cacheHit;
+
     if (isCanceled()) {
       options.onEnd?.({ played: false, aborted: true, voiceId: chosenVoice.id });
       return { played: false, aborted: true, source: 'text', lang: chosenVoice.lang, voiceId: chosenVoice.id };
@@ -1158,10 +1221,19 @@ export async function speakWithPiper(
       error: null,
     });
 
+    const timedSynth = (chunkText: string) => {
+      const s0 = piperNow();
+      return synthesizePiperChunkPcm(chunkText, chosenVoice, sessionBundle, 0, localAbort.signal)
+        .then((res) => {
+          totalSynthesisMs += Math.max(0, piperNow() - s0);
+          return res;
+        });
+    };
+
     // Double-buffered sentence-by-sentence pipeline:
     // Start playing chunk 0 immediately while synthesizing chunk 1 in the background.
     let nextSynthesisPromise: Promise<{ pcm: Float32Array; sampleRate: number } | null> | null =
-      synthesizePiperChunkPcm(chunks[0], chosenVoice, sessionBundle, 0, localAbort.signal);
+      timedSynth(chunks[0]);
 
     let playedAny = false;
     let startedSpeaking = false;
@@ -1175,19 +1247,14 @@ export async function speakWithPiper(
 
       // Kick off lookahead synthesis for the next sentence while current sentence plays
       if (i + 1 < chunks.length && !isCanceled()) {
-        nextSynthesisPromise = synthesizePiperChunkPcm(
-          chunks[i + 1],
-          chosenVoice,
-          sessionBundle,
-          0,
-          localAbort.signal
-        ).catch(() => null);
+        nextSynthesisPromise = timedSynth(chunks[i + 1]).catch(() => null);
       }
 
       if (!generated?.pcm?.length) continue;
 
       if (!startedSpeaking) {
         startedSpeaking = true;
+        firstChunkMs = Math.max(0, piperNow() - speakStartedAt);
         emitStatus({
           phase: 'speaking',
           voiceId: chosenVoice.id,
@@ -1221,6 +1288,8 @@ export async function speakWithPiper(
           chunkProgress
         );
       }
+      // Drop reference to played PCM buffer immediately for GC on long sessions
+      generated.pcm = new Float32Array(0);
       if (chunkPlayed) {
         playedAny = true;
       } else if (!isCanceled()) {
@@ -1228,6 +1297,15 @@ export async function speakWithPiper(
         break;
       }
     }
+
+    const metrics: PiperSpeakMetrics = {
+      sessionMs: Math.round(sessionMs),
+      firstChunkMs: firstChunkMs !== null ? Math.round(firstChunkMs) : null,
+      totalSynthesisMs: Math.round(totalSynthesisMs),
+      chunks: chunkCount,
+      cacheHit,
+    };
+    options.onMetrics?.(metrics);
 
     const aborted = isCanceled();
     if (!aborted) {
@@ -1246,6 +1324,7 @@ export async function speakWithPiper(
       lang: chosenVoice.lang,
       voiceId: chosenVoice.id,
       error: err,
+      metrics,
     };
   } catch (err) {
     if (isCanceled() || (err instanceof DOMException && err.name === 'AbortError')) {

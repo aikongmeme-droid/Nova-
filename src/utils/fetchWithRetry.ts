@@ -8,9 +8,11 @@ export interface FetchWithRetryOptions {
   timeoutMs?: number;
   maxRetries?: number;
   retryDelayMs?: number;
+  backoffFactor?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onRetry?: (info: { attempt: number; delayMs: number; reason: string }) => void;
 }
 
 export function isRetryableHttpStatus(status: number): boolean {
@@ -62,6 +64,7 @@ export async function fetchWithRetry(
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_API_TIMEOUT_MS);
   const maxRetries = Math.max(0, options.maxRetries ?? 1);
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const backoffFactor = Math.max(1, options.backoffFactor ?? 1);
   const externalSignal = options.signal ?? init.signal ?? undefined;
 
   let lastError: unknown = null;
@@ -82,6 +85,8 @@ export async function fetchWithRetry(
       attemptAbort.abort();
     }, timeoutMs);
 
+    const delayForAttempt = Math.round(retryDelayMs * Math.pow(backoffFactor, attempt));
+
     try {
       const response = await fetchFn(input, {
         ...init,
@@ -95,7 +100,12 @@ export async function fetchWithRetry(
         } catch {
           // ignore cancel errors
         }
-        await sleepFn(retryDelayMs, externalSignal);
+        options.onRetry?.({
+          attempt: attempt + 1,
+          delayMs: delayForAttempt,
+          reason: `http-${response.status}`,
+        });
+        await sleepFn(delayForAttempt, externalSignal);
         continue;
       }
 
@@ -106,7 +116,12 @@ export async function fetchWithRetry(
       }
       lastError = timedOut ? new DOMException('Request timed out', 'AbortError') : err;
       if (attempt < maxRetries && isRetryableFetchError(lastError)) {
-        await sleepFn(retryDelayMs, externalSignal);
+        options.onRetry?.({
+          attempt: attempt + 1,
+          delayMs: delayForAttempt,
+          reason: timedOut ? 'timeout' : err instanceof Error ? err.name : 'network',
+        });
+        await sleepFn(delayForAttempt, externalSignal);
         continue;
       }
       throw lastError;

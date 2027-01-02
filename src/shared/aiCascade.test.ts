@@ -70,7 +70,7 @@ test('buildNovaSystemPrompt and buildNovaSystemInstruction enforce voice persona
   assert.ok(instruction.includes('REAL-TIME CALL STYLE'));
 });
 
-test('buildAiChatAttempts and buildAiVisionAttempts strictly include only Gemini (first) and Groq (second) with 2000ms text timeout', () => {
+test('buildAiChatAttempts and buildAiVisionAttempts strictly include only Gemini (first) and Groq (second) with 5000ms text timeout', () => {
   const fullEnv = {
     GEMINI_API_KEY: 'g-key',
     GROQ_API_KEY: 'q-key',
@@ -92,8 +92,8 @@ test('buildAiChatAttempts and buildAiVisionAttempts strictly include only Gemini
   for (const attempt of chatAttempts) {
     assert.equal(
       attempt.timeoutMs,
-      2000,
-      `Expected strict 2000ms timeout for ${attempt.provider}:${attempt.model}, got ${attempt.timeoutMs}`
+      5000,
+      `Expected strict 5000ms timeout for ${attempt.provider}:${attempt.model}, got ${attempt.timeoutMs}`
     );
     assert.ok(
       attempt.provider === 'gemini' || attempt.provider === 'groq',
@@ -167,7 +167,7 @@ test('askNovaCascade fails over sequentially from Gemini (429) to Groq and ignor
     assert.equal(called.some((c) => c.startsWith('FORBIDDEN')), false);
     const uniqueOrdered = called.filter((p, idx) => idx === 0 || called[idx - 1] !== p);
     assert.deepEqual(uniqueOrdered, ['gemini', 'groq']);
-    assert.equal(groqMessagesCount, 11); // 1 system + 10 recent messages
+    assert.equal(groqMessagesCount, 9); // 1 system + 8 recent messages
   } finally {
     globalThis.fetch = originalFetch;
   }

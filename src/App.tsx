@@ -63,6 +63,7 @@ import {
   initNovaWebViewVoice,
 } from './utils/novaWebViewVoice';
 import {
+  type PiperSpeakMetrics,
   loadPiperVoiceCatalog,
   speakWithPiper,
   stopPiperSpeaking,
@@ -72,6 +73,7 @@ import {
   IMAGE_API_TIMEOUT_MS,
   fetchWithRetry,
 } from './utils/fetchWithRetry';
+import { VoiceTurnMetricsTracker } from './utils/voiceTurnMetrics';
 import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
@@ -1179,7 +1181,8 @@ export default function App() {
       _emotion?: string | null,
       shouldContinue?: () => boolean,
       onProgress?: (progress: number) => void,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      onMetrics?: (metrics: PiperSpeakMetrics) => void
     ): Promise<boolean> => {
       lastTtsErrorRef.current = null;
       setSubtitleTtsError(null);
@@ -1202,13 +1205,15 @@ export default function App() {
         detectLanguage(text) ||
         'ru-RU';
       try {
-        speechSyncRef.current.setExternalSpeaking(true);
+        speechSyncRef.current.setExternalSpeaking(true, text);
         const res = await speakWithPiper({
           text,
           lang: targetLang,
+          maxChunkLength: 110,
           shouldContinue: () =>
             !localAbort.signal.aborted && (shouldContinue ? shouldContinue() : true),
           onProgress,
+          onMetrics,
           signal: localAbort.signal,
         });
         setLastTtsProvider(res.source);
@@ -1278,6 +1283,11 @@ export default function App() {
       activeTurnAbortRef.current = turnAbort;
       const turnTimeoutMs = payload.imageBase64 ? IMAGE_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS;
       const turnLangVersion = practiceLanguageVersionRef.current;
+      const sttDurationMs = payload.fromVoiceSession
+        ? speechSyncRef.current.consumeLastSttDurationMs()
+        : null;
+      const turnMetrics = new VoiceTurnMetricsTracker(myTurnSeq, { sttMs: sttDurationMs });
+      const llmStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       if (payload.fromVoiceSession) {
         dispatchVoiceEvent({ type: 'RECOGNITION_TRANSCRIPT' });
       }
@@ -1385,9 +1395,21 @@ export default function App() {
           },
           {
             timeoutMs: turnTimeoutMs,
-            maxRetries: 1,
-            retryDelayMs: 450,
+            maxRetries: payload.fromVoiceSession ? 2 : 1,
+            retryDelayMs: payload.fromVoiceSession ? 350 : 450,
+            backoffFactor: payload.fromVoiceSession ? 2 : 1,
             signal: turnAbort.signal,
+            onRetry: (info) => {
+              turnMetrics.markRetry();
+              if (payload.fromVoiceSession) {
+                console.info('[NOVA VOICE] Silent LLM retry', {
+                  turn: myTurnSeq,
+                  attempt: info.attempt,
+                  delayMs: info.delayMs,
+                  reason: info.reason,
+                });
+              }
+            },
           }
         );
       } catch (fetchErr) {
@@ -1395,7 +1417,15 @@ export default function App() {
           myTurnSeq !== turnSeqRef.current ||
           (fetchErr instanceof DOMException && fetchErr.name === 'AbortError' && turnAbort.signal.aborted && !isActiveRef.current)
         ) {
+          turnMetrics.markInterrupted();
+          if (payload.fromVoiceSession) {
+            turnMetrics.flushToConsole();
+          }
           return null;
+        }
+        turnMetrics.markError(fetchErr instanceof Error ? fetchErr.message : 'network-error');
+        if (payload.fromVoiceSession) {
+          turnMetrics.flushToConsole();
         }
         const fallbackLine = formatNovaNotice('connection_glitch', 'en-US');
         // Show error in ONE place only — never duplicate between top toast banner and subtitles
@@ -1427,6 +1457,14 @@ export default function App() {
         data = {};
       }
 
+      if (myTurnSeq !== turnSeqRef.current) {
+        turnMetrics.markInterrupted();
+        if (payload.fromVoiceSession) {
+          turnMetrics.flushToConsole();
+        }
+        return null;
+      }
+
       if (!res.ok || data.ok === false || (typeof data.reply === 'string' && !data.reply.trim() && !data.ignored)) {
         const fallbackLine =
           res.status === 401
@@ -1434,6 +1472,10 @@ export default function App() {
             : typeof data.error === 'string' && data.error.trim()
               ? data.error.trim()
               : formatNovaNotice('connection_glitch', 'en-US');
+        turnMetrics.markError(`http-${res.status}`);
+        if (payload.fromVoiceSession) {
+          turnMetrics.flushToConsole();
+        }
         // Show error in ONE place only — never duplicate between top toast banner and subtitles
         if (payload.fromVoiceSession || subtitlesEnabled) {
           dismissMicToast();
@@ -1604,6 +1646,8 @@ export default function App() {
         }
       };
 
+      const llmClientLatencyMs =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - llmStartedAt;
       const replyLang = detectLanguage(data.reply || '');
       const providerUsed =
         data.diagnostics?.providerUsed || data.diagnostics?.provider || data.provider || 'gemini';
@@ -1612,7 +1656,15 @@ export default function App() {
         typeof data.diagnostics?.llmLatencyMs === 'number' ? data.diagnostics.llmLatencyMs : 0;
       const detectedLang = toShortVoiceLang(replyLang);
       setLastLlmProvider(String(providerUsed));
-      console.info('[NOVA TURN]', { providerUsed, modelUsed, latencyMs: llmLatencyMs, detectedLang });
+      turnMetrics.recordLlm({
+        clientLatencyMs: llmClientLatencyMs,
+        serverLatencyMs: llmLatencyMs,
+        provider: String(providerUsed),
+        model: String(modelUsed),
+      });
+      if (!payload.fromVoiceSession) {
+        console.info('[NOVA TURN]', { providerUsed, modelUsed, latencyMs: llmLatencyMs, detectedLang });
+      }
 
       if (data.reply) {
         lastAiReplyRef.current = {
@@ -1650,14 +1702,18 @@ export default function App() {
             }
           };
 
-          // Single FIFO Edge Neural TTS MP3 player (/api/tts) — zero browser speechSynthesis fallback
+          // Local Piper TTS (ONNX singleton + IndexedDB cache + sentence-by-sentence streaming)
           if (canKeepPlaying()) {
             const playedServer = await tryPlayServerTtsFallback(
               data.reply,
               replyLang,
               resolvedPrimaryId,
               canKeepPlaying,
-              handleSubtitleAndEmotionProgress
+              handleSubtitleAndEmotionProgress,
+              turnAbort.signal,
+              (piperMetrics) => {
+                turnMetrics.recordPiper(piperMetrics);
+              }
             );
             if (playedServer && voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
               setSubtitleNeedsTapToHear(false);
@@ -1669,8 +1725,14 @@ export default function App() {
           if (voiceSessionSeqRef.current === turnSessionSeq && turnSeqRef.current === myTurnSeq) {
             setSubtitleNeedsTapToHear(false);
             setSubtitleTtsError(null);
+          } else {
+            turnMetrics.markInterrupted();
           }
         })().finally(() => {
+          if (turnSeqRef.current !== myTurnSeq) {
+            turnMetrics.markInterrupted();
+          }
+          turnMetrics.flushToConsole();
           if (
             isActiveRef.current &&
             voiceSessionSeqRef.current === turnSessionSeq &&
@@ -1842,11 +1904,17 @@ export default function App() {
       finalSilenceMs: FAST_END_OF_SPEECH_MS,
       onInterrupt: () => {
         if (!isActiveRef.current || voiceSessionSeqRef.current !== mySeq) return;
+        console.info('[NOVA VOICE] Barge-in interrupt — stopping audio & LLM turn, keeping call open');
         turnSeqRef.current += 1;
         activeTurnAbortRef.current?.abort();
         activeTurnAbortRef.current = null;
+        if (activeTtsAbortRef.current) {
+          activeTtsAbortRef.current.abort();
+          activeTtsAbortRef.current = null;
+        }
         speechSyncRef.current.cancelSynthesis();
         stopFallbackAudio();
+        setSubtitleTtsError(null);
         inFlightVoiceTurnRef.current = false;
         dispatchVoiceEvent({ type: 'TTS_COMPLETED' });
         syncStatus('listening');

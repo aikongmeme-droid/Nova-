@@ -6,6 +6,10 @@ import {
   hasActiveMicStream,
   releaseMicStreamSingleton,
 } from './micStreamSingleton';
+import {
+  evaluateBargeInCandidate,
+  shouldSuppressPostSpeechEcho,
+} from './bargeInGuard';
 
 export interface VoiceLike {
   name: string;
@@ -585,6 +589,7 @@ export class SpeechSyncController {
   private pendingConflictBackoffUntilMs = 0;
   private conflictBackoffRetries = 0;
   private consecutiveNetworkErrors = 0;
+  private silentNetworkRetries = 0;
   private rapidEmptyEndsCount = 0;
   private lastErrorCode = '';
   private lastDiagnosticError = '';
@@ -601,6 +606,12 @@ export class SpeechSyncController {
   private micPermissionGranted = false;
   private isSpeakingNow = false;
   private externalSpeaking = false;
+  private activeSpokenText = '';
+  private lastSpokenText = '';
+  private speakingStartedAtMs = 0;
+  private speakingStoppedAtMs = 0;
+  private utteranceStartedAtMs = 0;
+  private lastSttDurationMs: number | null = null;
 
   private lockedDeviceVoiceURI: string | null = null;
   private lockedDeviceVoiceLang: string | null = null;
@@ -669,17 +680,32 @@ export class SpeechSyncController {
     return this.isSpeakingNow || this.externalSpeaking;
   }
 
-  public setExternalSpeaking(speaking: boolean): void {
+  public setExternalSpeaking(speaking: boolean, spokenText?: string): void {
     this.externalSpeaking = speaking;
     if (speaking) {
+      this.speakingStartedAtMs = Date.now();
+      this.activeSpokenText = typeof spokenText === 'string' ? spokenText.trim() : '';
       if (this.recognitionActive) {
         this.pauseRecognition('SPEAKING');
       } else {
         this.loopState = 'SPEAKING';
       }
-    } else if (!this.isSpeakingNow && !this.recognitionActive) {
-      this.loopState = 'IDLE';
+    } else {
+      if (this.activeSpokenText) {
+        this.lastSpokenText = this.activeSpokenText;
+      }
+      this.activeSpokenText = '';
+      this.speakingStoppedAtMs = Date.now();
+      if (!this.isSpeakingNow && !this.recognitionActive) {
+        this.loopState = 'IDLE';
+      }
     }
+  }
+
+  public consumeLastSttDurationMs(): number | null {
+    const val = this.lastSttDurationMs;
+    this.lastSttDurationMs = null;
+    return val;
   }
 
   public setLoopState(next: VoiceLoopState): void {
@@ -971,6 +997,7 @@ export class SpeechSyncController {
       this.recognitionStarted = true;
       this.lastActivityAt = Date.now();
       this.consecutiveNetworkErrors = 0;
+      this.silentNetworkRetries = 0;
     };
 
     rec.onspeechstart = () => {
@@ -984,7 +1011,11 @@ export class SpeechSyncController {
       ) {
         return;
       }
-      this.lastActivityAt = Date.now();
+      const now = Date.now();
+      this.lastActivityAt = now;
+      if (this.utteranceStartedAtMs === 0) {
+        this.utteranceStartedAtMs = now;
+      }
       this.rapidEmptyEndsCount = 0;
       this.clearConflictBackoffState();
       this.setPermissionState('granted');
@@ -1039,15 +1070,35 @@ export class SpeechSyncController {
       }
 
       const hasSpeech = finalChunks.length > 0 || Boolean(interimChunk);
+      const nowMs = Date.now();
+      const combinedCandidate = `${finalChunks.join(' ')} ${interimChunk}`.replace(/\s+/g, ' ').trim();
 
-      // Barge-in interrupt when user speaks while Nova is talking (non-Telegram WebView only to prevent speaker echo loop)
+      // Smart barge-in with anti-self-interruption guard (works in browsers & Telegram WebView):
+      // rejects speaker startup pop, too-short clicks, and Nova's own speaker echo.
       if (this.isSpeaking()) {
-        if (hasSpeech && opts.onInterrupt && !this.isTelegramWebViewRuntime()) {
-          this.isSpeakingNow = false;
-          this.externalSpeaking = false;
-          this.recognitionPaused = false;
-          this.loopState = 'LISTENING';
-          opts.onInterrupt();
+        if (hasSpeech && opts.onInterrupt) {
+          const check = evaluateBargeInCandidate({
+            transcript: combinedCandidate,
+            isFinal: finalChunks.length > 0,
+            speakingStartedAtMs: this.speakingStartedAtMs,
+            nowMs,
+            activeSpokenText: this.activeSpokenText,
+          });
+          if (check.allowInterrupt) {
+            if (this.activeSpokenText) {
+              this.lastSpokenText = this.activeSpokenText;
+            }
+            this.activeSpokenText = '';
+            this.speakingStoppedAtMs = nowMs;
+            this.isSpeakingNow = false;
+            this.externalSpeaking = false;
+            this.recognitionPaused = false;
+            this.loopState = 'LISTENING';
+            this.utteranceStartedAtMs = nowMs;
+            opts.onInterrupt();
+          } else {
+            return;
+          }
         } else {
           return;
         }
@@ -1057,11 +1108,28 @@ export class SpeechSyncController {
         return;
       }
 
+      // Suppress trailing speaker reverb echo immediately after Nova finishes speaking
+      if (
+        hasSpeech &&
+        shouldSuppressPostSpeechEcho({
+          transcript: combinedCandidate,
+          lastSpokenText: this.lastSpokenText,
+          speakingStoppedAtMs: this.speakingStoppedAtMs,
+          nowMs,
+        })
+      ) {
+        return;
+      }
+
       this.rapidEmptyEndsCount = 0;
       this.clearConflictBackoffState();
       this.setPermissionState('granted');
 
       if (!hasSpeech) return;
+      if (this.utteranceStartedAtMs === 0) {
+        this.utteranceStartedAtMs = nowMs;
+      }
+      this.silentNetworkRetries = 0;
 
       const silenceMs =
         typeof opts.finalSilenceMs === 'number' && opts.finalSilenceMs > 0
@@ -1110,6 +1178,9 @@ export class SpeechSyncController {
             }
             this.lastEmittedFinal = pending;
             this.consecutiveNetworkErrors = 0;
+            this.lastSttDurationMs =
+              this.utteranceStartedAtMs > 0 ? Math.max(0, Date.now() - this.utteranceStartedAtMs) : null;
+            this.utteranceStartedAtMs = 0;
             this.recognitionOptions?.onAudioActivity?.();
             this.recognitionOptions?.onFinalTranscript(pending);
           }, silenceMs);
@@ -1142,6 +1213,9 @@ export class SpeechSyncController {
             }
             this.lastEmittedFinal = pending;
             this.consecutiveNetworkErrors = 0;
+            this.lastSttDurationMs =
+              this.utteranceStartedAtMs > 0 ? Math.max(0, Date.now() - this.utteranceStartedAtMs) : null;
+            this.utteranceStartedAtMs = 0;
             this.recognitionOptions?.onAudioActivity?.();
             this.recognitionOptions?.onFinalTranscript(pending);
           }, FAST_END_OF_SPEECH_MS);
@@ -1154,6 +1228,9 @@ export class SpeechSyncController {
         if (combinedFinal && combinedFinal !== this.lastEmittedFinal) {
           this.lastEmittedFinal = combinedFinal;
           this.consecutiveNetworkErrors = 0;
+          this.lastSttDurationMs =
+            this.utteranceStartedAtMs > 0 ? Math.max(0, Date.now() - this.utteranceStartedAtMs) : null;
+          this.utteranceStartedAtMs = 0;
           opts.onAudioActivity?.();
           opts.onFinalTranscript(combinedFinal);
         }
@@ -1179,16 +1256,26 @@ export class SpeechSyncController {
       }
       if (classified.kind === 'network') {
         this.consecutiveNetworkErrors += 1;
-        if (this.consecutiveNetworkErrors >= 4) {
+        // Silently reconnect on transient network glitches without dropping the call or flashing banners
+        if (this.consecutiveNetworkErrors >= 2) {
           this.detachAndDestroyRecognition();
           this.consecutiveNetworkErrors = 0;
           this.restartCount += 1;
-          opts?.onConflictHint?.({
-            kind: 'network',
-            message: 'Speech network interrupted — reconnecting mic...',
-            retrying: true,
-          });
-          opts?.onError?.('network');
+          this.silentNetworkRetries += 1;
+
+          if (this.silentNetworkRetries > 3) {
+            // Persistent network failure after 3 silent reconnect attempts — escalate gently
+            this.silentNetworkRetries = 0;
+            opts?.onConflictHint?.({
+              kind: 'network',
+              message: 'Speech network interrupted — reconnecting mic...',
+              retrying: true,
+            });
+            opts?.onError?.('network');
+          } else {
+            console.info('[NOVA STT] Silent network reconnect attempt', this.silentNetworkRetries);
+          }
+
           if (
             typeof window !== 'undefined' &&
             this.recognitionActive &&
@@ -1197,6 +1284,7 @@ export class SpeechSyncController {
             !this.isSpeaking() &&
             this.loopState === 'LISTENING'
           ) {
+            const backoffMs = Math.min(2000, 500 * Math.pow(2, Math.max(0, this.silentNetworkRetries - 1)));
             this.clearRestartTimer();
             this.recognitionRestartTimer = window.setTimeout(() => {
               this.recognitionRestartTimer = null;
@@ -1210,7 +1298,7 @@ export class SpeechSyncController {
                 this.restartCount += 1;
                 this.startPersistentRecognition();
               }
-            }, Math.max(INSTANT_RESTART_DELAY_MS, 900));
+            }, backoffMs);
           }
         }
         return;
@@ -1562,7 +1650,14 @@ export class SpeechSyncController {
     this.isStartingFlag = false;
     this.loopState = 'IDLE';
     this.consecutiveNetworkErrors = 0;
+    this.silentNetworkRetries = 0;
     this.rapidEmptyEndsCount = 0;
+    this.activeSpokenText = '';
+    this.lastSpokenText = '';
+    this.speakingStartedAtMs = 0;
+    this.speakingStoppedAtMs = 0;
+    this.utteranceStartedAtMs = 0;
+    this.lastSttDurationMs = null;
     this.clearWatchdogTimer();
     this.clearRestartTimer();
     this.clearInterimFinalizeTimer();
@@ -1607,6 +1702,11 @@ export class SpeechSyncController {
   }
 
   public cancelSynthesis(): void {
+    if (this.activeSpokenText) {
+      this.lastSpokenText = this.activeSpokenText;
+    }
+    this.activeSpokenText = '';
+    this.speakingStoppedAtMs = Date.now();
     this.isSpeakingNow = false;
     this.externalSpeaking = false;
     const cleanup = this.activeSynthCleanup;

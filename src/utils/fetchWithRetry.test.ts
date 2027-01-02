@@ -100,3 +100,34 @@ test('fetchWithRetry does not retry when external AbortSignal cancels the reques
   );
   assert.equal(calls, 1);
 });
+
+test('fetchWithRetry applies exponential backoffFactor and fires onRetry callback', async () => {
+  const delays: number[] = [];
+  const reasons: string[] = [];
+  let calls = 0;
+  const res = await fetchWithRetry(
+    '/api/chat',
+    { method: 'POST' },
+    {
+      maxRetries: 2,
+      retryDelayMs: 350,
+      backoffFactor: 2,
+      sleepImpl: async (ms) => {
+        delays.push(ms);
+      },
+      onRetry: (info) => {
+        reasons.push(`${info.attempt}:${info.reason}`);
+      },
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls < 3) throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [350, 700]);
+  assert.deepEqual(reasons, ['1:TypeError', '2:TypeError']);
+});
+
